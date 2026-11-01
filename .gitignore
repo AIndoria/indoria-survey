@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
+# Archive products, caches, derived outputs and run evidence are never source.
+data/raw/
+data/cache/
+data/derived/
+runs/
+*.part
+*.tmp
+.indoria-write.lock/
