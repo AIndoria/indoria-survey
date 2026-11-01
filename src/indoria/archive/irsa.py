@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import csv
+import io
+from dataclasses import dataclass
+from datetime import datetime
+
+from astropy.time import Time
+
+SEARCH = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
+DATA = "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci"
+COLUMNS = "pid,filefracday,field,ccdid,qid,filtercode,imgtypecode,obsdate,obsjd,exptime,ra,dec"
+
+
+@dataclass(frozen=True)
+class QuerySpec:
+    ra_deg: float
+    dec_deg: float
+    start_utc: datetime
+    end_utc: datetime
+    field: int | None = None
+    ccdid: int | None = None
+    qid: int | None = None
+    filtercode: str | None = None
+    filefracday: str | None = None
+
+
+@dataclass(frozen=True)
+class ScienceExposure:
+    row: dict[str, str]
+
+    @property
+    def product_url(self) -> str:
+        r = self.row
+        f = str(int(r["field"])).zfill(6)
+        c = str(int(r["ccdid"])).zfill(2)
+        day = r["filefracday"]
+        if len(day) != 14 or r["imgtypecode"] != "o":
+            raise ValueError("unsupported ZTF product identity")
+        return f"{DATA}/{day[:4]}/{day[4:8]}/{day[8:]}/ztf_{day}_{f}_{r['filtercode']}_c{c}_{r['imgtypecode']}_q{r['qid']}_sciimg.fits"
+
+
+def parse_csv(body: bytes) -> tuple[ScienceExposure, ...]:
+    text = body.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames or not set(COLUMNS.split(",")).issubset(reader.fieldnames):
+        raise ValueError("missing IRSA columns")
+    rows = []
+    for row in reader:
+        if any(row.get(k) in (None, "") for k in COLUMNS.split(",")):
+            raise ValueError("null required IRSA value")
+        rows.append(ScienceExposure({str(k): str(v) for k, v in row.items()}))
+    return tuple(
+        sorted(
+            rows,
+            key=lambda x: (
+                x.row["filefracday"],
+                int(x.row["field"]),
+                int(x.row["ccdid"]),
+                int(x.row["qid"]),
+                x.row["filtercode"],
+                int(x.row["pid"]),
+            ),
+        )
+    )
+
+
+def query_params(q: QuerySpec) -> dict[str, str]:
+    start = Time(q.start_utc, scale="utc").jd
+    end = Time(q.end_utc, scale="utc").jd
+    clauses = [f"obsjd>={start:.12f}", f"obsjd<{end:.12f}"]
+    for k in ("field", "ccdid", "qid", "filtercode", "filefracday"):
+        v = getattr(q, k)
+        if v is not None:
+            clauses.append(f"{k}='{v}'" if isinstance(v, str) else f"{k}={v}")
+    return {
+        "POS": f"{q.ra_deg},{q.dec_deg}",
+        "INTERSECT": "OVERLAPS",
+        "COLUMNS": COLUMNS,
+        "WHERE": " AND ".join(clauses),
+        "ct": "csv",
+    }

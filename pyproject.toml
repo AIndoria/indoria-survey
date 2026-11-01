@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "indoria-survey"
+version = "0.1.0"
+description = "Reproducible public ZTF archive access and provenance"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = ["httpx>=0.27,<1", "astropy>=6.1,<8", "numpy>=1.26,<3"]
+
+[dependency-groups]
+dev = ["pytest>=8,<9", "pytest-asyncio>=0.24,<2", "pytest-socket>=0.7,<1", "ruff>=0.8,<1"]
+
+[project.scripts]
+indoria = "indoria.cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/indoria"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not integration' --disable-socket"
+markers = ["integration: public IRSA integration tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

@@ -1,0 +1,29 @@
+plan_id = "phase-00"
+plan_sha256 = "184b7a6651e9c82b3c6d753137d3e2327c424cdda59ceabc1ee08cc2425a9ff1"
+
+[paths]
+raw = "data/raw"
+cache = "data/cache"
+fixtures = "data/fixtures"
+runs = "runs"
+
+[network]
+user_agent = "indoria-survey/0.1.0 (Phase00; public-archive-client)"
+attempts = 3
+interval_seconds = 1.0
+query_timeout_seconds = 60
+product_timeout_seconds = 180
+max_query_bytes = 2097152
+max_product_bytes = 134217728
+metadata_ttl_seconds = 86400
+
+[query]
+ra_deg = 255.57691
+dec_deg = 12.28378
+start_utc = "2018-04-11T00:00:00Z"
+end_utc = "2018-04-12T00:00:00Z"
+field = 535
+ccdid = 11
+qid = 3
+filtercode = "zr"
+filefracday = "20180411467847"
