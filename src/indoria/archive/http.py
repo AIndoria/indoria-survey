@@ -254,15 +254,46 @@ class ArchiveClient:
                         httpx.HTTPStatusError,
                         TimeoutError,
                     ) as exc:
-                        if isinstance(
-                            exc, httpx.HTTPStatusError
-                        ) and exc.response.status_code not in (408, 429, 500, 502, 503, 504):
-                            temp.unlink(missing_ok=True)
-                            raise ArchiveError(f"http_status_{exc.response.status_code}") from exc
+                        status_code = None
+                        response_headers = {}
+                        if isinstance(exc, httpx.HTTPStatusError):
+                            status_code = exc.response.status_code
+                            response_headers = {
+                                name.lower(): value
+                                for name, value in exc.response.headers.items()
+                                if name.lower()
+                                in {"retry-after", "content-type", "content-length", "location"}
+                            }
                         if temp.exists():
                             temp.unlink()
                         last = exc
-                        attempts.append({"attempt": attempt + 1, "error": type(exc).__name__})
+                        attempt_evidence = {
+                            "attempt": attempt + 1,
+                            "error": type(exc).__name__,
+                            "status": status_code,
+                            "response_headers": response_headers,
+                        }
+                        attempts.append(attempt_evidence)
+                        self.last_evidence = {
+                            "request_url": url,
+                            "url": target_url,
+                            "canonical_params": params,
+                            "request_key": key,
+                            "kind": kind,
+                            "source_service": "irsa_ztf",
+                            "cache_hit": False,
+                            "attempts": attempts.copy(),
+                            "error": f"{type(exc).__name__}:{status_code}",
+                        }
+                        if status_code is not None and status_code not in (
+                            408,
+                            429,
+                            500,
+                            502,
+                            503,
+                            504,
+                        ):
+                            raise ArchiveError(f"http_status_{status_code}") from exc
                         cause = exc
                         tls_failure = False
                         while cause is not None:
@@ -289,8 +320,26 @@ class ArchiveClient:
                             if delay > 30 or delay >= deadline - time.monotonic():
                                 break
                         await self.sleep(delay)
-                    except BaseException:
+                    except BaseException as exc:
                         temp.unlink(missing_ok=True)
+                        self.last_evidence = {
+                            "request_url": url,
+                            "url": target_url,
+                            "canonical_params": params,
+                            "request_key": key,
+                            "kind": kind,
+                            "source_service": "irsa_ztf",
+                            "cache_hit": False,
+                            "attempts": attempts
+                            + [
+                                {
+                                    "attempt": attempt + 1,
+                                    "error": type(exc).__name__,
+                                    "status": None,
+                                }
+                            ],
+                            "error": str(exc),
+                        }
                         raise
         except TimeoutError as exc:
             raise DeadlineError("operation_deadline_exceeded") from exc

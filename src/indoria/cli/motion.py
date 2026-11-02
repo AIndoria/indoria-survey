@@ -203,7 +203,7 @@ def run_motion(root: Path, args, *, transport=None) -> dict:
             )
             atomic_json(run_dir / "manifest.json", acquisition_manifest)
             if not result.get("selected"):
-                raise FitsError("no_qualifying_observation_set")
+                raise FitsError(result.get("status", "no_qualifying_observation_set"))
             return {
                 "acquisition": {k: v for k, v in result.items() if k != "selected"},
                 "observation_set_path": (run_dir / "observation-set.json")

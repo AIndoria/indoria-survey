@@ -108,6 +108,14 @@ def test_404_is_not_retried(tmp_path):
         c = client(tmp_path, handler)
         with pytest.raises(ArchiveError):
             await c.get("https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci")
+        assert c.last_evidence["attempts"] == [
+            {
+                "attempt": 1,
+                "error": "HTTPStatusError",
+                "status": 404,
+                "response_headers": {},
+            }
+        ]
 
     asyncio.run(go())
     assert len(calls) == 1
@@ -140,6 +148,7 @@ def test_retry_attempts_are_bounded(tmp_path):
         c = client(tmp_path, handler, attempts=3, sleep=fake_sleep)
         with pytest.raises(ArchiveError):
             await c.get("https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci")
+        assert [attempt["status"] for attempt in c.last_evidence["attempts"]] == [503, 503, 503]
 
     asyncio.run(go())
     assert len(calls) == 3 and delays == [1, 2]

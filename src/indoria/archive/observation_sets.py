@@ -22,6 +22,7 @@ WINDOW_CAP = 3
 PAIR_CAP = 24
 BYTE_CAP = 6 * 1024**3
 ACTIVE_SECONDS_CAP = 3 * 3600
+RETAINED_CENSUS_PLAN_SHA256 = "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a"
 NETWORK = {
     "user_agent": "indoria-survey/0.1.0 (Phase02; public-archive-client)",
     "attempts": 3,
@@ -165,7 +166,11 @@ async def _acquire_retained(
     ):
         raise ValueError("retained amended census missing or digest mismatch")
     census = json.loads(census_path.read_text("utf-8"))
-    if census.get("plan_sha256") != config.values["plan"]["sha256"] or census.get("failures"):
+    if (
+        census.get("plan_id") != "phase-02"
+        or census.get("plan_sha256") != RETAINED_CENSUS_PLAN_SHA256
+        or census.get("failures")
+    ):
         raise ValueError("retained census plan identity or completeness mismatch")
     if any(q.get("evidence", {}).get("status") != 200 for q in census.get("queries", [])):
         raise ValueError("retained census contains unsuccessful metadata request")
@@ -349,6 +354,7 @@ async def _acquire_retained(
         except Exception as exc:  # noqa: BLE001 - a failed candidate is evidence; continue within the authorized cap.
             attempt["rejection"] = getattr(exc, "code", type(exc).__name__)
             attempt["rejection_detail"] = str(exc)[:500]
+            attempt["request_evidence"] = client.last_evidence.copy()
             if "cap" in attempt["rejection"] or attempt["rejection"] == "active_resource_cap":
                 evidence["status"] = "cap_limited"
                 break

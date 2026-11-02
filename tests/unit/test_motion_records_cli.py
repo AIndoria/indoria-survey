@@ -140,3 +140,32 @@ def test_cli_failed_run_persists_safe_failure_manifest(tmp_path, capsys):
     assert validate_record(manifest)["status"] == "failed"
     assert manifest["error"] == FitsError.code
     assert {x["kind"] for x in manifest["outputs"]} == {"failure_evidence"}
+
+
+def test_cli_acquisition_reports_bounded_candidate_failure(monkeypatch, tmp_path, capsys):
+    import indoria.cli.motion
+
+    source = Path(__file__).parents[2] / "configs/phase02/acquire.toml"
+    config_dir = tmp_path / "configs/phase02"
+    config_dir.mkdir(parents=True)
+    (config_dir / "acquire.toml").write_bytes(source.read_bytes())
+
+    async def no_usable_window(*args, **kwargs):
+        return {"selected": None, "status": "candidate_window_cap_exhausted"}
+
+    monkeypatch.setattr(indoria.cli.motion, "_acquire", no_usable_window)
+    code, error = _call(
+        [
+            "--workspace",
+            str(tmp_path),
+            "--run-id",
+            "bounded-acquisition-failure",
+            "motion",
+            "acquire",
+            "--config",
+            "configs/phase02/acquire.toml",
+        ],
+        capsys,
+    )
+    assert code == FitsError.exit_code and error["error"] == FitsError.code
+    assert error["message"] == "candidate_window_cap_exhausted"

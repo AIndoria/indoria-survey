@@ -616,15 +616,26 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
                     raise ValueError("tracklet contains ineligible or stationary member")
                 if [x["time_tai_mjd"] for x in member_records] != tracklet["member_times_tai_mjd"]:
                     raise ValueError("tracklet member times do not match candidate table")
+        # Code identity is retained and reported separately. A relocated data
+        # workspace commonly has no .git tree or source checkout, but that must
+        # not make byte-identical scientific outputs unreplayable.
+        provenance_only = {
+            "record_id",
+            "created_at_utc",
+            "code_head",
+            "code_dirty",
+            "source_inventory",
+        }
         comparable_original = {
-            k: v for k, v in original_candidates.items() if k not in {"record_id", "created_at_utc"}
+            k: v for k, v in original_candidates.items() if k not in provenance_only
         }
         comparable_rebuilt = {
-            k: v for k, v in rebuilt_candidates.items() if k not in {"record_id", "created_at_utc"}
+            k: v for k, v in rebuilt_candidates.items() if k not in provenance_only
         }
         if comparable_original != comparable_rebuilt:
             raise ValueError("replay candidate or stationary-suppression outputs differ")
         current_environment = environment_identity(root)
+        current_source = source_identity(root)
         difference = {
             key: {
                 "recorded": manifest["environment"].get(key),
@@ -639,6 +650,16 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
             "source_run": path.parent.relative_to(root).as_posix(),
             "environment": current_environment,
             "environment_differences": difference,
+            "source_identity_differences": {
+                "recorded_code_head": manifest["code_head"],
+                "current_code_head": current_source["git_head"],
+                "recorded_git_dirty": manifest["code_dirty"],
+                "current_git_dirty": current_source["git_dirty"],
+                "source_inventory_matches": manifest["source_inventory"]
+                == current_source["source_inventory"],
+                "recorded_inventory_file_count": len(manifest["source_inventory"]),
+                "current_inventory_file_count": len(current_source["source_inventory"]),
+            },
         }
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise ReplayError("motion_manifest_invalid_or_replay_mismatch") from error

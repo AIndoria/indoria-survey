@@ -17,6 +17,9 @@ def _workspace(root: Path) -> Path:
 
 def test_mocked_full_detect_link_replay_after_workspace_relocation_and_no_cache(tmp_path):
     original = _workspace(tmp_path / "first")
+    source_marker = original / "src/indoria/replay-provenance-marker.py"
+    source_marker.parent.mkdir(parents=True)
+    source_marker.write_text("marker = 'original source identity'\n")
     config = load_phase02_config(original / "configs/phase02/detect-link.toml", original)
     result = run_detect_link(
         original, "workflow-first", config, Path("data/fixtures/phase02/observation-set.json")
@@ -28,11 +31,16 @@ def test_mocked_full_detect_link_replay_after_workspace_relocation_and_no_cache(
     assert result["candidate_count"] > 0
 
     relocated = _workspace(tmp_path / "elsewhere" / "copied")
+    relocated_marker = relocated / "src/indoria/replay-provenance-marker.py"
+    relocated_marker.parent.mkdir(parents=True)
+    relocated_marker.write_text("marker = 'different relocated source inventory'\n")
     shutil.copytree(original / "runs", relocated / "runs")
     (relocated / "data/cache").mkdir(parents=True)
     replayed = replay_motion_run(relocated, relocated / result["run_path"] / "manifest.json")
     assert replayed["status"] == "success"
     assert replayed["source_run"] == result["run_path"]
+    assert replayed["source_identity_differences"]["source_inventory_matches"] is False
+    assert replayed["source_identity_differences"]["current_code_head"] is None
     for path in relocated.joinpath("runs/phase02/workflow-first").glob("*.json"):
         text = path.read_text()
         assert str(original) not in text

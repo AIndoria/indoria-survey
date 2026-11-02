@@ -131,7 +131,7 @@ RECORD_FIELDS = {
     },
 }
 HASH = re.compile(r"^[0-9a-f]{64}$")
-PHASE02_PLAN_SHA256 = "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a"
+PHASE02_PLAN_SHA256 = "6a36dfc195e73dabf0894f1d7c366c81e466bba877b92f0e7da695ec909908cd"
 
 
 def canonical_bytes(value: object) -> bytes:
