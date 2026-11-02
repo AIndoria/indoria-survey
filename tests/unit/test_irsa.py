@@ -40,3 +40,13 @@ def test_query_encodes_bounded_utc():
         and "obsjd>=" in params["WHERE"]
         and "field=535" in params["WHERE"]
     )
+
+
+def test_duplicate_rows_are_deduplicated_and_conflicts_rejected():
+    import pytest
+
+    row = "1,20180411467847,535,11,3,zr,o,2018-04-11,2458219,30,255,12"
+    header = "pid,filefracday,field,ccdid,qid,filtercode,imgtypecode,obsdate,obsjd,exptime,ra,dec\n"
+    assert len(parse_csv((header + row + "\n" + row + "\n").encode())) == 1
+    with pytest.raises(ValueError):
+        parse_csv((header + row + "\n" + row.replace("1,201804", "2,201804") + "\n").encode())

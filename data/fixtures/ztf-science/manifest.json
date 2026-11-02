@@ -1,0 +1,50 @@
+{
+  "attribution": "Zwicky Transient Facility public science image accessed via NASA/IPAC IRSA ZTF Image Service (DOI 10.26131/IRSA539).",
+  "crop": {
+    "hdu": 0,
+    "height": 32,
+    "operation": "integer-pixel central slice; WCS sliced with Astropy; pixels preserved",
+    "width": 32,
+    "x0": 1520,
+    "y0": 1524
+  },
+  "files": {
+    "metadata.csv": {
+      "sha256": "bad140ddb5770fe64520fcf4e07e743ce3dc99e622ab0c947844e3b78da38299",
+      "size_bytes": 253
+    },
+    "science-32.fits": {
+      "sha256": "812bb9decb014660df1eaba25b2d84dd1748ead8b0b6f4a999f72d3e899200be",
+      "size_bytes": 28800
+    }
+  },
+  "fixture": "ztf-science",
+  "fixture_builder_sha256": "6372f461019560214687e9f45db23bb88ae6fe6157fba5b228c118bd7cf91526",
+  "manifest_type": "fixture",
+  "metadata_response_sha256": "fbcb79c1f4532cf9e9cad561cf5a519d484b4868f1d50a430dd99dd2fd57ad77",
+  "metadata_row": {
+    "ccdid": "11",
+    "dec": "12.283780410000",
+    "exptime": "30.000",
+    "field": "535",
+    "filefracday": "20180411467847",
+    "filtercode": "zr",
+    "imgtypecode": "o",
+    "in_dec": "12.28378",
+    "in_ra": "255.57691",
+    "in_row_id": "1",
+    "obsdate": "2018-04-11 11:13:43+00",
+    "obsjd": "2458219.967858800",
+    "pid": "465467854215",
+    "qid": "3",
+    "ra": "255.576912290000"
+  },
+  "parent_sha256": "51f8a813654603f26b7c6db47960479db520ac51de7cee87d6803b51729fab61",
+  "parent_size_bytes": 37872000,
+  "parent_url": "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/2018/0411/467847/ztf_20180411467847_000535_zr_c11_o_q3_sciimg.fits",
+  "plan_id": "phase-00",
+  "plan_sha256": "184b7a6651e9c82b3c6d753137d3e2327c424cdda59ceabc1ee08cc2425a9ff1",
+  "query_config_sha256": "20464c32068ffaf25f31ce9f65a6905d7ff259f00945acd137928b9a2dbc1f2b",
+  "query_manifest_sha256": "aac1a85552f3691faaa82035febd44b39055c46486150154b904d194fc9668c5",
+  "schema_version": 1
+}

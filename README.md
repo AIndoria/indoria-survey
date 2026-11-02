@@ -18,10 +18,10 @@ The bounded public query is configured in `configs/phase00.toml`. Run once with 
 ```bash
 uv run indoria --run-id live-query query
 uv run indoria --run-id live-fetch fetch --query-run runs/live-query --row 0
-uv run indoria --run-id live-replay replay --manifest runs/live-fetch/inspection.json
+uv run indoria --run-id live-replay replay --manifest runs/live-fetch/manifest.json
 ```
 
-The integration test requires explicit opt-in:
+Replay a retained fetched run without network access, or replay the checked-in fixture: `uv run indoria --run-id replay-one replay --manifest runs/live-fetch/manifest.json` and `uv run indoria --run-id fixture-replay replay --manifest data/fixtures/ztf-science/manifest.json`. The integration test requires explicit opt-in:
 
 ```bash
 INDORIA_RUN_INTEGRATION=1 uv run pytest -m integration -o addopts='' -v

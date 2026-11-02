@@ -1,17 +1,40 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import hashlib
 import json
 import os
+import ssl
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from indoria.errors import ArchiveError, IntegrityError, OfflineError
+from indoria.errors import ArchiveError, DeadlineError, IntegrityError, OfflineError
 from indoria.provenance.hashing import sha256_file
+from indoria.provenance.storage import atomic_json, publish, request_key
+
+ALLOWED_HOST = "irsa.ipac.caltech.edu"
+_LAST_START = 0.0
+
+
+def safe_url(url: str) -> bool:
+    p = urlparse(url)
+    return (
+        p.scheme == "https"
+        and p.hostname == ALLOWED_HOST
+        and p.username is None
+        and p.password is None
+        and p.port in (None, 443)
+        and (
+            p.path.startswith("/ibe/search/ztf/products/sci")
+            or p.path.startswith("/ibe/data/ztf/products/sci/")
+        )
+    )
 
 
 class ArchiveClient:
@@ -25,98 +48,204 @@ class ArchiveClient:
         attempts: int = 3,
         interval: float = 1,
         timeout: float = 60,
-        max_bytes: int = 2_097_152,
+        max_bytes: int = 2097152,
+        metadata_ttl: int = 86400,
+        transport=None,
+        sleep=asyncio.sleep,
     ):
         self.workspace, self.raw, self.cache = workspace, raw, cache
-        self.user_agent, self.attempts, self.interval, self.timeout, self.max_bytes = (
-            user_agent,
-            attempts,
-            interval,
-            timeout,
-            max_bytes,
-        )
+        self.user_agent = user_agent
+        self.attempts = attempts
+        self.interval = interval
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self.metadata_ttl = metadata_ttl
+        self.transport = transport
+        self.sleep = sleep
+        self.last_evidence = {}
 
     async def get(
         self,
         url: str,
         params: dict[str, str] | None = None,
         *,
-        offline: bool = False,
-        refresh: bool = False,
+        offline=False,
+        refresh=False,
+        media_type="text/csv",
+        kind="metadata_csv",
     ) -> tuple[Path, str, int]:
-        key = hashlib.sha256(
-            json.dumps([url, params], sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        if not safe_url(url):
+            raise ArchiveError("url_not_allowed")
+        if offline and refresh:
+            raise OfflineError("offline_refresh_invalid")
+        key = request_key(url, params)
         index = self.cache / f"{key}.json"
         if index.exists() and not refresh:
-            record = json.loads(index.read_text())
-            p = self.workspace / record["path"]
+            rec = json.loads(index.read_text())
+            p = (self.workspace / rec["path"]).resolve()
+            p.relative_to(self.workspace.resolve())
             h, n = sha256_file(p)
-            if h != record["sha256"] or n != record["size_bytes"]:
-                raise IntegrityError("cached artifact failed integrity check")
-            return p, h, n
-        if offline:
-            raise OfflineError("offline cache miss")
+            if (h, n) != (rec["sha256"], rec["size_bytes"]):
+                raise IntegrityError("cache_integrity_error")
+            age = time.time() - rec["retrieved_epoch"]
+            if kind != "metadata_csv" or offline or age <= self.metadata_ttl:
+                return p, h, n
+        elif offline:
+            raise OfflineError("offline_cache_miss")
         deadline = time.monotonic() + self.timeout
+        attempts = []
         last = None
-        async with httpx.AsyncClient(
+        client = httpx.AsyncClient(
             timeout=httpx.Timeout(20, connect=10),
             follow_redirects=False,
             trust_env=False,
             headers={"User-Agent": self.user_agent, "Accept-Encoding": "identity"},
-        ) as client:
-            for attempt in range(self.attempts):
-                temp = self.raw / f".{uuid.uuid4().hex}.part"
-                temp.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    async with asyncio.timeout(max(0.01, deadline - time.monotonic())):
-                        async with client.stream("GET", url, params=params) as response:
-                            if response.status_code in (408, 429, 500, 502, 503, 504):
-                                raise httpx.HTTPStatusError(
-                                    "retryable status", request=response.request, response=response
+            transport=self.transport,
+        )
+        try:
+            async with asyncio.timeout(self.timeout):
+                for attempt in range(self.attempts):
+                    global _LAST_START
+                    delay = max(0, self.interval - (time.monotonic() - _LAST_START))
+                    if delay:
+                        await self.sleep(delay)
+                    _LAST_START = time.monotonic()
+                    retry_after = None
+                    temp = self.raw / f".{uuid.uuid4().hex}.part"
+                    temp.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        target_url = url
+                        for redirects in range(3):
+                            async with client.stream(
+                                "GET", target_url, params=params if redirects == 0 else None
+                            ) as resp:
+                                if resp.status_code in (301, 302, 303, 307, 308):
+                                    loc = resp.headers.get("location")
+                                    if (
+                                        redirects >= 2
+                                        or not loc
+                                        or not safe_url(urljoin(str(resp.url), loc))
+                                    ):
+                                        raise ArchiveError("redirect_rejected")
+                                    target_url = urljoin(str(resp.url), loc)
+                                    continue
+                                if resp.status_code in (408, 429, 500, 502, 503, 504):
+                                    retry_after = resp.headers.get("Retry-After")
+                                    raise httpx.HTTPStatusError(
+                                        "retryable status", request=resp.request, response=resp
+                                    )
+                                resp.raise_for_status()
+                                if (
+                                    resp.headers.get("content-encoding", "identity").lower()
+                                    != "identity"
+                                ):
+                                    raise ArchiveError("unexpected_content_encoding")
+                                declared = resp.headers.get("content-length")
+                                if declared and int(declared) > self.max_bytes:
+                                    raise IntegrityError("content_length_over_limit")
+                                h = hashlib.sha256()
+                                size = 0
+                                with temp.open("wb") as f:
+                                    async for block in resp.aiter_bytes():
+                                        size += len(block)
+                                        if size > self.max_bytes:
+                                            raise IntegrityError("response_over_limit")
+                                        f.write(block)
+                                        h.update(block)
+                                    f.flush()
+                                    os.fsync(f.fileno())
+                                if declared and size != int(declared):
+                                    raise ArchiveError("truncated_response")
+                                ctype = resp.headers.get("content-type", "").lower()
+                                if "text/html" in ctype:
+                                    raise ArchiveError("html_error_payload")
+                                body = temp.read_bytes()[:4096]
+                                if kind == "metadata_csv" and (
+                                    body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
+                                    or b"pid," not in body[:1024]
+                                ):
+                                    raise ArchiveError("invalid_metadata_payload")
+                                if kind == "science_full" and not body.startswith(b"SIMPLE  ="):
+                                    raise ArchiveError("invalid_fits_payload")
+                                digest = h.hexdigest()
+                                dest = publish(
+                                    temp,
+                                    self.raw,
+                                    digest,
+                                    Path(urlparse(url).path).name or "response.bin",
                                 )
-                            response.raise_for_status()
-                            h = hashlib.sha256()
-                            size = 0
-                            with temp.open("wb") as out:
-                                async for chunk in response.aiter_bytes():
-                                    size += len(chunk)
-                                    if size > self.max_bytes:
-                                        raise IntegrityError("response exceeds byte limit")
-                                    h.update(chunk)
-                                    out.write(chunk)
-                                out.flush()
-                                os.fsync(out.fileno())
-                    digest = h.hexdigest()
-                    suffix = Path(url.split("?")[0]).name or "response.bin"
-                    target = self.raw / "sha256" / digest / suffix
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if target.exists():
-                        if sha256_file(target) != (digest, size):
-                            raise IntegrityError("content address collision/corruption")
-                        temp.unlink()
-                    else:
-                        os.rename(temp, target)
-                    relative = target.relative_to(self.workspace).as_posix()
-                    index.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = index.with_suffix(".tmp")
-                    tmp.write_text(
-                        json.dumps(
-                            {"path": relative, "sha256": digest, "size_bytes": size}, sort_keys=True
-                        )
-                        + "\n"
-                    )
-                    os.replace(tmp, index)
-                    return target, digest, size
-                except (httpx.HTTPError, TimeoutError) as exc:
-                    last = exc
-                    if temp.exists():
-                        temp.unlink()
-                    if attempt + 1 >= self.attempts or time.monotonic() >= deadline:
-                        break
-                    await asyncio.sleep(min(2**attempt, max(0, deadline - time.monotonic())))
-                except BaseException:
-                    if temp.exists():
-                        temp.unlink()
-                    raise
-        raise ArchiveError(f"archive request failed: {type(last).__name__}") from last
+                                rel = dest.relative_to(self.workspace).as_posix()
+                                now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                                record = {
+                                    "path": rel,
+                                    "sha256": digest,
+                                    "size_bytes": size,
+                                    "retrieved_at_utc": now,
+                                    "retrieved_epoch": time.time(),
+                                    "url": str(resp.url),
+                                    "status": resp.status_code,
+                                    "content_length": declared,
+                                    "etag": resp.headers.get("etag"),
+                                    "last_modified": resp.headers.get("last-modified"),
+                                    "media_type": media_type,
+                                    "kind": kind,
+                                    "attempts": attempts
+                                    + [{"attempt": attempt + 1, "status": resp.status_code}],
+                                }
+                                atomic_json(index, record)
+                                self.last_evidence = record
+                                return dest, digest, size
+                        raise ArchiveError("redirect_loop")
+                    except (
+                        httpx.ConnectError,
+                        httpx.ConnectTimeout,
+                        httpx.ReadTimeout,
+                        httpx.RemoteProtocolError,
+                        httpx.ReadError,
+                        httpx.WriteError,
+                        httpx.HTTPStatusError,
+                        TimeoutError,
+                    ) as exc:
+                        if isinstance(
+                            exc, httpx.HTTPStatusError
+                        ) and exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                            temp.unlink(missing_ok=True)
+                            raise ArchiveError(f"http_status_{exc.response.status_code}") from exc
+                        if temp.exists():
+                            temp.unlink()
+                        last = exc
+                        attempts.append({"attempt": attempt + 1, "error": type(exc).__name__})
+                        cause = exc
+                        tls_failure = False
+                        while cause is not None:
+                            tls_failure |= isinstance(cause, ssl.SSLError)
+                            cause = cause.__cause__
+                        if (
+                            tls_failure
+                            or attempt + 1 >= self.attempts
+                            or time.monotonic() >= deadline
+                        ):
+                            break
+                        delay = min(2**attempt, max(0, deadline - time.monotonic()))
+                        if isinstance(exc, httpx.HTTPStatusError) and retry_after:
+                            try:
+                                delay = float(retry_after)
+                            except ValueError:
+                                try:
+                                    retry_time = email.utils.parsedate_to_datetime(retry_after)
+                                    delay = max(
+                                        0.0, (retry_time - datetime.now(UTC)).total_seconds()
+                                    )
+                                except (TypeError, ValueError, OverflowError):
+                                    pass
+                            if delay > 30 or delay >= deadline - time.monotonic():
+                                break
+                        await self.sleep(delay)
+                    except BaseException:
+                        temp.unlink(missing_ok=True)
+                        raise
+        except TimeoutError as exc:
+            raise DeadlineError("operation_deadline_exceeded") from exc
+        finally:
+            await client.aclose()
+        raise ArchiveError(f"archive_request_failed:{type(last).__name__}") from last

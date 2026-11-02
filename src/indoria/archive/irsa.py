@@ -46,10 +46,33 @@ def parse_csv(body: bytes) -> tuple[ScienceExposure, ...]:
     if not reader.fieldnames or not set(COLUMNS.split(",")).issubset(reader.fieldnames):
         raise ValueError("missing IRSA columns")
     rows = []
+    identities = {}
     for row in reader:
         if any(row.get(k) in (None, "") for k in COLUMNS.split(",")):
             raise ValueError("null required IRSA value")
-        rows.append(ScienceExposure({str(k): str(v) for k, v in row.items()}))
+        typed = {str(k): str(v) for k, v in row.items()}
+        if len(typed["filefracday"]) != 14 or not typed["filefracday"].isdigit():
+            raise ValueError("invalid filefracday")
+        if typed["filtercode"] not in ("zg", "zr", "zi") or typed["imgtypecode"] != "o":
+            raise ValueError("unsupported science row")
+        try:
+            int(typed["pid"])
+            int(typed["field"])
+            int(typed["ccdid"])
+            int(typed["qid"])
+            float(typed["obsjd"])
+            float(typed["exptime"])
+            float(typed["ra"])
+            float(typed["dec"])
+        except ValueError as exc:
+            raise ValueError("invalid typed IRSA value") from exc
+        identity = tuple(typed[k] for k in ("filefracday", "field", "ccdid", "qid", "filtercode"))
+        if identity in identities:
+            if identities[identity] != typed:
+                raise ValueError("conflicting duplicate product identity")
+            continue
+        identities[identity] = typed
+        rows.append(ScienceExposure(typed))
     return tuple(
         sorted(
             rows,
