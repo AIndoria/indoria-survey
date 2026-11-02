@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 from indoria.archive.observation_sets import ordered_windows
 
 
@@ -38,3 +40,27 @@ def test_observation_window_rejects_mixed_filter_or_out_of_range_gaps():
         == []
     )
     assert ordered_windows([_row(i, minute) for i, minute in enumerate((0, 50, 100, 150))]) == []
+
+
+def test_dense_cadence_selection_is_deterministic_and_records_skippable_sequence():
+    rows = [_row(i, 3 * i) for i in range(55)]
+    first = ordered_windows(rows, limit=3)
+    second = ordered_windows(list(reversed(rows)), limit=3)
+    assert first == second
+    assert len(first) == 3
+    selected = first[0]
+    assert len(selected) == 6
+    assert [row["pid"] for row in selected] == ["0", "1", "2", "3", "4", "7"]
+    selected_ids = {row["pid"] for row in selected}
+    skipped = [
+        row
+        for row in rows
+        if float(selected[0]["obsjd"]) <= float(row["obsjd"]) <= float(selected[-1]["obsjd"])
+        and row["pid"] not in selected_ids
+    ]
+    assert [row["pid"] for row in skipped] == ["5", "6"]
+    gaps = [
+        (float(right["obsjd"]) - float(left["obsjd"])) * 1440 for left, right in pairwise(selected)
+    ]
+    assert all(2 <= gap <= 40 for gap in gaps)
+    assert 20 <= (float(selected[-1]["obsjd"]) - float(selected[0]["obsjd"])) * 1440 <= 120

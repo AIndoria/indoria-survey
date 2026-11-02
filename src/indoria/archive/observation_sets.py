@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from time import monotonic
@@ -10,7 +10,7 @@ from time import monotonic
 from astropy.time import Time
 
 from indoria.archive.http import ArchiveClient
-from indoria.archive.irsa import SEARCH, QuerySpec, ScienceExposure, parse_csv, query_params
+from indoria.archive.irsa import ScienceExposure
 from indoria.config import digest_json
 from indoria.experiments.provenance import source_identity
 from indoria.experiments.schemas import seal_record
@@ -18,18 +18,6 @@ from indoria.images.preparation import PreparedExposure, prepare_exposure
 from indoria.provenance.manifests import artifact_record
 from indoria.provenance.storage import atomic_json
 
-STAGES = (
-    {
-        "centers": ((292.9311, 12.7500), (297.1269, 19.9500), (291.4160, 34.3500)),
-        "start": "2018-08-03T00:00:00+00:00",
-    },
-    {
-        "centers": ((296.6518, 41.5500), (305.2686, 41.5500), (292.0910, 55.9500)),
-        "start": "2018-11-15T00:00:00+00:00",
-    },
-)
-CHUNK_DAYS = 7
-QUERY_CAP = 18
 WINDOW_CAP = 3
 PAIR_CAP = 24
 BYTE_CAP = 6 * 1024**3
@@ -44,6 +32,23 @@ NETWORK = {
     "max_product_bytes": 128 * 1024**2,
     "metadata_ttl_seconds": 86_400,
 }
+IRSA_ROW_FIELDS = (
+    "in_row_id",
+    "in_ra",
+    "in_dec",
+    "pid",
+    "filefracday",
+    "field",
+    "ccdid",
+    "qid",
+    "filtercode",
+    "imgtypecode",
+    "obsdate",
+    "obsjd",
+    "exptime",
+    "ra",
+    "dec",
+)
 
 
 def observation_identity(row: dict[str, str]) -> tuple[str, int, int, int, str]:
@@ -61,299 +66,349 @@ def _night(row: dict[str, str]) -> str:
     return t.date().isoformat()
 
 
-def ordered_windows(rows: list[dict[str, str]]) -> list[list[dict[str, str]]]:
+def ordered_windows(
+    rows: list[dict[str, str]], *, limit: int | None = None
+) -> list[list[dict[str, str]]]:
     groups: dict[tuple, list[dict[str, str]]] = {}
     for row in rows:
         groups.setdefault(
             (int(row["field"]), int(row["ccdid"]), int(row["qid"]), row["filtercode"], _night(row)),
             [],
         ).append(row)
-    result = []
     for group in groups.values():
-        group.sort(key=lambda r: (float(r["obsjd"]), observation_identity(r)))
-        for n in range(4, min(8, len(group)) + 1):
-            for start in range(len(group) - n + 1):
-                window = group[start : start + n]
-                times_min = [float(r["obsjd"]) * 1440 for r in window]
-                gaps = [b - a for a, b in pairwise(times_min)]
-                span = times_min[-1] - times_min[0]
-                if 20 <= span <= 120 and all(2 <= gap <= 40 for gap in gaps):
-                    result.append(window)
-    result.sort(
-        key=lambda w: (
-            float(w[0]["obsjd"]),
-            tuple(observation_identity(row) for row in w),
-            -len(w),
+        group.sort(key=lambda r: (float(r["obsjd"]), _product_identity(r)))
+
+    def group_candidates(
+        group: list[dict[str, str]], member_count: int
+    ) -> list[list[dict[str, str]]]:
+        found: list[list[dict[str, str]]] = []
+
+        def extend(chosen: list[int], start: int) -> None:
+            if limit is not None and len(found) >= limit:
+                return
+            if len(chosen) == member_count:
+                window = [group[index] for index in chosen]
+                span = (float(window[-1]["obsjd"]) - float(window[0]["obsjd"])) * 1440
+                if 20 <= span <= 120:
+                    found.append(window)
+                return
+            for index in range(start, len(group)):
+                if limit is not None and len(found) >= limit:
+                    return
+                if chosen:
+                    gap = (float(group[index]["obsjd"]) - float(group[chosen[-1]]["obsjd"])) * 1440
+                    span = (float(group[index]["obsjd"]) - float(group[chosen[0]]["obsjd"])) * 1440
+                    if gap < 2:
+                        continue
+                    if gap > 40 or span > 120:
+                        break
+                extend([*chosen, index], index + 1)
+
+        extend([], 0)
+        return found
+
+    result = []
+    for member_count in (6, 5, 7, 8, 4):
+        candidates = []
+        for group in groups.values():
+            if len(group) >= member_count:
+                candidates.extend(group_candidates(group, member_count))
+        candidates.sort(
+            key=lambda window: (
+                float(window[0]["obsjd"]),
+                tuple((float(row["obsjd"]), _product_identity(row)) for row in window),
+                (
+                    int(window[0]["field"]),
+                    int(window[0]["ccdid"]),
+                    int(window[0]["qid"]),
+                    window[0]["filtercode"],
+                    _night(window[0]),
+                ),
+            )
         )
-    )
+        result.extend(candidates)
+        if limit is not None and len(result) >= limit:
+            return result[:limit]
     return result
 
 
-def _query_spec(ra: float, dec: float, start: datetime, end: datetime) -> QuerySpec:
-    return QuerySpec(ra, dec, start, end, filtercode="zr")
+def _product_identity(row: dict[str, str]) -> tuple:
+    return (
+        row["filefracday"],
+        int(row["field"]),
+        int(row["ccdid"]),
+        int(row["qid"]),
+        row["filtercode"],
+        row["pid"],
+    )
 
 
 async def _acquire(
     config, root: Path, run_dir: Path, transport=None, *, offline: bool = False
 ) -> dict:
+    return await _acquire_retained(config, root, run_dir, transport=transport, offline=offline)
+
+
+async def _acquire_retained(
+    config, root: Path, run_dir: Path, transport=None, *, offline=False
+) -> dict:
+    """Acquire from the already-retained amended census; never issue metadata requests."""
+    import json
+
+    from indoria.provenance.hashing import sha256_file
+
+    census_path = root / "runs/phase02/acquisition/amended-census.json"
+    if (
+        not census_path.is_file()
+        or sha256_file(census_path)[0]
+        != "24e528655e6742eb72c5c3a0bdc56c2c43eb8f38198c6d0e5a4d225f47744978"
+    ):
+        raise ValueError("retained amended census missing or digest mismatch")
+    census = json.loads(census_path.read_text("utf-8"))
+    if census.get("plan_sha256") != config.values["plan"]["sha256"] or census.get("failures"):
+        raise ValueError("retained census plan identity or completeness mismatch")
+    if any(q.get("evidence", {}).get("status") != 200 for q in census.get("queries", [])):
+        raise ValueError("retained census contains unsuccessful metadata request")
+
     run_dir.mkdir(parents=True, exist_ok=True)
     started = monotonic()
     client = ArchiveClient(
         root,
-        config.raw,
-        config.cache,
+        config.path_values["raw"],
+        config.path_values["cache"],
         user_agent=NETWORK["user_agent"],
         attempts=NETWORK["attempts"],
         interval=NETWORK["interval_seconds"],
-        timeout=NETWORK["query_timeout_seconds"],
-        max_bytes=NETWORK["max_query_bytes"],
-        metadata_ttl=NETWORK["metadata_ttl_seconds"],
+        timeout=NETWORK["product_timeout_seconds"],
+        max_bytes=NETWORK["max_product_bytes"],
         transport=transport,
     )
-    evidence: dict = {"stage_results": [], "queries": [], "rejections": [], "selected": None}
-    logical_queries = 0
-    product_pairs = 0
-    downloaded_bytes = 0
-    rows_seen: dict[tuple, dict[str, str]] = {}
-    row_sources: dict[tuple, list[str]] = {}
-    stage_index = 0
-    chunk_index = 0
-    for stage_index, stage in enumerate(STAGES, start=1):
-        base = datetime.fromisoformat(stage["start"])
-        for chunk_index in range(3):
-            if logical_queries + 3 > QUERY_CAP or monotonic() - started >= ACTIVE_SECONDS_CAP:
-                evidence["status"] = "bounded_census_exhausted"
-                break
-            start = base + timedelta(days=CHUNK_DAYS * chunk_index)
-            end = start + timedelta(days=CHUNK_DAYS)
-            chunk_rows: dict[tuple, dict[str, str]] = {}
-            for center_index, (ra, dec) in enumerate(stage["centers"]):
-                logical_queries += 1
-                spec = _query_spec(ra, dec, start, end)
-                params = query_params(spec)
-                try:
-                    path, digest, size = await client.get(
-                        SEARCH, params, kind="metadata_csv", offline=offline
-                    )
-                    parsed = parse_csv(path.read_bytes())
-                    query_artifact = artifact_record(
-                        path,
-                        root,
-                        kind="metadata_csv",
-                        media_type="text/csv",
-                        source_service="irsa_ztf",
-                        request_url=SEARCH,
-                        request_params=params,
-                        retrieved_at_utc=client.last_evidence["retrieved_at_utc"],
-                        request_evidence=client.last_evidence,
-                    )
-                    query_record = {
-                        "stage": stage_index,
-                        "chunk": chunk_index,
-                        "center": center_index,
-                        "ra_deg": ra,
-                        "dec_deg": dec,
-                        "start_utc": start.isoformat(),
-                        "end_utc": end.isoformat(),
-                        "params": params,
-                        "artifact": query_artifact,
-                        "sha256": digest,
-                        "size_bytes": size,
-                        "cache_hit": client.last_evidence["cache_hit"],
-                        "row_count": len(parsed),
-                    }
-                    evidence["queries"].append(query_record)
-                    for exposure in parsed:
-                        row = exposure.row
-                        key = observation_identity(row)
-                        previous = rows_seen.get(key)
-                        if previous is not None and previous != row:
-                            raise ValueError("conflicting duplicate exposure identity")
-                        rows_seen[key] = row
-                        source_list = row_sources.setdefault(key, [])
-                        if query_artifact["sha256"] not in source_list:
-                            source_list.append(query_artifact["sha256"])
-                        chunk_rows[key] = row
-                except Exception as exc:  # noqa: BLE001 - persist bounded per-query failure evidence and continue the census.
-                    evidence["error"] = {
-                        "stage": stage_index,
-                        "chunk": chunk_index,
-                        "center": center_index,
-                        "code": getattr(exc, "code", type(exc).__name__),
-                    }
-                    evidence["status"] = "incomplete_query"
-                    evidence["logical_queries"] = logical_queries
-                    evidence["product_pairs"] = product_pairs
-                    evidence["product_bytes"] = downloaded_bytes
-                    evidence["elapsed_seconds"] = monotonic() - started
-                    atomic_json(run_dir / "census.json", evidence)
-                    return evidence
-            windows = ordered_windows(list(chunk_rows.values()))
-            evidence["stage_results"].append(
-                {
-                    "stage": stage_index,
-                    "chunk": chunk_index,
-                    "unique_rows": len(chunk_rows),
-                    "candidate_windows": len(windows),
-                }
-            )
-            for window in windows:
-                if (
-                    len(evidence["rejections"]) >= WINDOW_CAP
-                    or product_pairs + len(window) > PAIR_CAP
-                ):
-                    evidence["status"] = "bounded_census_exhausted"
-                    break
-                product_pairs += len(window)
-                prepared: list[PreparedExposure] = []
-                exposure_records = []
-                window_error = None
-                for row in window:
-                    if monotonic() - started >= ACTIVE_SECONDS_CAP or downloaded_bytes >= BYTE_CAP:
-                        window_error = "active_resource_cap"
-                        break
-                    exposure = ScienceExposure(row)
-                    products = []
-                    try:
-                        for product_kind in ("science", "mask"):
-                            byte_remaining = BYTE_CAP - downloaded_bytes
-                            if byte_remaining <= 0:
-                                raise RuntimeError("product_byte_cap_preflight")
-                            url = exposure.product_url_for(product_kind)
-                            p, digest, size = await client.get(
-                                url,
-                                media_type="application/fits",
-                                kind="science_full" if product_kind == "science" else "mask_full",
-                                max_bytes=min(NETWORK["max_product_bytes"], byte_remaining),
-                            )
-                            if not client.last_evidence.get("cache_hit"):
-                                downloaded_bytes += size
-                            if downloaded_bytes > BYTE_CAP:
-                                raise RuntimeError("product byte cap exceeded")
-                            products.append((p, digest, size, client.last_evidence.copy()))
-                        science, mask = products
-                        exp_id = ":".join(map(str, observation_identity(row)))
-                        item = prepare_exposure(science[0], mask[0], row, exposure_id=exp_id)
-                        prepared.append(item)
-                        query_digest = row_sources[observation_identity(row)][0]
-                        product_artifacts = []
-                        for product_kind, product in zip(
-                            ("science", "mask"), products, strict=True
-                        ):
-                            product_artifacts.append(
-                                artifact_record(
-                                    product[0],
-                                    root,
-                                    kind="science_full"
-                                    if product_kind == "science"
-                                    else "mask_full",
-                                    media_type="application/fits",
-                                    source_service="irsa_ztf",
-                                    request_url=exposure.product_url_for(product_kind),
-                                    request_params=None,
-                                    retrieved_at_utc=product[3]["retrieved_at_utc"],
-                                    request_evidence=product[3],
-                                    selected_row=row,
-                                    parent_ids=["sha256:" + query_digest],
-                                )
-                            )
-                        science_artifact, mask_artifact = product_artifacts
-                        exposure_records.append(
-                            {
-                                "exposure_id": exp_id,
-                                "row": row,
-                                "query_artifact_sha256": query_digest,
-                                "science": {
-                                    **science_artifact,
-                                    "path": science_artifact.pop("relative_path"),
-                                },
-                                "mask": {
-                                    **mask_artifact,
-                                    "path": mask_artifact.pop("relative_path"),
-                                },
-                                "inspection": item.inspection,
-                                "mask_evidence": item.mask_evidence,
-                                "quality": item.quality,
-                                "start_utc": item.start_utc,
-                                "start_tai_mjd": item.start_tai_mjd,
-                                "midpoint_tai_mjd": item.midpoint_tai_mjd,
-                                "exposure_seconds": item.exposure_seconds,
-                                "seeing_fwhm_px": item.seeing_fwhm_px,
-                            }
-                        )
-                    except Exception as exc:  # noqa: BLE001 - reject this candidate window while preserving census progress.
-                        window_error = getattr(exc, "code", type(exc).__name__)
-                        break
-                set_quality = None
-                if window_error is None and len(prepared) == len(window):
-                    try:
-                        set_quality = _validate_window(prepared)
-                    except ValueError as exc:
-                        window_error = str(exc)
-                if window_error:
-                    evidence["rejections"].append(
-                        {
-                            "identities": [observation_identity(r) for r in window],
-                            "reason": window_error,
-                        }
-                    )
-                    continue
-                observation_set = {
-                    "schema_name": "observation_set",
-                    "schema_version": 1,
-                    "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                    "status": "success",
-                    "parents": [
-                        {"role": "query_metadata", "sha256": q["artifact"]["sha256"]}
-                        for q in evidence["queries"]
-                    ],
-                    "plan_id": "phase-02",
-                    "plan_sha256": config.values["plan"]["sha256"],
-                    "code_head": source_identity(root)["git_head"],
-                    "code_dirty": source_identity(root)["git_dirty"],
-                    "source_inventory": source_identity(root)["source_inventory"],
-                    "config_sha256": config.normalized_sha256,
-                    "original_config": {
-                        "path": config.source_path.relative_to(root).as_posix(),
-                        "sha256": config.source_sha256,
-                        "size_bytes": config.source_path.stat().st_size,
-                        "media_type": "application/toml",
-                        "kind": "config",
-                    },
-                    "selection_config_sha256": digest_json(
-                        {"stages": STAGES, "query_cap": QUERY_CAP}
-                    ),
-                    "set_quality": set_quality,
-                    "exposures": [
-                        {
-                            **{k: v for k, v in record.items() if k not in {"science", "mask"}},
-                            "science": record["science"],
-                            "mask": record["mask"],
-                        }
-                        for record in exposure_records
-                    ],
-                    "query_artifacts": [q["artifact"] for q in evidence["queries"]],
-                }
-                observation_set = seal_record(observation_set)
-                atomic_json(run_dir / "observation-set.json", observation_set)
-                evidence["selected"] = observation_set
-                evidence["status"] = "success"
-                break
-            if evidence.get("selected"):
-                break
-            if (
-                len(evidence["rejections"]) >= WINDOW_CAP
-                or evidence.get("status") == "bounded_census_exhausted"
-            ):
-                break
-        if evidence.get("selected") or evidence.get("status") == "bounded_census_exhausted":
+    query_by_key = {}
+    for query in census["queries"]:
+        artifact = query["artifact"]
+        path = (root / artifact["path"]).resolve()
+        path.relative_to(root)
+        digest, size = sha256_file(path)
+        if digest != artifact["sha256"] or size != artifact["size_bytes"]:
+            raise ValueError("retained metadata artifact integrity mismatch")
+        record = artifact_record(
+            path,
+            root,
+            kind="metadata_csv",
+            media_type="text/csv",
+            source_service="irsa_ztf",
+            request_url=query["evidence"]["request_url"],
+            request_params=query["params"],
+            retrieved_at_utc=query["evidence"]["retrieved_at_utc"],
+            request_evidence=query["evidence"],
+        )
+        query_by_key[digest] = record
+
+    def metadata_query(row):
+        row_time = Time(float(row["obsjd"]), format="jd", scale="utc").to_datetime(timezone=UTC)
+        center = int(row["center_index"])
+        for query in census["queries"]:
+            start = datetime.fromisoformat(query["start_utc"])
+            end = datetime.fromisoformat(query["end_utc"])
+            if int(query["center_index"]) == center and start <= row_time < end:
+                digest = query["artifact"]["sha256"]
+                return digest, query_by_key[digest]
+        raise ValueError("retained metadata row has no originating query")
+
+    rows = {}
+    row_query = {}
+    for row in census["rows"]:
+        identity = observation_identity(row)
+        selected_row = {key: row[key] for key in IRSA_ROW_FIELDS}
+        prior = rows.get(identity)
+        if prior is not None and prior != selected_row:
+            raise ValueError("conflicting retained duplicate identity")
+        rows[identity] = selected_row
+        row_query[identity] = metadata_query(row)[0]
+    # Keep one ordered sentinel beyond the attempt cap so a capped failure is
+    # distinguishable from exhaustion of all retained metadata candidates.
+    candidates = ordered_windows(list(rows.values()), limit=WINDOW_CAP + 1)
+    evidence = {
+        "status": "preparing_retained_candidates",
+        "source_census_sha256": sha256_file(census_path)[0],
+        "metadata_query_count": 0,
+        "retained_row_count": len(rows),
+        "candidate_count_with_cap_sentinel": len(candidates),
+        "candidate_attempts": [],
+        "product_pairs": 0,
+        "product_bytes": 0,
+        "selected": None,
+        "elapsed_seconds": 0.0,
+    }
+    query_digests = sorted({row_query[observation_identity(row)] for row in census["rows"]})
+    query_artifacts = [query_by_key[d] for d in query_digests]
+    for candidate_index, window in enumerate(candidates[:WINDOW_CAP], start=1):
+        if monotonic() - started >= ACTIVE_SECONDS_CAP:
             break
-    evidence["logical_queries"] = logical_queries
-    evidence["product_pairs"] = product_pairs
-    evidence["product_bytes"] = downloaded_bytes
+        skipped = []
+        chosen_ids = {observation_identity(row) for row in window}
+        all_group_rows = [
+            r
+            for r in rows.values()
+            if (int(r["field"]), int(r["ccdid"]), int(r["qid"]), r["filtercode"], _night(r))
+            == (
+                int(window[0]["field"]),
+                int(window[0]["ccdid"]),
+                int(window[0]["qid"]),
+                window[0]["filtercode"],
+                _night(window[0]),
+            )
+        ]
+        lo, hi = float(window[0]["obsjd"]), float(window[-1]["obsjd"])
+        skipped = [
+            {"identity": list(observation_identity(r)), "obsjd": r["obsjd"], "pid": r["pid"]}
+            for r in all_group_rows
+            if lo <= float(r["obsjd"]) <= hi and observation_identity(r) not in chosen_ids
+        ]
+        attempt = {
+            "candidate_index": candidate_index,
+            "member_count": len(window),
+            "selected_identities": [list(observation_identity(r)) for r in window],
+            "skipped_intervening": skipped,
+        }
+        evidence["candidate_attempts"].append(attempt)
+        if evidence["product_pairs"] + len(window) > PAIR_CAP:
+            attempt["rejection"] = "product_pair_cap"
+            evidence["status"] = "cap_limited"
+            break
+        evidence["product_pairs"] += len(window)
+        prepared, exposure_records = [], []
+        try:
+            for row in window:
+                if (
+                    monotonic() - started >= ACTIVE_SECONDS_CAP
+                    or evidence["product_bytes"] >= BYTE_CAP
+                ):
+                    raise RuntimeError("active_resource_cap")
+                exposure = ScienceExposure(row)
+                products = []
+                for product_kind in ("science", "mask"):
+                    remaining = BYTE_CAP - evidence["product_bytes"]
+                    if remaining <= 0:
+                        raise RuntimeError("product_byte_cap")
+                    path, digest, size = await client.get(
+                        exposure.product_url_for(product_kind),
+                        media_type="application/fits",
+                        kind="science_full" if product_kind == "science" else "mask_full",
+                        max_bytes=min(NETWORK["max_product_bytes"], remaining),
+                        offline=offline,
+                    )
+                    if not client.last_evidence.get("cache_hit"):
+                        evidence["product_bytes"] += size
+                    products.append((path, digest, size, client.last_evidence.copy()))
+                science_artifact, mask_artifact = [
+                    artifact_record(
+                        product[0],
+                        root,
+                        kind="science_full" if kind == "science" else "mask_full",
+                        media_type="application/fits",
+                        source_service="irsa_ztf",
+                        request_url=exposure.product_url_for(kind),
+                        request_params=None,
+                        retrieved_at_utc=product[3]["retrieved_at_utc"],
+                        request_evidence=product[3],
+                        selected_row=row,
+                        parent_ids=["sha256:" + row_query[observation_identity(row)]],
+                    )
+                    for kind, product in zip(("science", "mask"), products, strict=True)
+                ]
+                item = prepare_exposure(
+                    products[0][0],
+                    products[1][0],
+                    row,
+                    exposure_id=":".join(map(str, observation_identity(row))),
+                )
+                prepared.append(item)
+                qsha = row_query[observation_identity(row)]
+                exposure_records.append(
+                    {
+                        "exposure_id": item.exposure_id,
+                        "row": row,
+                        "query_artifact_sha256": qsha,
+                        "science": {
+                            **science_artifact,
+                            "path": science_artifact.pop("relative_path"),
+                        },
+                        "mask": {**mask_artifact, "path": mask_artifact.pop("relative_path")},
+                        "inspection": item.inspection,
+                        "mask_evidence": item.mask_evidence,
+                        "quality": item.quality,
+                        "start_utc": item.start_utc,
+                        "start_tai_mjd": item.start_tai_mjd,
+                        "midpoint_tai_mjd": item.midpoint_tai_mjd,
+                        "exposure_seconds": item.exposure_seconds,
+                        "seeing_fwhm_px": item.seeing_fwhm_px,
+                    }
+                )
+            quality = _validate_window(prepared)
+        except Exception as exc:  # noqa: BLE001 - a failed candidate is evidence; continue within the authorized cap.
+            attempt["rejection"] = getattr(exc, "code", type(exc).__name__)
+            attempt["rejection_detail"] = str(exc)[:500]
+            if "cap" in attempt["rejection"] or attempt["rejection"] == "active_resource_cap":
+                evidence["status"] = "cap_limited"
+                break
+            continue
+        observation_set = seal_record(
+            {
+                "schema_name": "observation_set",
+                "schema_version": 1,
+                "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                "status": "success",
+                "parents": [{"role": "query_metadata", "sha256": q} for q in query_digests],
+                "plan_id": "phase-02",
+                "plan_sha256": config.values["plan"]["sha256"],
+                "code_head": source_identity(root)["git_head"],
+                "code_dirty": source_identity(root)["git_dirty"],
+                "source_inventory": source_identity(root)["source_inventory"],
+                "config_sha256": config.normalized_sha256,
+                "original_config": {
+                    "path": config.source_path.relative_to(root).as_posix(),
+                    "sha256": config.source_sha256,
+                    "size_bytes": config.source_path.stat().st_size,
+                    "media_type": "application/toml",
+                    "kind": "config",
+                },
+                "selection_config_sha256": digest_json(
+                    {
+                        "algorithm": "retained_temporal_subsequence_v1",
+                        "priority": [6, 5, 7, 8, 4],
+                        "candidate_window_attempt_cap": WINDOW_CAP,
+                        "one_extra_candidate_sentinel": True,
+                    }
+                ),
+                "temporal_selection": {
+                    "method": "retained_metadata_temporal_subsequence_v1",
+                    "candidate_index": candidate_index,
+                    "member_count": len(window),
+                    "selected_identities": [
+                        [str(value) for value in observation_identity(row)] for row in window
+                    ],
+                    "skipped_intervening": skipped,
+                    "source_census_path": census_path.relative_to(root).as_posix(),
+                    "source_census_sha256": evidence["source_census_sha256"],
+                },
+                "set_quality": quality,
+                "exposures": exposure_records,
+                "query_artifacts": query_artifacts,
+            }
+        )
+        atomic_json(run_dir / "observation-set.json", observation_set)
+        attempt["accepted"] = True
+        evidence["selected"] = observation_set
+        evidence["status"] = "success"
+        break
+    if evidence["selected"] is None and evidence["status"] == "preparing_retained_candidates":
+        evidence["status"] = (
+            "candidate_window_cap_exhausted"
+            if len(candidates) > WINDOW_CAP
+            else "retained_candidates_exhausted"
+        )
     evidence["elapsed_seconds"] = monotonic() - started
-    if not evidence.get("selected"):
-        evidence.setdefault("status", "no_qualifying_observation_set")
     atomic_json(run_dir / "census.json", evidence)
     return evidence
 

@@ -98,6 +98,7 @@ EXPECTED = {
         "maximum_missed_exposures",
         "minimum_seed_gap_minutes",
     },
+    "covariance": {"global_scale"},
     "injection": {
         "seed",
         "snr_grid",
@@ -376,6 +377,8 @@ def load_phase02_config(path: Path, workspace: Path) -> Phase02Config:
             or value > cap
         ):
             raise ValueError(f"hard resource limit exceeded: {key}")
+    if raw["covariance"]["global_scale"] < 1:
+        raise ValueError("covariance scale must be at least one")
     serialized = _canonical(raw)
     return Phase02Config(
         raw,

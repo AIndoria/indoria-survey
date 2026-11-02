@@ -67,8 +67,17 @@ class Detection:
         (0.0, 0.0),
         (0.0, 0.0),
     )
+    measured_moment_pixel2: tuple[tuple[float, float], tuple[float, float]] = (
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
     exposure_seconds: float = 0.0
     time_source: str = "unknown"
+    base_centroid_covariance_pixel: tuple[tuple[float, float], tuple[float, float]] = (
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    covariance_scale: float = 1.0
 
 
 def _offset(wcs: WCS, x: float, y: float, x0: float, y0: float) -> np.ndarray:
@@ -94,6 +103,7 @@ def extract_candidates(
     config_sha256: str | None = None,
     background_evidence: dict | None = None,
     background_maps: dict | None = None,
+    covariance_scale: float = 1.0,
 ) -> list[Detection]:
     data = np.ascontiguousarray(image, dtype=np.float64)
     bad = np.asarray(mask, dtype=bool)
@@ -103,6 +113,8 @@ def extract_candidates(
         raise ValueError("invalid seeing")
     if gain_e_per_unit is not None and (not np.isfinite(gain_e_per_unit) or gain_e_per_unit <= 0):
         raise ValueError("invalid gain")
+    if not np.isfinite(covariance_scale) or covariance_scale < 1:
+        raise ValueError("invalid positional covariance scale")
     background = sep.Background(data, mask=bad, bw=64, bh=64)
     bkg = background.back().astype(np.float64)
     rms = background.rms().astype(np.float64)
@@ -240,7 +252,14 @@ def extract_candidates(
             variance = variance + np.maximum(intensities, 0) / gain_e_per_unit
         wc = wi * wi * variance
         delta = coords - centroid
-        covariance_px = np.einsum("i,ij,ik->jk", wc, delta, delta) / flux**2
+        _first_order_covariance_px = np.einsum("i,ij,ik->jk", wc, delta, delta) / flux**2
+        moment = np.array([[obj["x2"], obj["xy"]], [obj["xy"], obj["y2"]]], dtype=float)
+        moment_eigenvalues = np.linalg.eigvalsh(moment)
+        if snr <= 0 or not np.all(np.isfinite(moment)) or np.min(moment_eigenvalues) <= 0:
+            continue
+        a = 1.0 + 8.0 / (1.5 * 2.354820045) ** 2
+        base_covariance_px = a * moment / snr**2 + np.eye(2) * 0.05**2
+        covariance_px = covariance_scale * base_covariance_px
         eig = np.linalg.eigvalsh(covariance_px)
         if not np.all(np.isfinite(covariance_px)) or np.min(eig) <= 0:
             continue
@@ -287,8 +306,11 @@ def extract_candidates(
                 tuple(sorted(set(rejected_reasons))),
                 mask_fraction,
                 tuple(map(tuple, covariance_px.tolist())),
+                tuple(map(tuple, moment.tolist())),
                 float(exposure_seconds),
                 time_source,
+                tuple(map(tuple, base_covariance_px.tolist())),
+                covariance_scale,
             )
         )
     return detections

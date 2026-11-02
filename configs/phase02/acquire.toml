@@ -105,3 +105,6 @@ active_hypotheses = 100000
 final_hypotheses = 10000
 linker_seconds = 600
 tier_hours = 4
+
+[covariance]
+global_scale = 1.0

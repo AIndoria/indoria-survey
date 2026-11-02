@@ -26,6 +26,7 @@ RECORD_FIELDS = {
         "exposures",
         "query_artifacts",
         "selection_config_sha256",
+        "temporal_selection",
         "set_quality",
     },
     "motion_run": {
@@ -382,6 +383,9 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 "pixel_xy_zero_based",
                 "covariance_east_north_arcsec2",
                 "covariance_pixel_xy",
+                "base_covariance_pixel_xy",
+                "covariance_global_scale",
+                "measured_moment_pixel2",
                 "flux_image_units",
                 "flux_error_image_units",
                 "snr",
@@ -431,6 +435,7 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 "snr",
                 "fwhm_px",
                 "axis_ratio",
+                "covariance_global_scale",
                 "aperture_mask_fraction",
                 "exposure_seconds",
             ):
@@ -449,6 +454,10 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 detection["covariance_east_north_arcsec2"], (2, 2), positive_definite=True
             )
             _finite_matrix(detection["covariance_pixel_xy"], (2, 2), positive_definite=True)
+            _finite_matrix(detection["base_covariance_pixel_xy"], (2, 2), positive_definite=True)
+            _finite_matrix(detection["measured_moment_pixel2"], (2, 2), positive_definite=True)
+            if detection["covariance_global_scale"] < 1:
+                raise ValueError("invalid positional covariance scale")
             _finite_vector(detection["pixel_xy_zero_based"], 2)
             _finite_vector(detection["sep_second_moment_errors"], 3)
         if set(value["stationary_detection_ids"]) - ids:
@@ -704,14 +713,59 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
             raise ValueError("invalid observation set size or query artifacts")
         if not isinstance(value["set_quality"], dict):
             raise ValueError("invalid observation-set quality evidence")
+        selection = value["temporal_selection"]
+        if not isinstance(selection, dict):
+            raise ValueError("invalid temporal selection evidence")
         if value["set_quality"].get("synthetic_fixture") is True:
             if (
                 queries
                 or value["parents"]
                 or value["set_quality"].get("roi_pixels") not in (256, 1024)
+                or selection != {"method": "synthetic_fixture", "skipped_intervening": []}
             ):
                 raise ValueError("invalid synthetic observation-set identity")
         else:
+            if (
+                set(selection)
+                != {
+                    "method",
+                    "candidate_index",
+                    "member_count",
+                    "selected_identities",
+                    "skipped_intervening",
+                    "source_census_path",
+                    "source_census_sha256",
+                }
+                or selection["method"] != "retained_metadata_temporal_subsequence_v1"
+            ):
+                raise ValueError("invalid retained-census temporal selection fields")
+            if (
+                not relative_path(selection["source_census_path"])
+                or not HASH.fullmatch(selection["source_census_sha256"])
+                or selection["member_count"] != len(exposures)
+                or type(selection["candidate_index"]) is not int
+                or selection["candidate_index"] < 1
+                or not isinstance(selection["selected_identities"], list)
+                or len(selection["selected_identities"]) != len(exposures)
+                or not isinstance(selection["skipped_intervening"], list)
+            ):
+                raise ValueError("invalid temporal selection values")
+            selected_identity_rows = [
+                [e["row"][k] for k in ("filefracday", "field", "ccdid", "qid", "filtercode")]
+                for e in exposures
+            ]
+            if selection["selected_identities"] != selected_identity_rows:
+                raise ValueError("temporal selected member list differs from exposure rows")
+            if any(
+                not isinstance(item, dict)
+                or set(item) != {"identity", "obsjd", "pid"}
+                or not isinstance(item["identity"], list)
+                or len(item["identity"]) != 5
+                or not isinstance(item["obsjd"], str)
+                or not isinstance(item["pid"], str)
+                for item in selection["skipped_intervening"]
+            ):
+                raise ValueError("invalid skipped intervening metadata")
             query_hashes = {q.get("sha256") for q in queries if isinstance(q, dict)}
             if (
                 not queries

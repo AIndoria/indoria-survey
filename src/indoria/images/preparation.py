@@ -14,6 +14,8 @@ from indoria.images.fits import inspect
 from indoria.motion.extract import mask_from_ztf_bits
 from indoria.provenance.hashing import sha256_file
 
+ZTF_FILTER_HEADERS = {"zg": "ZTF_g", "zr": "ZTF_r", "zi": "ZTF_i"}
+
 
 @dataclass(frozen=True)
 class PreparedExposure:
@@ -142,11 +144,12 @@ def prepare_exposure(
     for key in ("FILTER", "FILTERID"):
         if key in header and key in mask_header and header[key] != mask_header[key]:
             raise ValueError(f"science/mask FITS {key} identity differs")
-    if (
-        "FILTER" in header
-        and str(header["FILTER"]).strip().lower() != str(row["filtercode"]).strip().lower()
-    ):
-        raise ValueError("science FITS filter does not match selected metadata row")
+    if "FILTER" in header:
+        archive_filter = str(row["filtercode"]).strip().lower()
+        header_filter = str(header["FILTER"]).strip().lower()
+        expected_header = ZTF_FILTER_HEADERS.get(archive_filter, "").lower()
+        if header_filter not in {archive_filter, expected_header}:
+            raise ValueError("science FITS filter does not match selected metadata row")
     for key in ("OBSMJD", "OBSJD", "SHUTOPEN", "DATE-OBS"):
         if key in header and key in mask_header and str(header[key]) != str(mask_header[key]):
             # Mask products may omit timestamps; when both carry one, require identity.

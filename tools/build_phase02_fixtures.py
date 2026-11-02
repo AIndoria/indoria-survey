@@ -156,6 +156,7 @@ def _build(out: Path) -> dict:
         "selection_config_sha256": hashlib.sha256(
             b"phase02-small-synthetic-fixture-v1"
         ).hexdigest(),
+        "temporal_selection": {"method": "synthetic_fixture", "skipped_intervening": []},
         "set_quality": {
             "synthetic_fixture": True,
             "roi_pixels": 256,

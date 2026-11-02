@@ -206,6 +206,9 @@ def detection_record(
         "pixel_xy_zero_based": [d.x, d.y],
         "covariance_east_north_arcsec2": [list(x) for x in d.covariance_arcsec2],
         "covariance_pixel_xy": [list(x) for x in d.centroid_covariance_pixel],
+        "base_covariance_pixel_xy": [list(x) for x in d.base_centroid_covariance_pixel],
+        "covariance_global_scale": d.covariance_scale,
+        "measured_moment_pixel2": [list(x) for x in d.measured_moment_pixel2],
         "flux_image_units": d.flux,
         "flux_error_image_units": d.flux_error,
         "snr": d.snr,
@@ -338,6 +341,7 @@ def run_detect_link(
                     config_sha256=config.normalized_sha256,
                     background_evidence=evidence,
                     background_maps=maps,
+                    covariance_scale=config.values["covariance"]["global_scale"],
                 )
             )
             background_evidence.append(evidence)

@@ -53,6 +53,7 @@ def _run_image_sequence(
             time_source="synthetic_tai_schedule",
             config_sha256=config.normalized_sha256,
             background_evidence=background,
+            covariance_scale=config.values["covariance"]["global_scale"],
         )
         frames.append(found)
         background_evidence.append(background)
