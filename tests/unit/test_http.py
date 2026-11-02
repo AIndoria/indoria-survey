@@ -151,7 +151,7 @@ def test_http_date_retry_after_is_respected(tmp_path):
 
     calls = []
     delays = []
-    retry_time = format_datetime(datetime.now(UTC) + timedelta(seconds=5), usegmt=True)
+    retry_time = format_datetime(datetime.now(UTC) + timedelta(seconds=20), usegmt=True)
 
     def handler(request):
         calls.append(request)
@@ -169,7 +169,7 @@ def test_http_date_retry_after_is_respected(tmp_path):
 
     asyncio.run(go())
     assert len(calls) == 2
-    assert 4 <= delays[0] <= 5
+    assert 18 <= delays[0] <= 20
 
 
 def test_malformed_retry_after_uses_bounded_backoff(tmp_path):
