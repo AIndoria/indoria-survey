@@ -1,0 +1,27 @@
+# Fully resolved frozen CPU inference environment, captured from the verified TF 1.12 image.
+absl-py==1.4.0
+astor==0.8.1
+dataclasses==0.8
+gast==0.7.0
+grpcio==1.48.2
+h5py==2.10.0
+importlib-metadata==4.8.3
+Keras==2.2.4
+Keras-Applications==1.0.8
+Keras-Preprocessing==1.1.2
+Markdown==3.3.7
+numpy==1.15.1
+Pillow==7.1.0
+pip==21.3.1
+protobuf==3.6.1
+PyYAML==6.0.1
+scipy==1.5.4
+setuptools==57.5.0
+six==1.17.0
+tensorboard==1.12.2
+tensorflow==1.12.0
+termcolor==1.1.0
+typing_extensions==4.1.1
+Werkzeug==2.0.3
+wheel==0.37.0
+zipp==3.6.0

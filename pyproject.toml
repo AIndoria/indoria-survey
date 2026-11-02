@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Reproducible public ZTF archive access and provenance"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-dependencies = ["httpx>=0.27,<1", "astropy>=6.1,<8", "numpy>=1.26,<3"]
+dependencies = ["httpx>=0.27,<1", "astropy>=6.1,<8", "numpy>=1.26,<3", "pillow>=10,<13"]
 
 [dependency-groups]
 dev = ["pytest>=8,<9", "pytest-asyncio>=0.24,<2", "pytest-socket>=0.7,<1", "ruff>=0.8,<1"]
@@ -20,9 +20,15 @@ indoria = "indoria.cli.main:main"
 packages = ["src/indoria"]
 
 [tool.pytest.ini_options]
-addopts = "-m 'not integration' --disable-socket --allow-unix-socket"
-markers = ["integration: public IRSA integration tests"]
+addopts = "-m 'not integration and not baseline_model and not baseline_download' --disable-socket --allow-unix-socket"
+testpaths = ["tests"]
+markers = [
+  "integration: public IRSA integration tests",
+  "baseline_model: executes a pinned heavyweight baseline model",
+  "baseline_download: explicitly downloads pinned upstream assets",
+]
 asyncio_mode = "auto"
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

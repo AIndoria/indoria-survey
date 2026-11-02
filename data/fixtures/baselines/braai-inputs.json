@@ -1,0 +1,27 @@
+{
+  "dataset_id": "braai-synthetic-engineering-v1",
+  "description": "Synthetic stamps for deterministic preprocessing and adapter tests only.",
+  "labels_status": "unlabeled",
+  "manifest_type": "baseline_inputs",
+  "records": [
+    {
+      "input_id": "synthetic-triplet",
+      "kind": "synthetic_alert_triplet",
+      "label": null,
+      "label_source": null,
+      "path": "data/fixtures/baselines/braai-synthetic-alert.json",
+      "sha256": "da24fb75b12f3a76cb1fba0378a642e322df9f1eae45d477d3ac64702949057e",
+      "size_bytes": 7120,
+      "source": {
+        "description": "Indoria-created deterministic synthetic engineering control; no astronomical truth labels",
+        "terms": "Indoria-generated fixture; no third-party input or external data rights asserted",
+        "upstream_repository": "AIndoria/indoria-survey",
+        "upstream_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": null
+      }
+    }
+  ],
+  "schema_version": 1,
+  "task": "braai_rb",
+  "terms": "Indoria-generated fixture; no third-party input or external data rights asserted"
+}

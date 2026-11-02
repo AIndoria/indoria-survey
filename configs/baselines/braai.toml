@@ -1,0 +1,17 @@
+plan_id = "phase-01"
+plan_sha256 = "3a6fb79cca699cd9023d757ad4112ca5b5685680e97d510cae9aad5e011b39fc"
+task = "braai_rb"
+model_id = "braai-d6-m7"
+upstream_repository = "https://github.com/dmitryduev/braai"
+upstream_revision = "9fb2259542ec4b0a7dfa485012a23dc15a3f4ce8"
+license = "MIT repository; no separate model/data license found, model artifacts retained locally only"
+dataset_manifest = "data/raw/baselines/braai/examples-inputs.json"
+model_directory = "data/raw/baselines/braai/models"
+preprocessing_id = "braai-d6-m7-old-normalization-v1"
+image = "indoria-survey/braai-m7:phase01"
+timeout_seconds = 3600
+threads = 1
+batch_sizes = [1, 32]
+warmup_calls = 1
+measured_repeats = 10
+diagnostic_threshold = 0.5

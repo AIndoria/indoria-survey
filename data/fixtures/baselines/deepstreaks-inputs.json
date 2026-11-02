@@ -1,0 +1,75 @@
+{
+  "dataset_id": "deepstreaks-synthetic-controls-v1",
+  "description": "Blank, seeded noise and drawn line controls. These are not labeled astronomical examples.",
+  "labels_status": "unlabeled",
+  "manifest_type": "baseline_inputs",
+  "records": [
+    {
+      "input_id": "blank",
+      "kind": "synthetic_image_control",
+      "label": null,
+      "label_source": null,
+      "path": "data/fixtures/baselines/deepstreaks/blank.png",
+      "sha256": "32c83d4263c03d3e651f5fb0d3ebcaa6c8bc10f259419b8173d86a25d3f96496",
+      "size_bytes": 86,
+      "source": {
+        "description": "Indoria-created deterministic synthetic engineering control; no astronomical truth labels",
+        "terms": "Indoria-generated fixture; no third-party input or external data rights asserted",
+        "upstream_repository": "AIndoria/indoria-survey",
+        "upstream_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": null
+      }
+    },
+    {
+      "input_id": "long-line",
+      "kind": "synthetic_image_control",
+      "label": null,
+      "label_source": null,
+      "path": "data/fixtures/baselines/deepstreaks/long-line.png",
+      "sha256": "be4880f44d5ffe95a66dad91f6755585b5eb085605eb83fbc9d33688de0db53e",
+      "size_bytes": 230,
+      "source": {
+        "description": "Indoria-created deterministic synthetic engineering control; no astronomical truth labels",
+        "terms": "Indoria-generated fixture; no third-party input or external data rights asserted",
+        "upstream_repository": "AIndoria/indoria-survey",
+        "upstream_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": null
+      }
+    },
+    {
+      "input_id": "seeded-noise",
+      "kind": "synthetic_image_control",
+      "label": null,
+      "label_source": null,
+      "path": "data/fixtures/baselines/deepstreaks/seeded-noise.png",
+      "sha256": "d34f2540e26bd86d56789f76eea309162807b2fddf0c91bf632e92553e0ea967",
+      "size_bytes": 6276,
+      "source": {
+        "description": "Indoria-created deterministic synthetic engineering control; no astronomical truth labels",
+        "terms": "Indoria-generated fixture; no third-party input or external data rights asserted",
+        "upstream_repository": "AIndoria/indoria-survey",
+        "upstream_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": null
+      }
+    },
+    {
+      "input_id": "short-line",
+      "kind": "synthetic_image_control",
+      "label": null,
+      "label_source": null,
+      "path": "data/fixtures/baselines/deepstreaks/short-line.png",
+      "sha256": "489512e1baa17c66bc4dcdb72d6e84870ab06170083851a1d92ff8cac81ca432",
+      "size_bytes": 101,
+      "source": {
+        "description": "Indoria-created deterministic synthetic engineering control; no astronomical truth labels",
+        "terms": "Indoria-generated fixture; no third-party input or external data rights asserted",
+        "upstream_repository": "AIndoria/indoria-survey",
+        "upstream_revision": "0000000000000000000000000000000000000000000000000000000000000000",
+        "url": null
+      }
+    }
+  ],
+  "schema_version": 1,
+  "task": "deepstreaks_branches",
+  "terms": "Indoria-generated fixture; no third-party input or external data rights asserted"
+}

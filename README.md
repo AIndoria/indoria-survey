@@ -30,3 +30,5 @@ INDORIA_RUN_INTEGRATION=1 uv run pytest -m integration -o addopts='' -v
 Downloaded science FITS products and all runs/caches are ignored by Git. Only small fixtures with confirmed redistribution terms and full provenance may be committed. Runtime provenance includes `plan_id` and `plan_sha256`; building, testing and fixture replay do not require the private planning repository.
 
 Phase 00 does not perform source detection, moving-object search, candidate linking, catalog identification or discovery assessment. FITS WCS inspection checks the supplied header and does not establish astrometric accuracy.
+
+Phase 01 documents isolated reproductions of published classifiers in [the baseline guide](docs/baselines.md); historical TensorFlow/Keras stacks are never core dependencies.

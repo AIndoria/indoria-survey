@@ -1,0 +1,17 @@
+plan_id = "phase-01"
+plan_sha256 = "3a6fb79cca699cd9023d757ad4112ca5b5685680e97d510cae9aad5e011b39fc"
+task = "deepstreaks_branches"
+model_id = "deepstreaks-vgg6-rb-sl-kd"
+upstream_repository = "https://github.com/dmitryduev/DeepStreaks"
+upstream_revision = "2eb648c3de552ec0ec90947d2af8a100f2b67ce1"
+license = "MIT source repository; no separate model/data license found, model artifacts retained locally only"
+dataset_manifest = "data/fixtures/baselines/deepstreaks-inputs.json"
+model_directory = "data/raw/baselines/deepstreaks/models"
+preprocessing_id = "deepstreaks-vgg6-grayscale-bilinear-144-v1"
+image = "indoria-survey/deepstreaks-vgg6:phase01"
+timeout_seconds = 3600
+threads = 1
+batch_sizes = [1, 32]
+warmup_calls = 1
+measured_repeats = 10
+diagnostic_threshold = 0.5

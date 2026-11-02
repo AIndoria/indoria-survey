@@ -1,0 +1,32 @@
+{
+  "attribution": "Created by Indoria Survey solely for engineering controls; not scientific evaluation data.",
+  "fixture_id": "phase01-synthetic-controls-v1",
+  "generated_files": {
+    "data/fixtures/baselines/braai-synthetic-alert.json": {
+      "sha256": "da24fb75b12f3a76cb1fba0378a642e322df9f1eae45d477d3ac64702949057e",
+      "size_bytes": 7120
+    },
+    "data/fixtures/baselines/deepstreaks/blank.png": {
+      "sha256": "32c83d4263c03d3e651f5fb0d3ebcaa6c8bc10f259419b8173d86a25d3f96496",
+      "size_bytes": 86
+    },
+    "data/fixtures/baselines/deepstreaks/long-line.png": {
+      "sha256": "be4880f44d5ffe95a66dad91f6755585b5eb085605eb83fbc9d33688de0db53e",
+      "size_bytes": 230
+    },
+    "data/fixtures/baselines/deepstreaks/seeded-noise.png": {
+      "sha256": "d34f2540e26bd86d56789f76eea309162807b2fddf0c91bf632e92553e0ea967",
+      "size_bytes": 6276
+    },
+    "data/fixtures/baselines/deepstreaks/short-line.png": {
+      "sha256": "489512e1baa17c66bc4dcdb72d6e84870ab06170083851a1d92ff8cac81ca432",
+      "size_bytes": 101
+    }
+  },
+  "generator": "tools/build_baseline_fixtures.py",
+  "manifest_type": "baseline_fixture",
+  "plan_id": "phase-01",
+  "plan_sha256": "3a6fb79cca699cd9023d757ad4112ca5b5685680e97d510cae9aad5e011b39fc",
+  "schema_version": 1,
+  "seed": 20261102
+}
