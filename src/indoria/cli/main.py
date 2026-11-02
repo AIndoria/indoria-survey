@@ -12,172 +12,402 @@ from pathlib import Path
 from indoria.archive.http import ArchiveClient
 from indoria.archive.irsa import SEARCH, QuerySpec, ScienceExposure, parse_csv, query_params
 from indoria.config import load_config
+from indoria.errors import ArchiveError, ConfigurationError, FitsError, ReplayError, SelectionError
 from indoria.images.fits import inspect
 from indoria.provenance.hashing import sha256_file
-from indoria.provenance.manifests import begin, finish, verify_manifest
-from indoria.provenance.storage import WriterLock
+from indoria.provenance.manifests import (
+    artifact_record,
+    begin,
+    environment_differences,
+    finish,
+    validate_fixture_manifest,
+    verify_artifact,
+    verify_manifest,
+)
+from indoria.provenance.storage import WriterLock, atomic_json
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(prog="indoria")
-    p.add_argument("--workspace", type=Path, default=Path("."))
-    p.add_argument("--config", type=Path, default=Path("configs/phase00.toml"))
-    p.add_argument("--run-id")
-    p.add_argument("--debug", action="store_true")
-    sub = p.add_subparsers(dest="command", required=True)
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ConfigurationError(message)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="indoria")
+    parser.add_argument("--workspace", type=Path, default=Path("."))
+    parser.add_argument("--config", type=Path, default=Path("configs/phase00.toml"))
+    parser.add_argument("--run-id")
+    parser.add_argument("--debug", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     for command in ("query", "fetch"):
-        c = sub.add_parser(command)
-        c.add_argument("--offline", action="store_true")
-        c.add_argument("--refresh", action="store_true")
+        child = sub.add_parser(command)
+        child.add_argument("--offline", action="store_true")
+        child.add_argument("--refresh", action="store_true")
     sub.choices["fetch"].add_argument("--query-run", required=True)
     sub.choices["fetch"].add_argument("--row", type=int, default=0)
-    i = sub.add_parser("inspect")
-    i.add_argument("--fits", required=True)
-    r = sub.add_parser("replay")
-    r.add_argument("--manifest", required=True)
-    a = p.parse_args()
-    root = a.workspace.resolve()
-    cp = (root / a.config).resolve()
-    cp.relative_to(root)
-    cfg = load_config(cp, root)
-    runid = a.run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", runid):
-        raise SystemExit("invalid run id")
-    run = (cfg.runs / runid).resolve()
-    run.relative_to(root)
+    inspect_parser = sub.add_parser("inspect")
+    inspect_parser.add_argument("--fits", required=True)
+    replay_parser = sub.add_parser("replay")
+    replay_parser.add_argument("--manifest", required=True)
+    return parser
+
+
+def _artifact_equal(left: dict, right: dict) -> bool:
+    return left == right
+
+
+def _run_query(root: Path, run: Path, config, args, transport) -> tuple[dict, dict]:
+    query = config.query
+    spec = QuerySpec(
+        float(query["ra_deg"]),
+        float(query["dec_deg"]),
+        datetime.fromisoformat(query["start_utc"]),
+        datetime.fromisoformat(query["end_utc"]),
+        *[query.get(key) for key in ("field", "ccdid", "qid", "filtercode", "filefracday")],
+    )
+    params = query_params(spec)
+    client = ArchiveClient(
+        root,
+        config.raw,
+        config.cache,
+        user_agent=config.network["user_agent"],
+        attempts=config.network["attempts"],
+        interval=config.network["interval_seconds"],
+        timeout=config.network["query_timeout_seconds"],
+        max_bytes=config.network["max_query_bytes"],
+        metadata_ttl=config.network["metadata_ttl_seconds"],
+        transport=transport,
+    )
+    path, _digest, _size = asyncio.run(
+        client.get(SEARCH, params, offline=args.offline, refresh=args.refresh)
+    )
+    try:
+        rows = parse_csv(path.read_bytes())
+    except (OSError, UnicodeError, ValueError) as error:
+        raise ArchiveError("invalid_metadata_schema") from error
+    metadata_artifact = artifact_record(
+        path,
+        root,
+        kind="metadata_csv",
+        media_type="text/csv",
+        source_service="irsa_ztf",
+        request_url=SEARCH,
+        request_params=params,
+        retrieved_at_utc=client.last_evidence["retrieved_at_utc"],
+        request_evidence=client.last_evidence,
+    )
+    manifest = {"inputs": [metadata_artifact]}
+    result = {
+        "rows": [row.row for row in rows],
+        "metadata_artifact": metadata_artifact,
+        "count": len(rows),
+    }
+    atomic_json(run / "query.json", result)
+    return result, manifest
+
+
+def _run_fetch(root: Path, run: Path, config, args, transport) -> tuple[dict, dict]:
+    parent = (root / args.query_run).resolve()
+    try:
+        parent.relative_to(root)
+        parent_manifest_path = parent / "manifest.json"
+        parent_manifest = verify_manifest(parent_manifest_path, root)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        raise SelectionError("invalid_query_run") from error
+    if parent_manifest["command"] != "query":
+        raise SelectionError("parent_run_is_not_query")
+    query_path = parent / "query.json"
+    try:
+        query = json.loads(query_path.read_text())
+        metadata_artifact = query["metadata_artifact"]
+        rows = query["rows"]
+        metadata_path = verify_artifact(metadata_artifact, root)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        raise SelectionError("query_run_missing_valid_metadata") from error
+    if (
+        len(parent_manifest["inputs"]) != 1
+        or not _artifact_equal(parent_manifest["inputs"][0], metadata_artifact)
+        or not isinstance(rows, list)
+    ):
+        raise SelectionError("query_artifact_link_mismatch")
+    try:
+        parsed_rows = [exposure.row for exposure in parse_csv(metadata_path.read_bytes())]
+        if parsed_rows != rows:
+            raise ValueError("query rows do not match selected metadata CSV")
+    except (OSError, ValueError) as error:
+        raise SelectionError("query_metadata_schema_mismatch") from error
+    if type(args.row) is not int or not 0 <= args.row < len(rows):
+        raise SelectionError("selected_row_out_of_range")
+    row = rows[args.row]
+    try:
+        exposure = ScienceExposure(row)
+        product_url = exposure.product_url
+    except (KeyError, TypeError, ValueError) as error:
+        raise SelectionError("invalid_selected_exposure") from error
+    client = ArchiveClient(
+        root,
+        config.raw,
+        config.cache,
+        user_agent=config.network["user_agent"],
+        attempts=config.network["attempts"],
+        interval=config.network["interval_seconds"],
+        timeout=config.network["product_timeout_seconds"],
+        max_bytes=config.network["max_product_bytes"],
+        transport=transport,
+    )
+    product_path, _, _ = asyncio.run(
+        client.get(
+            product_url,
+            offline=args.offline,
+            refresh=args.refresh,
+            media_type="application/fits",
+            kind="science_full",
+        )
+    )
+    product_artifact = artifact_record(
+        product_path,
+        root,
+        kind="science_full",
+        media_type="application/fits",
+        source_service="irsa_ztf",
+        request_url=product_url,
+        request_params=None,
+        retrieved_at_utc=client.last_evidence["retrieved_at_utc"],
+        request_evidence=client.last_evidence,
+        selected_row=row,
+        parent_ids=[metadata_artifact["artifact_id"]],
+    )
+    try:
+        inspection = inspect(product_path, row)
+    except (OSError, ValueError) as error:
+        raise FitsError("invalid_science_fits") from error
+    parent_reference = {
+        "path": parent.relative_to(root).as_posix(),
+        "manifest_sha256": sha256_file(parent_manifest_path)[0],
+    }
+    result = {
+        "product_artifact": product_artifact,
+        "metadata_artifact": metadata_artifact,
+        "metadata_row": row,
+        "selected_row_index": args.row,
+        "query_manifest_sha256": parent_reference["manifest_sha256"],
+        "inspection": inspection,
+    }
+    atomic_json(run / "inspection.json", result)
+    return result, {"inputs": [metadata_artifact, product_artifact], "parents": [parent_reference]}
+
+
+def _verify_fetch_chain(manifest: dict, manifest_path: Path, root: Path) -> tuple[dict, Path]:
+    if manifest["command"] != "fetch" or len(manifest["parents"]) != 1:
+        raise ReplayError("replay_requires_fetch_manifest")
+    run = manifest_path.parent
+    try:
+        record = json.loads((run / "inspection.json").read_text())
+        metadata = record["metadata_artifact"]
+        product = record["product_artifact"]
+        row = record["metadata_row"]
+        index = record["selected_row_index"]
+        if type(index) is not int or index < 0:
+            raise ValueError("invalid selected row index")
+        if len(manifest["inputs"]) != 2 or not _artifact_equal(manifest["inputs"][0], metadata):
+            raise ValueError("fetch metadata linkage mismatch")
+        if not _artifact_equal(manifest["inputs"][1], product):
+            raise ValueError("fetch product linkage mismatch")
+        if product["kind"] != "science_full" or metadata["kind"] != "metadata_csv":
+            raise ValueError("fetch artifact kinds mismatch")
+        if product["parent_artifact_ids"] != [metadata["artifact_id"]]:
+            raise ValueError("product parent artifact link mismatch")
+        if product["selected_row_identity"] != {
+            key: str(row[key])
+            for key in ("pid", "filefracday", "field", "ccdid", "qid", "filtercode")
+        }:
+            raise ValueError("product selected row identity mismatch")
+        query_run = (root / manifest["parents"][0]["path"]).resolve()
+        query_run.relative_to(root.resolve())
+        query_manifest_path = query_run / "manifest.json"
+        if sha256_file(query_manifest_path)[0] != manifest["parents"][0]["manifest_sha256"]:
+            raise ValueError("query parent manifest digest mismatch")
+        query_manifest = verify_manifest(query_manifest_path, root)
+        if query_manifest["command"] != "query" or query_manifest["inputs"] != [metadata]:
+            raise ValueError("query metadata artifact linkage mismatch")
+        query_record = json.loads((query_run / "query.json").read_text())
+        if query_record["metadata_artifact"] != metadata:
+            raise ValueError("query output metadata artifact mismatch")
+        query_config = json.loads((query_run / "config.json").read_text())["normalized_config"][
+            "query"
+        ]
+        query_spec = QuerySpec(
+            float(query_config["ra_deg"]),
+            float(query_config["dec_deg"]),
+            datetime.fromisoformat(query_config["start_utc"]),
+            datetime.fromisoformat(query_config["end_utc"]),
+            *[
+                query_config.get(key)
+                for key in ("field", "ccdid", "qid", "filtercode", "filefracday")
+            ],
+        )
+        if metadata["request_url"] != SEARCH or metadata["request_params"] != query_params(
+            query_spec
+        ):
+            raise ValueError("query request differs from recorded configuration")
+        query_rows = query_record["rows"]
+        if index >= len(query_rows) or query_rows[index] != row:
+            raise ValueError("selected row is not in linked query response")
+        metadata_path = verify_artifact(metadata, root)
+        parsed_rows = [exposure.row for exposure in parse_csv(metadata_path.read_bytes())]
+        if parsed_rows != query_rows:
+            raise ValueError("linked metadata CSV differs from query rows")
+        product_path = verify_artifact(product, root)
+        if product["request_url"] != ScienceExposure(row).product_url:
+            raise ValueError("product request URL differs from selected exposure")
+        if record.get("query_manifest_sha256") != manifest["parents"][0]["manifest_sha256"]:
+            raise ValueError("query manifest digest differs in inspection record")
+        if record.get("inspection") != inspect(product_path, row):
+            raise ValueError("recorded FITS inspection differs from current inspection")
+        return record, product_path
+    except ReplayError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ReplayError("fetch_provenance_chain_invalid") from error
+
+
+def _replay(root: Path, manifest_path: Path) -> dict:
+    try:
+        manifest_path.resolve().relative_to(root.resolve())
+    except ValueError as error:
+        raise ReplayError("manifest_outside_workspace") from error
+    try:
+        data = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ReplayError("manifest_unreadable") from error
+    if isinstance(data, dict) and data.get("manifest_type") == "fixture":
+        try:
+            fixture = validate_fixture_manifest(data)
+            base = manifest_path.parent.resolve()
+            base.relative_to(root.resolve())
+            for filename, info in fixture["files"].items():
+                path = (base / filename).resolve()
+                path.relative_to(root.resolve())
+                if sha256_file(path) != (info["sha256"], info["size_bytes"]):
+                    raise ValueError("fixture file integrity failure")
+            inspection = inspect(base / "science-32.fits", fixture["metadata_row"])
+            return {"fixture": fixture["fixture"], "inspection": inspection}
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            raise ReplayError("fixture_manifest_invalid") from error
+    try:
+        manifest = verify_manifest(manifest_path, root)
+        record, product_path = _verify_fetch_chain(manifest, manifest_path, root)
+        environment = json.loads((manifest_path.parent / "environment.json").read_text())
+        return {
+            "inspection": inspect(product_path, record["metadata_row"]),
+            "environment_differences": environment_differences(environment),
+        }
+    except ReplayError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ReplayError("run_manifest_invalid") from error
+
+
+def main(argv: list[str] | None = None, *, transport=None) -> None:
+    try:
+        args = _parser().parse_args(argv)
+    except ConfigurationError as error:
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error": error.code,
+                    "message": str(error),
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(error.exit_code)
+    root = args.workspace.resolve()
+    try:
+        config_path = (root / args.config).resolve()
+        config_path.relative_to(root)
+        config = load_config(config_path, root)
+    except (OSError, ValueError) as error:
+        detail = ConfigurationError("invalid configuration")
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error": detail.code,
+                    "message": str(error),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(detail.exit_code)
+    run_id = (
+        args.run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id):
+        error = ConfigurationError("invalid run id")
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error": error.code,
+                    "message": str(error),
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(error.exit_code)
+    run = (config.runs / run_id).resolve()
+    try:
+        run.relative_to(root)
+    except ValueError:
+        error = ConfigurationError("run path escapes workspace")
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error": error.code,
+                    "message": str(error),
+                }
+            ),
+            file=sys.stderr,
+        )
+        raise SystemExit(error.exit_code)
     try:
         with WriterLock(root):
             manifest = begin(
                 root,
                 run,
-                cfg,
-                a.command,
-                vars(a) | {"workspace": ".", "config": a.config.as_posix()},
+                config,
+                args.command,
+                vars(args) | {"workspace": ".", "config": args.config.as_posix()},
             )
             try:
-                if a.command == "query":
-                    q = cfg.query
-                    spec = QuerySpec(
-                        float(q["ra_deg"]),
-                        float(q["dec_deg"]),
-                        datetime.fromisoformat(q["start_utc"]),
-                        datetime.fromisoformat(q["end_utc"]),
-                        *[q.get(k) for k in ("field", "ccdid", "qid", "filtercode", "filefracday")],
-                    )
-                    client = ArchiveClient(
-                        root,
-                        cfg.raw,
-                        cfg.cache,
-                        user_agent=cfg.network["user_agent"],
-                        attempts=cfg.network["attempts"],
-                        interval=cfg.network["interval_seconds"],
-                        timeout=cfg.network["query_timeout_seconds"],
-                        max_bytes=cfg.network["max_query_bytes"],
-                        metadata_ttl=cfg.network["metadata_ttl_seconds"],
-                    )
-                    path, digest, size = asyncio.run(
-                        client.get(SEARCH, query_params(spec), offline=a.offline, refresh=a.refresh)
-                    )
-                    rows = parse_csv(path.read_bytes())
-                    out = {
-                        "rows": [x.row for x in rows],
-                        "metadata": client.last_evidence,
-                        "metadata_sha256": digest,
-                        "metadata_size_bytes": size,
-                        "count": len(rows),
-                    }
-                    dest = run / "query.json"
-                    dest.write_text(json.dumps(out, sort_keys=True) + "\n")
-                elif a.command == "fetch":
-                    parent = (root / a.query_run).resolve()
-                    parent.relative_to(root)
-                    pm = verify_manifest(parent / "manifest.json", root)
-                    q = json.loads((parent / "query.json").read_text())
-                    row = q["rows"][a.row]
-                    exp = ScienceExposure(row)
-                    client = ArchiveClient(
-                        root,
-                        cfg.raw,
-                        cfg.cache,
-                        user_agent=cfg.network["user_agent"],
-                        attempts=cfg.network["attempts"],
-                        interval=cfg.network["interval_seconds"],
-                        timeout=cfg.network["product_timeout_seconds"],
-                        max_bytes=cfg.network["max_product_bytes"],
-                    )
-                    path, digest, size = asyncio.run(
-                        client.get(
-                            exp.product_url,
-                            offline=a.offline,
-                            refresh=a.refresh,
-                            media_type="application/fits",
-                            kind="science_full",
-                        )
-                    )
-                    out = {
-                        "path": path.relative_to(root).as_posix(),
-                        "sha256": digest,
-                        "size_bytes": size,
-                        "inspection": inspect(path, row),
-                        "source_url": exp.product_url,
-                        "metadata_row": row,
-                        "query_manifest_sha256": sha256_file(parent / "manifest.json")[0],
-                        "product_request": client.last_evidence,
-                    }
-                    dest = run / "inspection.json"
-                    dest.write_text(json.dumps(out, sort_keys=True) + "\n")
-                    manifest["parents"] = [
-                        {
-                            "path": parent.relative_to(root).as_posix(),
-                            "manifest_sha256": sha256_file(parent / "manifest.json")[0],
-                        }
-                    ]
-                elif a.command == "inspect":
-                    path = (root / a.fits).resolve()
-                    path.relative_to(root)
-                    out = {"sha256": sha256_file(path)[0], "inspection": inspect(path)}
-                    dest = run / "inspection.json"
-                    dest.write_text(json.dumps(out, sort_keys=True) + "\n")
+                if args.command == "query":
+                    result, additions = _run_query(root, run, config, args, transport)
+                elif args.command == "fetch":
+                    result, additions = _run_fetch(root, run, config, args, transport)
+                elif args.command == "inspect":
+                    fits_path = (root / args.fits).resolve()
+                    fits_path.relative_to(root)
+                    try:
+                        details = inspect(fits_path)
+                    except (OSError, ValueError) as error:
+                        raise FitsError("invalid_fits") from error
+                    result = {"sha256": sha256_file(fits_path)[0], "inspection": details}
+                    additions = {"inputs": [], "parents": []}
+                    atomic_json(run / "inspection.json", result)
                 else:
-                    path = (root / a.manifest).resolve()
-                    path.relative_to(root)
-                    if (
-                        path.name == "manifest.json"
-                        and json.loads(path.read_text()).get("manifest_type") == "fixture"
-                    ):
-                        data = json.loads(path.read_text())
-                        base = path.parent
-                        for name, info in data["files"].items():
-                            if sha256_file(base / name) != (info["sha256"], info["size_bytes"]):
-                                raise ValueError("fixture integrity failure")
-                        out = {
-                            "fixture": data["fixture"],
-                            "inspection": inspect(base / "science-32.fits", data["metadata_row"]),
-                        }
-                    else:
-                        pm = verify_manifest(path, root)
-                        for parent_ref in pm.get("parents", []):
-                            parent_path = (root / parent_ref["path"]).resolve()
-                            parent_path.relative_to(root)
-                            parent_manifest = parent_path / "manifest.json"
-                            verify_manifest(parent_manifest, root)
-                            if sha256_file(parent_manifest)[0] != parent_ref["manifest_sha256"]:
-                                raise ValueError("parent manifest digest mismatch")
-                        ip = path.parent / "inspection.json"
-                        data = json.loads(ip.read_text())
-                        fits_path = (root / data["path"]).resolve()
-                        fits_path.relative_to(root)
-                        if sha256_file(fits_path) != (data["sha256"], data["size_bytes"]):
-                            raise ValueError("input artifact integrity failure")
-                        out = {"inspection": inspect(fits_path, data["metadata_row"])}
-                        if (
-                            data.get("query_manifest_sha256")
-                            and sha256_file((root / pm["parents"][0]["path"]) / "manifest.json")[0]
-                            != data["query_manifest_sha256"]
-                        ):
-                            raise ValueError("parent query manifest mismatch")
-                    dest = run / "inspection.json"
-                    dest.write_text(json.dumps(out, sort_keys=True) + "\n")
+                    manifest_path = (root / args.manifest).resolve()
+                    result = _replay(root, manifest_path)
+                    additions = {"inputs": [], "parents": []}
+                    atomic_json(run / "inspection.json", result)
+                manifest.update(additions)
                 finish(run, manifest, "success")
                 print(
                     json.dumps(
@@ -185,38 +415,39 @@ def main() -> None:
                             "schema_version": 1,
                             "status": "success",
                             "run_path": run.relative_to(root).as_posix(),
-                            "result": out,
+                            "result": result,
                         },
                         sort_keys=True,
                     )
                 )
-            except BaseException as exc:
+            except BaseException as error:
                 try:
-                    finish(
-                        run, manifest, "failed", error_code=getattr(exc, "code", type(exc).__name__)
+                    atomic_json(
+                        run / "failure.json", {"error": type(error).__name__, "message": str(error)}
                     )
-                except OSError:
-                    pass
-                try:
-                    (run / "failure.json").write_text(
-                        json.dumps(
-                            {"error": type(exc).__name__, "message": str(exc)}, sort_keys=True
-                        )
-                        + "\n"
+                    finish(
+                        run,
+                        manifest,
+                        "failed",
+                        error_code=getattr(error, "code", type(error).__name__),
                     )
                 except OSError:
                     pass
                 raise
     except KeyboardInterrupt:
-        print(json.dumps({"status": "interrupted", "error": "interrupted"}), file=sys.stderr)
+        print(
+            json.dumps({"schema_version": 1, "status": "interrupted", "error": "interrupted"}),
+            file=sys.stderr,
+        )
         raise SystemExit(130)
-    except Exception as exc:  # noqa: BLE001 - CLI boundary maps expected domain and unexpected failures
-        code = getattr(exc, "code", "internal_error")
-        exitcode = getattr(exc, "exit_code", 1)
+    except Exception as error:  # noqa: BLE001 - CLI boundary maps unexpected failures to JSON.
+        code = getattr(error, "code", "internal_error")
+        exit_code = getattr(error, "exit_code", 1)
         print(
             json.dumps(
-                {"schema_version": 1, "status": "failed", "error": code, "message": str(exc)}
+                {"schema_version": 1, "status": "failed", "error": code, "message": str(error)},
+                sort_keys=True,
             ),
             file=sys.stderr,
         )
-        raise SystemExit(exitcode)
+        raise SystemExit(exit_code)

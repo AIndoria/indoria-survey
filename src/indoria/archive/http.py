@@ -89,6 +89,28 @@ class ArchiveClient:
                 raise IntegrityError("cache_integrity_error")
             age = time.time() - rec["retrieved_epoch"]
             if kind != "metadata_csv" or offline or age <= self.metadata_ttl:
+                self.last_evidence = {
+                    **rec,
+                    "request_url": url,
+                    "canonical_params": params,
+                    "request_key": key,
+                    "cache_hit": True,
+                    "source_service": rec.get("source_service", "irsa_ztf"),
+                    "response_headers": rec.get(
+                        "response_headers",
+                        {
+                            name: value
+                            for name, value in {
+                                "content-type": rec.get("media_type"),
+                                "content-length": rec.get("content_length"),
+                                "etag": rec.get("etag"),
+                                "last-modified": rec.get("last_modified"),
+                            }.items()
+                            if value is not None
+                        },
+                    ),
+                    "attempts": [],
+                }
                 return p, h, n
         elif offline:
             raise OfflineError("offline_cache_miss")
@@ -182,16 +204,36 @@ class ArchiveClient:
                                     "size_bytes": size,
                                     "retrieved_at_utc": now,
                                     "retrieved_epoch": time.time(),
+                                    "request_url": url,
+                                    "canonical_params": params,
+                                    "request_key": key,
+                                    "cache_hit": False,
+                                    "source_service": "irsa_ztf",
                                     "url": str(resp.url),
                                     "status": resp.status_code,
                                     "content_length": declared,
                                     "etag": resp.headers.get("etag"),
                                     "last_modified": resp.headers.get("last-modified"),
+                                    "response_headers": {
+                                        name.lower(): value
+                                        for name, value in resp.headers.items()
+                                        if name.lower()
+                                        in {
+                                            "content-type",
+                                            "content-length",
+                                            "content-encoding",
+                                            "etag",
+                                            "last-modified",
+                                        }
+                                    },
                                     "media_type": media_type,
                                     "kind": kind,
                                     "attempts": attempts
                                     + [{"attempt": attempt + 1, "status": resp.status_code}],
                                 }
+                                record["attempts"] = attempts + [
+                                    {"attempt": attempt + 1, "status": resp.status_code}
+                                ]
                                 atomic_json(index, record)
                                 self.last_evidence = record
                                 return dest, digest, size

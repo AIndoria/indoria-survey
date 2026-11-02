@@ -101,7 +101,7 @@ def load_config(path: Path, workspace: Path) -> AppConfig:
     n = raw["network"]
     caps = {
         "attempts": 3,
-        "interval_seconds": 1,
+        "interval_seconds": 1.0,
         "query_timeout_seconds": 60,
         "product_timeout_seconds": 180,
         "max_query_bytes": 2097152,

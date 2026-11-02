@@ -20,7 +20,7 @@ indoria = "indoria.cli.main:main"
 packages = ["src/indoria"]
 
 [tool.pytest.ini_options]
-addopts = "-m 'not integration' --disable-socket"
+addopts = "-m 'not integration' --disable-socket --allow-unix-socket"
 markers = ["integration: public IRSA integration tests"]
 asyncio_mode = "auto"
 
