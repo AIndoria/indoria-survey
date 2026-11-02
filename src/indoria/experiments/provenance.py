@@ -19,6 +19,7 @@ def source_identity(root: Path) -> dict:
         *root.glob("tests/unit/test_motion*.py"),
         root / "pyproject.toml",
         root / "uv.lock",
+        root / ".gitignore",
         root / "README.md",
         root / "docs/phase02.md",
         root / "tools/build_phase02_fixtures.py",

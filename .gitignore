@@ -17,4 +17,4 @@ data/derived/
 runs/
 *.part
 *.tmp
-.indoria-write.lock/
+.indoria-write.lock
