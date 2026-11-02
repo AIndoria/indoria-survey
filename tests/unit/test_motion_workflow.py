@@ -1,0 +1,70 @@
+import json
+import shutil
+from pathlib import Path
+
+from indoria.experiments.config import load_phase02_config
+from indoria.experiments.tier_a import evaluate_tier_a, run_tier_a_grid
+from indoria.experiments.workflow import replay_motion_run, run_detect_link
+
+
+def _workspace(root: Path) -> Path:
+    root.mkdir(parents=True)
+    fixture = Path(__file__).parents[2] / "data/fixtures/phase02"
+    shutil.copytree(fixture, root / "data/fixtures/phase02")
+    shutil.copytree(Path(__file__).parents[2] / "configs/phase02", root / "configs/phase02")
+    return root
+
+
+def test_mocked_full_detect_link_replay_after_workspace_relocation_and_no_cache(tmp_path):
+    original = _workspace(tmp_path / "first")
+    config = load_phase02_config(original / "configs/phase02/detect-link.toml", original)
+    result = run_detect_link(
+        original, "workflow-first", config, Path("data/fixtures/phase02/observation-set.json")
+    )
+    manifest_path = original / result["run_path"] / "manifest.json"
+    replay = replay_motion_run(original, manifest_path)
+    assert replay["status"] == "success"
+    assert result["exposure_count"] == 6
+    assert result["candidate_count"] > 0
+
+    relocated = _workspace(tmp_path / "elsewhere" / "copied")
+    shutil.copytree(original / "runs", relocated / "runs")
+    (relocated / "data/cache").mkdir(parents=True)
+    replayed = replay_motion_run(relocated, relocated / result["run_path"] / "manifest.json")
+    assert replayed["status"] == "success"
+    assert replayed["source_run"] == result["run_path"]
+    for path in relocated.joinpath("runs/phase02/workflow-first").glob("*.json"):
+        text = path.read_text()
+        assert str(original) not in text
+        assert "../" not in text
+
+
+def test_phase02_fixture_schema_and_product_hashes_are_valid():
+    root = Path(__file__).parents[2]
+    manifest = json.loads((root / "data/fixtures/phase02/observation-set.json").read_text())
+    assert manifest["schema_name"] == "observation_set"
+    assert len(manifest["exposures"]) == 6
+    for exposure in manifest["exposures"]:
+        assert exposure["mask"]["sha256"]
+        assert exposure["science"]["sha256"]
+
+
+def test_small_deterministic_tier_a_run_and_post_output_evaluation(tmp_path):
+    root = tmp_path / "tier-a"
+    root.mkdir()
+    config_dir = root / "configs/phase02"
+    config_dir.mkdir(parents=True)
+    source_config = Path(__file__).parents[2] / "configs/phase02/inject-grid.toml"
+    config_path = config_dir / "inject-grid.toml"
+    config_path.write_text(
+        source_config.read_text().replace("tier_a_size_px = 1024", "tier_a_size_px = 512")
+    )
+    config = load_phase02_config(config_path, root)
+    run = run_tier_a_grid(root, "tier-a-smoke", config, full=False)
+    assert run["complete"] and run["scenario_count"] == 16
+    manifest_path = root / run["run_path"] / "manifest.json"
+    metrics = evaluate_tier_a(root, manifest_path)
+    assert metrics["scenario_count"] == 16
+    assert metrics["denominators"]["visible_appearances"] > 0
+    assert "velocity_error_median_arcsec_min" in metrics["metrics"]
+    assert metrics["target_scenario_count"] == 512

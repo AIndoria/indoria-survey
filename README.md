@@ -1,5 +1,7 @@
 # Indoria Survey
 
+Phase 02 classical candidate extraction, short-baseline linking, and controlled injection workflows are documented in [docs/phase02.md](docs/phase02.md).
+
 Phase 00 software for public ZTF archive access through IRSA. It provides a typed metadata query, full science FITS retrieval, SHA-256 content storage, basic FITS/WCS inspection and offline replay. No credentials are read or required.
 
 ## Install and verify

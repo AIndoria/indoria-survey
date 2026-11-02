@@ -13,7 +13,9 @@ TIME_KEYS = ("OBSJD", "OBSMJD", "SHUTOPEN", "DATE-OBS", "JD", "MJD-OBS")
 
 def inspect(path: Path, archive_row: dict[str, str] | None = None) -> dict[str, object]:
     try:
-        with fits.open(path, mode="readonly", memmap=True, checksum=True) as hdus:
+        # memmap=False is required for valid unsigned integer FITS images that
+        # use the standard BZERO/BSCALE convention (including ZTF bit masks).
+        with fits.open(path, mode="readonly", memmap=False, checksum=True) as hdus:
             hdus.verify("exception")
             images = []
             for ix, hdu in enumerate(hdus):

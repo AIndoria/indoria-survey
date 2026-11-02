@@ -73,12 +73,16 @@ class ArchiveClient:
         refresh=False,
         media_type="text/csv",
         kind="metadata_csv",
+        max_bytes: int | None = None,
     ) -> tuple[Path, str, int]:
         if not safe_url(url):
             raise ArchiveError("url_not_allowed")
         if offline and refresh:
             raise OfflineError("offline_refresh_invalid")
         key = request_key(url, params)
+        byte_limit = self.max_bytes if max_bytes is None else max_bytes
+        if type(byte_limit) is not int or not 0 < byte_limit <= self.max_bytes:
+            raise IntegrityError("invalid_request_byte_limit")
         index = self.cache / f"{key}.json"
         if index.exists() and not refresh:
             rec = json.loads(index.read_text())
@@ -163,14 +167,14 @@ class ArchiveClient:
                                 ):
                                     raise ArchiveError("unexpected_content_encoding")
                                 declared = resp.headers.get("content-length")
-                                if declared and int(declared) > self.max_bytes:
+                                if declared and int(declared) > byte_limit:
                                     raise IntegrityError("content_length_over_limit")
                                 h = hashlib.sha256()
                                 size = 0
                                 with temp.open("wb") as f:
                                     async for block in resp.aiter_bytes():
                                         size += len(block)
-                                        if size > self.max_bytes:
+                                        if size > byte_limit:
                                             raise IntegrityError("response_over_limit")
                                         f.write(block)
                                         h.update(block)
@@ -187,7 +191,9 @@ class ArchiveClient:
                                     or b"pid," not in body[:1024]
                                 ):
                                     raise ArchiveError("invalid_metadata_payload")
-                                if kind == "science_full" and not body.startswith(b"SIMPLE  ="):
+                                if kind in {"science_full", "mask_full"} and not body.startswith(
+                                    b"SIMPLE  ="
+                                ):
                                     raise ArchiveError("invalid_fits_payload")
                                 digest = h.hexdigest()
                                 dest = publish(

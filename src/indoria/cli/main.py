@@ -49,6 +49,23 @@ def _parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("--fits", required=True)
     replay_parser = sub.add_parser("replay")
     replay_parser.add_argument("--manifest", required=True)
+    motion = sub.add_parser("motion")
+    motion_sub = motion.add_subparsers(dest="motion_command", required=True, parser_class=_Parser)
+    acquire = motion_sub.add_parser("acquire")
+    acquire.add_argument("--config", type=Path, default=Path("configs/phase02/acquire.toml"))
+    acquire.add_argument("--offline", action="store_true")
+    detect = motion_sub.add_parser("detect-link")
+    detect.add_argument("--config", type=Path, default=Path("configs/phase02/detect-link.toml"))
+    detect.add_argument("--observations", type=Path, required=True)
+    inject = motion_sub.add_parser("inject")
+    inject.add_argument("--config", type=Path, default=Path("configs/phase02/inject-grid.toml"))
+    inject.add_argument("--observations", type=Path)
+    inject.add_argument("--tier", choices=("A", "B"), default="A")
+    evaluate = motion_sub.add_parser("evaluate")
+    evaluate.add_argument("--truth", type=Path, required=True)
+    evaluate.add_argument("--run-manifest", type=Path, required=True)
+    motion_replay = motion_sub.add_parser("replay")
+    motion_replay.add_argument("--manifest", type=Path, required=True)
     return parser
 
 
@@ -325,6 +342,36 @@ def main(argv: list[str] | None = None, *, transport=None) -> None:
         )
         raise SystemExit(error.exit_code)
     root = args.workspace.resolve()
+    if args.command == "motion":
+        try:
+            from indoria.cli.motion import run_motion
+
+            result = run_motion(root, args, transport=transport)
+            print(
+                json.dumps(
+                    {"schema_version": 1, "status": "success", "result": result},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+            return
+        except KeyboardInterrupt:
+            print(
+                json.dumps({"schema_version": 1, "status": "interrupted", "error": "interrupted"}),
+                file=sys.stderr,
+            )
+            raise SystemExit(130)
+        except Exception as error:  # noqa: BLE001 - stable motion CLI error boundary.
+            code = getattr(error, "code", "internal_error")
+            exit_code = getattr(error, "exit_code", 1)
+            print(
+                json.dumps(
+                    {"schema_version": 1, "status": "failed", "error": code, "message": str(error)},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(exit_code)
     try:
         config_path = (root / args.config).resolve()
         config_path.relative_to(root)

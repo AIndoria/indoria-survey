@@ -37,6 +37,10 @@ class FitsError(IndoriaError):
     exit_code = 5
 
 
+class CapacityError(FitsError):
+    code = "capacity_exceeded"
+
+
 class ReplayError(IndoriaError):
     code = "replay_error"
     exit_code = 5

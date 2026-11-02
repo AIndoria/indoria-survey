@@ -1,0 +1,107 @@
+[plan]
+id = "phase-02"
+sha256 = "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a"
+
+[paths]
+raw = "data/raw"
+cache = "data/cache"
+runs = "runs"
+derived = "data/derived"
+
+[acquisition]
+filters = ["zr"]
+roi_px = 1024
+min_exposures = 4
+max_exposures = 8
+min_span_minutes = 20
+max_span_minutes = 120
+min_gap_minutes = 2
+max_gap_minutes = 40
+centers_stage_1 = [[292.9311, 12.75], [297.1269, 19.95], [291.416, 34.35]]
+centers_stage_2 = [[296.6518, 41.55], [305.2686, 41.55], [292.091, 55.95]]
+stage_1_start_utc = "2018-08-03T00:00:00Z"
+stage_2_start_utc = "2018-11-15T00:00:00Z"
+
+[preparation]
+mask_policy = "ztf-science-mask-bad-bits-v1"
+bad_bits = 6141
+allowed_source_bits = [1, 11]
+unknown_bits_masked = true
+roi_pixels = 1024
+minimum_overlap = 0.70
+minimum_usable_fraction = 0.70
+registration_max_offset_arcsec = 0.5
+registration_max_scatter_arcsec = 0.5
+seeing_min_px = 1.5
+seeing_max_px = 6.0
+time_consistency_seconds = 1.0
+pixel_scale_min_arcsec = 0.5
+pixel_scale_max_arcsec = 2.0
+
+[extraction]
+background_mesh_px = 64
+threshold_sigma = 3.0
+min_area_px = 5
+filter_kernel = [[1, 2, 1], [2, 4, 2], [1, 2, 1]]
+deblend_thresholds = 32
+deblend_contrast = 0.005
+aperture_seeing_multiplier = 1.5
+minimum_snr = 5.0
+fwhm_seeing_ratio_min = 0.6
+fwhm_seeing_ratio_max = 3.0
+axis_ratio_max = 3.5
+centroid_window_sigma = 2.354820045
+centroid_window_radius_sigma = 3.0
+registration_floor_arcsec = 0.2
+
+[stationary]
+radius_arcsec = 1.0
+min_exposures = 3
+min_span_minutes = 20
+max_group_diameter_arcsec = 2.0
+max_reduced_chi2 = 3.0
+max_mahalanobis = 3.0
+max_center_offset_arcsec = 1.0
+
+[linking]
+min_members = 4
+min_span_minutes = 20
+max_span_minutes = 120
+min_speed_arcsec_min = 0.3
+max_speed_arcsec_min = 30.0
+max_reduced_chi2 = 3.0
+max_mahalanobis = 3.5
+max_residual_arcsec = 1.5
+min_displacement_arcsec = 3.0
+min_displacement_sigma = 5.0
+minimum_speed_snr = 5.0
+maximum_missed_exposures = 2
+minimum_seed_gap_minutes = 10.0
+
+[injection]
+seed = 20261102
+snr_grid = [3, 5, 10, 20]
+speed_grid_arcsec_min = [0.3, 1, 5, 15]
+direction_grid_deg = [0, 90, 180, 270]
+fractional_positions = [[0.15, 0.35], [0.65, 0.85]]
+available_exposure_counts = [4, 6]
+missing_exposure_indices = ["none", 2]
+exposure_seconds = 30.0
+tier_a_size_px = 1024
+temporal_step_seconds = 1.0
+max_motion_step_px = 0.1
+pixel_quadrature = 5
+gain_fallback = ["exact", "approximate", "omitted"]
+
+[limits]
+metadata_queries = 18
+candidate_windows = 3
+product_pairs = 24
+product_bytes = 6442450944
+active_seconds = 10800
+detections_per_exposure = 20000
+seed_pairs = 200000
+active_hypotheses = 100000
+final_hypotheses = 10000
+linker_seconds = 600
+tier_hours = 4

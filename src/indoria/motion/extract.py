@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 
 import numpy as np
@@ -58,6 +60,15 @@ class Detection:
     axis_ratio: float
     flags: int
     second_moment_errors: tuple[float, float, float]
+    eligible: bool = True
+    quality_reasons: tuple[str, ...] = ()
+    aperture_mask_fraction: float = 0.0
+    centroid_covariance_pixel: tuple[tuple[float, float], tuple[float, float]] = (
+        (0.0, 0.0),
+        (0.0, 0.0),
+    )
+    exposure_seconds: float = 0.0
+    time_source: str = "unknown"
 
 
 def _offset(wcs: WCS, x: float, y: float, x0: float, y0: float) -> np.ndarray:
@@ -78,6 +89,11 @@ def extract_candidates(
     registration_scatter_arcsec: float,
     gain_e_per_unit: float | None = None,
     threshold_sigma: float = 3.0,
+    exposure_seconds: float = 0.0,
+    time_source: str = "unknown",
+    config_sha256: str | None = None,
+    background_evidence: dict | None = None,
+    background_maps: dict | None = None,
 ) -> list[Detection]:
     data = np.ascontiguousarray(image, dtype=np.float64)
     bad = np.asarray(mask, dtype=bool)
@@ -92,6 +108,22 @@ def extract_candidates(
     rms = background.rms().astype(np.float64)
     if np.any(~np.isfinite(rms)) or np.any(rms <= 0):
         raise ValueError("invalid background rms")
+    bkg32 = np.ascontiguousarray(bkg, dtype=np.float32)
+    rms32 = np.ascontiguousarray(rms, dtype=np.float32)
+    if background_evidence is not None:
+        background_evidence.update(
+            {
+                "mesh_pixels": 64,
+                "background_map_sha256": hashlib.sha256(bkg32.tobytes()).hexdigest(),
+                "rms_map_sha256": hashlib.sha256(rms32.tobytes()).hexdigest(),
+                "background_median_image_units": float(np.median(bkg32)),
+                "background_p95_image_units": float(np.quantile(bkg32, 0.95)),
+                "rms_median_image_units": float(np.median(rms32)),
+                "rms_p95_image_units": float(np.quantile(rms32, 0.95)),
+            }
+        )
+    if background_maps is not None:
+        background_maps.update({"background": bkg32, "rms": rms32})
     sub = np.ascontiguousarray(data - bkg)
     kernel = np.array([[1, 2, 1], [2, 4, 2], [1, 2, 1]], dtype=np.float64) / 16
     objects = sep.extract(
@@ -107,32 +139,103 @@ def extract_candidates(
         clean=True,
     )
     detections: list[Detection] = []
+    extraction_identity = (
+        config_sha256
+        or hashlib.sha256(
+            json.dumps(
+                {
+                    "threshold_sigma": threshold_sigma,
+                    "seeing_fwhm_px": seeing_fwhm_px,
+                    "registration_scatter_arcsec": registration_scatter_arcsec,
+                    "gain_e_per_unit": gain_e_per_unit,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+    )
     sigma = seeing_fwhm_px / 2.354820045
     floor = max(0.2, registration_scatter_arcsec) ** 2
     for index, obj in enumerate(objects):
         x0, y0 = float(obj["x"]), float(obj["y"])
-        yy, xx = np.mgrid[: data.shape[0], : data.shape[1]]
-        weights = np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * sigma**2))
-        region = weights >= np.exp(-4.5)
-        if (
-            region[0].any()
-            or region[-1].any()
-            or region[:, 0].any()
-            or region[:, -1].any()
-            or np.any(bad & region)
-        ):
+        radius = max(2, int(np.ceil(3 * sigma)))
+        xa, xb = (
+            max(0, int(np.floor(x0)) - radius),
+            min(data.shape[1], int(np.floor(x0)) + radius + 1),
+        )
+        ya, yb = (
+            max(0, int(np.floor(y0)) - radius),
+            min(data.shape[0], int(np.floor(y0)) + radius + 1),
+        )
+        yy, xx = np.mgrid[ya:yb, xa:xb]
+        weights_full = np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * sigma**2))
+        region = weights_full >= np.exp(-4.5)
+        touches_edge = xa == 0 or ya == 0 or xb == data.shape[1] or yb == data.shape[0]
+        aperture_radius = 1.5 * seeing_fwhm_px
+        aperture_flux, aperture_error, aperture_flags = sep.sum_circle(
+            sub, np.array([x0]), np.array([y0]), aperture_radius, err=rms, mask=bad, subpix=5
+        )
+        aperture_area, _, _ = sep.sum_circle(
+            np.ones_like(sub),
+            np.array([x0]),
+            np.array([y0]),
+            aperture_radius,
+            err=np.ones_like(sub),
+            mask=bad,
+            subpix=5,
+        )
+        total_area, _, _ = sep.sum_circle(
+            np.ones_like(sub),
+            np.array([x0]),
+            np.array([y0]),
+            aperture_radius,
+            err=np.ones_like(sub),
+            subpix=5,
+        )
+        aperture_flux, aperture_error, aperture_flags = (
+            float(aperture_flux[0]),
+            float(aperture_error[0]),
+            int(aperture_flags[0]),
+        )
+        aperture_area, total_area = float(aperture_area[0]), float(total_area[0])
+        mask_fraction = float(max(0.0, min(1.0, 1 - aperture_area / max(total_area, 1e-12))))
+        local_bad = bad[ya:yb, xa:xb]
+        rejected_reasons = []
+        if touches_edge:
+            rejected_reasons.append("edge_aperture")
+        if np.any(local_bad & region) or mask_fraction > 0:
+            rejected_reasons.append("masked_aperture")
+        if not np.isfinite(aperture_flux) or aperture_flux <= 0:
+            rejected_reasons.append("nonpositive_flux")
+        if not np.isfinite(aperture_error) or aperture_error <= 0:
+            rejected_reasons.append("invalid_flux_error")
+        if gain_e_per_unit is not None and aperture_flux > 0 and aperture_error > 0:
+            aperture_error = float(np.sqrt(aperture_error**2 + aperture_flux / gain_e_per_unit))
+        snr = float(aperture_flux / aperture_error) if aperture_error > 0 else 0.0
+        fwhm = float(2.354820045 * np.sqrt(max(float(obj["a"] * obj["b"]), 0)))
+        axis_ratio = float(obj["a"] / max(obj["b"], 1e-12))
+        if int(obj["flag"]) != 0 or int(aperture_flags) != 0:
+            rejected_reasons.append("extraction_flags")
+        if snr < 5.0:
+            rejected_reasons.append("snr_below_5")
+        if not 0.6 <= fwhm / seeing_fwhm_px <= 3.0:
+            rejected_reasons.append("shape_fwhm_ratio")
+        if axis_ratio > 3.5:
+            rejected_reasons.append("shape_axis_ratio")
+        valid = region & ~local_bad
+        if not np.any(valid):
             continue
-        wi = weights[region]
-        intensities = sub[region]
+        wi = weights_full[valid]
+        intensities = sub[ya:yb, xa:xb][valid]
         flux = float(np.sum(wi * intensities))
         if not np.isfinite(flux) or flux <= 0:
             continue
-        ry, rx = np.nonzero(region)
-        coords = np.column_stack((rx, ry)).astype(float)
+        ry, rx = np.nonzero(valid)
+        coords = np.column_stack((rx + xa, ry + ya)).astype(float)
         centroid = np.sum((wi * intensities)[:, None] * coords, axis=0) / flux
         if np.linalg.norm(centroid - [x0, y0]) > seeing_fwhm_px:
             continue
-        variance = rms[region] ** 2
+        variance = rms[ya:yb, xa:xb][valid] ** 2
         if gain_e_per_unit is not None:
             variance = variance + np.maximum(intensities, 0) / gain_e_per_unit
         wc = wi * wi * variance
@@ -163,10 +266,9 @@ def extract_candidates(
         ):
             continue
         ra, dec = wcs.pixel_to_world_values(*centroid)
-        flux_error = float(np.sqrt(np.sum(wi**2 * variance)))
         detections.append(
             Detection(
-                f"{exposure_id}:{index}",
+                f"{exposure_id}:{extraction_identity[:16]}:{index:06d}",
                 exposure_id,
                 time_tai_mjd,
                 float(ra),
@@ -174,13 +276,19 @@ def extract_candidates(
                 tuple(map(tuple, covariance_sky.tolist())),
                 float(centroid[0]),
                 float(centroid[1]),
-                flux,
-                flux_error,
-                flux / flux_error,
-                float(2.354820045 * np.sqrt(max(obj["a"] * obj["b"], 0))),
-                float(obj["a"] / max(obj["b"], 1e-12)),
+                float(aperture_flux),
+                float(aperture_error),
+                snr,
+                fwhm,
+                axis_ratio,
                 int(obj["flag"]),
                 (float(obj["errx2"]), float(obj["erry2"]), float(obj["errxy"])),
+                not rejected_reasons,
+                tuple(sorted(set(rejected_reasons))),
+                mask_fraction,
+                tuple(map(tuple, covariance_px.tolist())),
+                float(exposure_seconds),
+                time_source,
             )
         )
     return detections

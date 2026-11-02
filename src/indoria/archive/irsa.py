@@ -31,13 +31,19 @@ class ScienceExposure:
 
     @property
     def product_url(self) -> str:
+        return self.product_url_for("science")
+
+    def product_url_for(self, kind: str) -> str:
         r = self.row
         f = str(int(r["field"])).zfill(6)
         c = str(int(r["ccdid"])).zfill(2)
         day = r["filefracday"]
         if len(day) != 14 or r["imgtypecode"] != "o":
             raise ValueError("unsupported ZTF product identity")
-        return f"{DATA}/{day[:4]}/{day[4:8]}/{day[8:]}/ztf_{day}_{f}_{r['filtercode']}_c{c}_{r['imgtypecode']}_q{r['qid']}_sciimg.fits"
+        suffixes = {"science": "sciimg.fits", "mask": "mskimg.fits"}
+        if kind not in suffixes:
+            raise ValueError("unsupported ZTF product kind")
+        return f"{DATA}/{day[:4]}/{day[4:8]}/{day[8:]}/ztf_{day}_{f}_{r['filtercode']}_c{c}_{r['imgtypecode']}_q{r['qid']}_{suffixes[kind]}"
 
 
 def parse_csv(body: bytes) -> tuple[ScienceExposure, ...]:
