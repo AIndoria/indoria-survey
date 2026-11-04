@@ -13,6 +13,7 @@ def test_fixed_centroid_covariance_has_seeded_monte_carlo_evidence():
         for cell in result["cells"].values()
     )
     assert all(d["eligible"] and not d["quality_reasons"] for d in result["observations"])
+    assert all("covariance_pixel_xy" in d for d in result["observations"])
     assert all(cell["losses_by_reason"] is not None for cell in result["cells"].values())
 
 

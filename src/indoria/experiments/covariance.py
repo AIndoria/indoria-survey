@@ -167,6 +167,7 @@ def validate_centroid_covariance(
                     "cell": key,
                     "delta_pixel_xy": delta.tolist(),
                     "moment_pixel2": moment.tolist(),
+                    "covariance_pixel_xy": cov.tolist(),
                     "snr_aperture": snr_measured,
                     "seeing_fwhm_px": seeing,
                     "q": q,
