@@ -129,6 +129,23 @@ RECORD_FIELDS = {
         "failures",
         "timing",
     },
+    "phase02_covariance_validation_run": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "plan_id",
+        "plan_sha256",
+        "code_identity",
+        "environment",
+        "config",
+        "covariance_model",
+        "command",
+        "seed",
+        "repetitions_per_cell",
+        "raw_validation",
+        "score",
+    },
 }
 HASH = re.compile(r"^[0-9a-f]{64}$")
 PHASE02_PLAN_SHA256 = "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2"
@@ -232,12 +249,188 @@ def _validate_common(record: dict) -> None:
         raise ValueError("invalid source inventory hashes")
 
 
+def _validate_covariance_run(record: dict, *, require_success: bool) -> None:
+    if type(record["schema_version"]) is not int or record["schema_version"] != 1:
+        raise ValueError("unsupported covariance validation schema version")
+    if record["status"] not in {"success", "failed"}:
+        raise ValueError("invalid covariance validation status")
+    if require_success and record["status"] != "success":
+        raise ValueError("covariance validation record is not successful")
+    if record["plan_id"] != "phase-02" or record["plan_sha256"] not in PHASE02_PLAN_SHA256_HISTORY:
+        raise ValueError("invalid covariance validation plan identity")
+    identity_body = dict(record)
+    record_id = identity_body.pop("record_id")
+    if record_id != "sha256:" + canonical_sha256(identity_body):
+        raise ValueError("covariance validation record identity mismatch")
+    if record["seed"] not in {20261105, 20261106} or type(record["seed"]) is not int:
+        raise ValueError("invalid covariance validation seed")
+    if record["repetitions_per_cell"] != 100 or type(record["repetitions_per_cell"]) is not int:
+        raise ValueError("invalid covariance validation repetitions")
+    expected_command = (
+        f"uv run --locked python -m tools.phase02_covariance_validate --seed {record['seed']}"
+    )
+    if record["command"] != expected_command:
+        raise ValueError("covariance validation command identity mismatch")
+    identity = record["code_identity"]
+    if not isinstance(identity, dict) or set(identity) != {
+        "git_head",
+        "git_dirty",
+        "source_inventory",
+    }:
+        raise ValueError("invalid covariance validation source identity")
+    if identity["git_head"] is not None and (
+        not isinstance(identity["git_head"], str)
+        or not re.fullmatch(r"[0-9a-f]{40,64}", identity["git_head"])
+    ):
+        raise ValueError("invalid covariance validation code revision")
+    if identity["git_dirty"] is not None and type(identity["git_dirty"]) is not bool:
+        raise ValueError("invalid covariance validation dirty status")
+    if not isinstance(identity["source_inventory"], dict) or any(
+        not relative_path(path) or not HASH.fullmatch(digest)
+        for path, digest in identity["source_inventory"].items()
+    ):
+        raise ValueError("invalid covariance validation source inventory")
+    environment = record["environment"]
+    if not isinstance(environment, dict) or set(environment) != {
+        "python",
+        "platform",
+        "indoria_version",
+        "dependencies",
+        "uv_lock_sha256",
+        "machine",
+    }:
+        raise ValueError("invalid covariance validation environment")
+    if any(
+        not isinstance(environment[key], str) or not environment[key]
+        for key in ("python", "platform", "indoria_version", "machine")
+    ) or not isinstance(environment["dependencies"], dict):
+        raise ValueError("invalid covariance validation environment values")
+    if environment["uv_lock_sha256"] is not None and not HASH.fullmatch(
+        environment["uv_lock_sha256"]
+    ):
+        raise ValueError("invalid covariance validation lockfile digest")
+    if any(
+        not isinstance(key, str) or (value is not None and not isinstance(value, str))
+        for key, value in environment["dependencies"].items()
+    ):
+        raise ValueError("invalid covariance validation dependency inventory")
+    config = record["config"]
+    if not isinstance(config, dict) or set(config) != {
+        "path",
+        "sha256",
+        "normalized_sha256",
+        "size_bytes",
+    }:
+        raise ValueError("invalid covariance validation config identity")
+    if (
+        not relative_path(config["path"])
+        or not HASH.fullmatch(config["sha256"])
+        or not HASH.fullmatch(config["normalized_sha256"])
+        or type(config["size_bytes"]) is not int
+        or config["size_bytes"] < 0
+    ):
+        raise ValueError("invalid covariance validation config values")
+    model = record["covariance_model"]
+    if not isinstance(model, dict) or set(model) != {
+        "global_scale",
+        "low_snr_inflation",
+        "formula",
+    }:
+        raise ValueError("invalid covariance model identity")
+    if (
+        type(model["global_scale"]) not in (int, float)
+        or not math.isfinite(float(model["global_scale"]))
+        or model["global_scale"] < 1
+        or type(model["low_snr_inflation"]) is not bool
+        or model["low_snr_inflation"] != (record["seed"] == 20261106)
+        or model["formula"]
+        != ("g*C0" if not model["low_snr_inflation"] else "g*(1+(5/S)^2)*C0 for S>=5")
+    ):
+        raise ValueError("invalid covariance model values")
+    raw = record["raw_validation"]
+    if not isinstance(raw, dict) or set(raw) != {
+        "schema_name",
+        "schema_version",
+        "seed",
+        "repetitions_per_cell",
+        "cells",
+        "observations",
+        "losses",
+        "low_snr_inflation",
+        "covariance_scale",
+        "matching",
+    }:
+        raise ValueError("invalid raw covariance validation fields")
+    if (
+        raw["schema_name"] != "centroid_covariance_monte_carlo"
+        or raw["schema_version"] != 1
+        or raw["seed"] != record["seed"]
+        or raw["repetitions_per_cell"] != 100
+        or raw["low_snr_inflation"] != model["low_snr_inflation"]
+        or raw["covariance_scale"] != model["global_scale"]
+        or not isinstance(raw["cells"], dict)
+        or len(raw["cells"]) != 24
+        or not isinstance(raw["observations"], list)
+        or not isinstance(raw["losses"], list)
+        or raw["matching"]
+        != "nearest production-eligible detection within 2 seeing FWHM; ineligible and unmatched are losses"
+    ):
+        raise ValueError("raw covariance validation identity mismatch")
+    score = record["score"]
+    if not isinstance(score, dict) or set(score) != {
+        "schema_name",
+        "schema_version",
+        "seed",
+        "repetitions_per_cell",
+        "global_scale",
+        "low_snr_inflation",
+        "valid_matches",
+        "attempts",
+        "missed_or_ineligible",
+        "losses_by_reason",
+        "pooled",
+        "strata",
+        "cells",
+        "failures",
+        "low_snr_fallback_authorized",
+        "passed",
+    }:
+        raise ValueError("invalid covariance validation score fields")
+    if (
+        score["schema_name"] != "phase02_covariance_validation"
+        or score["schema_version"] != 1
+        or score["seed"] != record["seed"]
+        or score["repetitions_per_cell"] != 100
+        or score["global_scale"] != model["global_scale"]
+        or score["low_snr_inflation"] != model["low_snr_inflation"]
+        or score["attempts"] != 2400
+        or score["valid_matches"] != len(raw["observations"])
+        or score["missed_or_ineligible"] != 2400 - score["valid_matches"]
+        or not isinstance(score["losses_by_reason"], dict)
+        or not isinstance(score["pooled"], dict)
+        or not isinstance(score["strata"], dict)
+        or not isinstance(score["cells"], dict)
+        or len(score["cells"]) != 24
+        or not isinstance(score["failures"], list)
+        or any(not isinstance(item, str) for item in score["failures"])
+        or type(score["low_snr_fallback_authorized"]) is not bool
+        or type(score["passed"]) is not bool
+        or (record["status"] == "success") != score["passed"]
+    ):
+        raise ValueError("covariance validation score is incomplete or inconsistent")
+    if model["low_snr_inflation"] and score["low_snr_fallback_authorized"]:
+        raise ValueError("final covariance validation cannot authorize another fallback")
+
+
 def validate_record(value: object, *, require_success: bool = False) -> dict:
     if not isinstance(value, dict) or value.get("schema_name") not in RECORD_FIELDS:
         raise ValueError("unknown Phase 02 record type")
     kind = value["schema_name"]
     if set(value) != RECORD_FIELDS[kind]:
         raise ValueError(f"invalid {kind} record fields")
+    if kind == "phase02_covariance_validation_run":
+        _validate_covariance_run(value, require_success=require_success)
+        return value
     _validate_common(value)
     identity_body = dict(value)
     recorded_id = identity_body.pop("record_id")

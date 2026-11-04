@@ -1,4 +1,5 @@
 from indoria.experiments.covariance import validate_centroid_covariance, validate_frozen_covariance
+from indoria.experiments.schemas import seal_record, validate_record
 from indoria.motion.extract import low_snr_covariance_factor
 
 
@@ -88,3 +89,59 @@ def test_covariance_validation_uses_correct_eligibility_and_bounded_fallback_gat
     rejected = validate_frozen_covariance(too_few, scale=1.0)
     assert f"minimum_valid_matches:{cell}" in rejected["failures"]
     assert not rejected["low_snr_fallback_authorized"]
+
+
+def test_covariance_validation_run_has_a_strict_versioned_record():
+    raw = _scoring_fixture()
+    raw.update(
+        {
+            "schema_name": "centroid_covariance_monte_carlo",
+            "schema_version": 1,
+            "losses": [],
+            "low_snr_inflation": False,
+            "covariance_scale": 1.0,
+            "matching": "nearest production-eligible detection within 2 seeing FWHM; ineligible and unmatched are losses",
+        }
+    )
+    score = validate_frozen_covariance(raw, scale=1.0)
+    record = seal_record(
+        {
+            "schema_name": "phase02_covariance_validation_run",
+            "schema_version": 1,
+            "status": "success",
+            "plan_id": "phase-02",
+            "plan_sha256": "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2",
+            "code_identity": {"git_head": "a" * 40, "git_dirty": False, "source_inventory": {}},
+            "environment": {
+                "python": "3.12",
+                "platform": "test",
+                "indoria_version": "0.1.0",
+                "dependencies": {},
+                "uv_lock_sha256": "b" * 64,
+                "machine": "test",
+            },
+            "config": {
+                "path": "configs/phase02/detect-link.toml",
+                "sha256": "c" * 64,
+                "normalized_sha256": "d" * 64,
+                "size_bytes": 1,
+            },
+            "covariance_model": {
+                "global_scale": 1.0,
+                "low_snr_inflation": False,
+                "formula": "g*C0",
+            },
+            "command": "uv run --locked python -m tools.phase02_covariance_validate --seed 20261105",
+            "seed": 20261105,
+            "repetitions_per_cell": 100,
+            "raw_validation": raw,
+            "score": score,
+        }
+    )
+    assert validate_record(record)["status"] == "success"
+    altered = dict(record)
+    altered["score"] = {**record["score"], "passed": False}
+    import pytest
+
+    with pytest.raises(ValueError, match="identity mismatch"):
+        validate_record(altered)
