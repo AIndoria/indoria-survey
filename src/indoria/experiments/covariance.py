@@ -13,7 +13,12 @@ CHI2_2_95 = 5.991464547
 
 
 def validate_centroid_covariance(
-    *, seed: int = 20261103, repetitions: int = 20, size: int = 128
+    *,
+    seed: int = 20261103,
+    repetitions: int = 20,
+    size: int = 128,
+    covariance_scale: float = 1.0,
+    low_snr_inflation: bool = False,
 ) -> dict:
     if repetitions < 1 or size < 96:
         raise ValueError("invalid Monte Carlo bounds")
@@ -26,6 +31,7 @@ def validate_centroid_covariance(
     wcs.wcs.cd = np.array([[-1 / 3600, 0], [0, 1 / 3600]])
     groups: dict[str, list] = {}
     observations = []
+    losses = []
     combinations = [
         (snr, phase, seeing, crowded)
         for snr in (5.0, 10.0, 20.0)
@@ -35,7 +41,9 @@ def validate_centroid_covariance(
     ]
     for snr, phase, seeing, crowded in combinations:
         key = f"snr{int(snr)}-phase{phase[0]:.2f}-{phase[1]:.2f}-fwhm{seeing:.1f}-crowded{int(crowded)}"
-        errors, covariance, normalized, missed = [], [], [], 0
+        errors, covariance, normalized = [], [], []
+        losses_by_reason: dict[str, int] = {}
+        ineligible_near_truth = 0
         for repeat in range(repetitions):
             x0 = size / 2 + phase[0]
             y0 = size / 2 + phase[1]
@@ -66,27 +74,91 @@ def validate_centroid_covariance(
                 registration_scatter_arcsec=0.2,
                 gain_e_per_unit=gain,
                 threshold_sigma=3,
+                covariance_scale=covariance_scale,
+                low_snr_inflation=low_snr_inflation,
             )
-            if not found:
-                missed += 1
+            eligible_near = [
+                d for d in found if d.eligible and np.hypot(d.x - x0, d.y - y0) <= 2.0 * seeing
+            ]
+            if not eligible_near:
+                nearby = [d for d in found if np.hypot(d.x - x0, d.y - y0) <= 2.0 * seeing]
+                reasons = (
+                    sorted({reason for d in nearby for reason in d.quality_reasons})
+                    if nearby
+                    else ["no_detection_within_2_seeing_fwhm"]
+                )
+                if nearby:
+                    ineligible_near_truth += 1
+                for reason in reasons:
+                    losses_by_reason[reason] = losses_by_reason.get(reason, 0) + 1
+                losses.append(
+                    {
+                        "cell": key,
+                        "repeat": repeat,
+                        "reason_codes": reasons,
+                        "eligible_nearby_count": sum(d.eligible for d in nearby),
+                        "ineligible_nearby": [
+                            {
+                                "detection_id": d.detection_id,
+                                "distance_from_truth_px": float(np.hypot(d.x - x0, d.y - y0)),
+                                "snr_aperture": d.snr,
+                                "quality_reasons": list(d.quality_reasons),
+                            }
+                            for d in nearby
+                            if not d.eligible
+                        ],
+                        "eligible_nearby": [
+                            {
+                                "detection_id": d.detection_id,
+                                "distance_from_truth_px": float(np.hypot(d.x - x0, d.y - y0)),
+                                "snr_aperture": d.snr,
+                                "quality_reasons": list(d.quality_reasons),
+                            }
+                            for d in nearby
+                            if d.eligible
+                        ],
+                    }
+                )
                 continue
-            nearest = min(found, key=lambda d: np.hypot(d.x - x0, d.y - y0))
-            if np.hypot(nearest.x - x0, nearest.y - y0) > 2.0 * seeing:
-                missed += 1
-                continue
+            nearest = min(
+                eligible_near,
+                key=lambda d: (np.hypot(d.x - x0, d.y - y0), d.detection_id),
+            )
             delta = np.array([nearest.x - x0, nearest.y - y0])
             moment = np.asarray(nearest.measured_moment_pixel2)
             snr_measured = float(nearest.snr)
-            cov = A * moment / snr_measured**2 + np.eye(2) * 0.05**2
+            cov = np.asarray(nearest.centroid_covariance_pixel, dtype=float)
             try:
                 q = float(delta @ np.linalg.solve(cov, delta))
+                if not np.isfinite(q) or q < 0:
+                    raise np.linalg.LinAlgError("invalid normalized residual")
                 normalized.append(q)
             except np.linalg.LinAlgError:
-                missed += 1
+                losses_by_reason["invalid_positional_covariance"] = (
+                    losses_by_reason.get("invalid_positional_covariance", 0) + 1
+                )
+                losses.append(
+                    {
+                        "cell": key,
+                        "repeat": repeat,
+                        "reason_codes": ["invalid_positional_covariance"],
+                        "eligible_nearby_count": len(eligible_near),
+                        "ineligible_nearby": [],
+                        "eligible_nearby": [
+                            {
+                                "detection_id": d.detection_id,
+                                "distance_from_truth_px": float(np.hypot(d.x - x0, d.y - y0)),
+                                "snr_aperture": d.snr,
+                                "quality_reasons": list(d.quality_reasons),
+                            }
+                            for d in eligible_near
+                        ],
+                    }
+                )
                 continue
             errors.append(delta.tolist())
             covariance.append(cov.tolist())
-            others = [d for d in found if d.detection_id != nearest.detection_id]
+            others = [d for d in found if d.eligible and d.detection_id != nearest.detection_id]
             neighbor = min(
                 (np.hypot(d.x - nearest.x, d.y - nearest.y) / seeing for d in others), default=None
             )
@@ -99,6 +171,9 @@ def validate_centroid_covariance(
                     "seeing_fwhm_px": seeing,
                     "q": q,
                     "neighbor_fwhm": None if neighbor is None else float(neighbor),
+                    "quality_reasons": list(nearest.quality_reasons),
+                    "eligible": nearest.eligible,
+                    "covariance_snr_inflation": nearest.covariance_snr_inflation,
                 }
             )
         err = np.asarray(errors, dtype=float)
@@ -112,7 +187,11 @@ def validate_centroid_covariance(
             "crowded": crowded,
             "attempts": repetitions,
             "valid_centroids": len(errors),
-            "missed_or_ineligible": missed,
+            "eligible_matched": len(errors),
+            "missed_or_ineligible": repetitions - len(errors),
+            "ineligible_near_truth": ineligible_near_truth,
+            "detection_eligibility_completeness": len(errors) / repetitions,
+            "losses_by_reason": losses_by_reason,
             "bias_pixel_xy": err.mean(axis=0).tolist() if len(err) else None,
             "mean_model_covariance_pixel2": mean_cov,
             "empirical_covariance_pixel2": empirical,
@@ -130,6 +209,10 @@ def validate_centroid_covariance(
         "repetitions_per_cell": repetitions,
         "cells": groups,
         "observations": observations,
+        "losses": losses,
+        "low_snr_inflation": low_snr_inflation,
+        "covariance_scale": covariance_scale,
+        "matching": "nearest production-eligible detection within 2 seeing FWHM; ineligible and unmatched are losses",
     }
 
 
@@ -149,7 +232,9 @@ def development_scale(result: dict) -> tuple[float, dict]:
     }
 
 
-def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
+def validate_frozen_covariance(
+    result: dict, *, scale: float, low_snr_inflation: bool = False
+) -> dict:
     """Score the one preregistered independent validation without fitting parameters."""
     from math import sqrt
 
@@ -170,9 +255,14 @@ def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
     summaries = {}
     failures = []
     groupings = {"snr": {}, "seeing": {}, "neighbor": {"<3_fwhm": [], ">=3_fwhm": [], "none": []}}
+    group_observations = {
+        "snr": {},
+        "seeing": {},
+        "neighbor": {"<3_fwhm": [], ">=3_fwhm": [], "none": []},
+    }
     for name, subset in cells.items():
-        n = int(subset["valid_centroids"])
-        qs = [x["q"] / scale for x in observations if x["cell"] == name]
+        n = int(subset["eligible_matched"])
+        qs = [x["q"] for x in observations if x["cell"] == name]
         if n < 80 or len(qs) != n:
             failures.append(f"minimum_valid_matches:{name}")
         summaries[name] = {
@@ -183,24 +273,26 @@ def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
             "q95": float(np.quantile(qs, 0.95, method="linear")) if qs else None,
             "bias_pixel_xy": subset["bias_pixel_xy"],
             "empirical_covariance_pixel2": subset["empirical_covariance_pixel2"],
-            "mean_model_covariance_pixel2": (
-                np.asarray(subset["mean_model_covariance_pixel2"]) * scale
-            ).tolist(),
+            "mean_model_covariance_pixel2": subset["mean_model_covariance_pixel2"],
             "missed_or_ineligible": subset["missed_or_ineligible"],
+            "losses_by_reason": subset["losses_by_reason"],
         }
     for observation in observations:
         name = observation["cell"]
         cell = cells[name]
-        q = observation["q"] / scale
+        q = observation["q"]
         snr_key = str(cell["snr_target"])
         seeing_key = str(cell["seeing_fwhm_px"])
         groupings["snr"].setdefault(snr_key, []).append(q)
         groupings["seeing"].setdefault(seeing_key, []).append(q)
+        group_observations["snr"].setdefault(snr_key, []).append(observation)
+        group_observations["seeing"].setdefault(seeing_key, []).append(observation)
         neighbor = observation["neighbor_fwhm"]
         regime = "none" if neighbor is None else ("<3_fwhm" if neighbor < 3 else ">=3_fwhm")
         groupings["neighbor"][regime].append(q)
+        group_observations["neighbor"][regime].append(observation)
 
-    pooled = [x["q"] / scale for x in observations]
+    pooled = [x["q"] for x in observations]
     pooled_bounds = {
         "coverage68_wilson_lower_99": wilson_lower(
             sum(q <= CHI2_2_68 for q in pooled), len(pooled), 2.576
@@ -215,8 +307,24 @@ def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
     for axis, groups in groupings.items():
         strata[axis] = {}
         for key, qs in groups.items():
+            records = group_observations[axis][key]
+            deltas = np.asarray([item["delta_pixel_xy"] for item in records], dtype=float)
+            covariances = np.asarray([item["covariance_pixel_xy"] for item in records], dtype=float)
+            attempt_count = (
+                sum(
+                    int(cell["attempts"])
+                    for cell in cells.values()
+                    if str(cell["snr_target"] if axis == "snr" else cell["seeing_fwhm_px"]) == key
+                )
+                if axis in {"snr", "seeing"}
+                else None
+            )
             bounds = {
                 "n": len(qs),
+                "attempts": attempt_count,
+                "detection_eligibility_completeness": (
+                    len(qs) / attempt_count if attempt_count else None
+                ),
                 "coverage68": sum(q <= CHI2_2_68 for q in qs) / max(1, len(qs)),
                 "coverage95": sum(q <= CHI2_2_95 for q in qs) / max(1, len(qs)),
                 "coverage68_wilson_lower_99_9": wilson_lower(
@@ -227,6 +335,13 @@ def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
                 ),
                 "q_median": float(np.median(qs)) if qs else None,
                 "q95": float(np.quantile(qs, 0.95, method="linear")) if qs else None,
+                "bias_pixel_xy": deltas.mean(axis=0).tolist() if len(deltas) else None,
+                "empirical_covariance_pixel2": (
+                    np.cov(deltas.T, ddof=1).tolist() if len(deltas) >= 2 else None
+                ),
+                "mean_model_covariance_pixel2": (
+                    covariances.mean(axis=0).tolist() if len(covariances) else None
+                ),
             }
             if axis in {"snr", "seeing"} and (
                 bounds["coverage68_wilson_lower_99_9"] < 0.58
@@ -240,18 +355,30 @@ def validate_frozen_covariance(result: dict, *, scale: float) -> dict:
     )
     if not passed:
         failures.append("pooled_undercoverage")
+    low_snr_failure = "stratum_undercoverage:snr:5.0" in failures
+    fallback_authorized = low_snr_failure and all(
+        failure in {"stratum_undercoverage:snr:5.0", "pooled_undercoverage"} for failure in failures
+    )
     return {
         "schema_name": "phase02_covariance_validation",
         "schema_version": 1,
         "seed": result["seed"],
         "repetitions_per_cell": result["repetitions_per_cell"],
         "global_scale": scale,
+        "low_snr_inflation": low_snr_inflation,
         "valid_matches": len(observations),
         "attempts": sum(x["attempts"] for x in cells.values()),
         "missed_or_ineligible": sum(x["missed_or_ineligible"] for x in cells.values()),
+        "losses_by_reason": {
+            reason: sum(cell["losses_by_reason"].get(reason, 0) for cell in cells.values())
+            for reason in sorted(
+                {reason for cell in cells.values() for reason in cell["losses_by_reason"]}
+            )
+        },
         "pooled": pooled_bounds,
         "strata": strata,
         "cells": summaries,
         "failures": failures,
+        "low_snr_fallback_authorized": fallback_authorized,
         "passed": not failures,
     }

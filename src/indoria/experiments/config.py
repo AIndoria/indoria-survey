@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 PLAN_ID = "phase-02"
-PLAN_SHA256 = "6a36dfc195e73dabf0894f1d7c366c81e466bba877b92f0e7da695ec909908cd"
+PLAN_SHA256 = "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2"
 HARD_LIMITS = {
     "metadata_queries": 18,
     "candidate_windows": 3,
@@ -98,7 +98,7 @@ EXPECTED = {
         "maximum_missed_exposures",
         "minimum_seed_gap_minutes",
     },
-    "covariance": {"global_scale"},
+    "covariance": {"global_scale", "low_snr_inflation"},
     "injection": {
         "seed",
         "snr_grid",
@@ -155,7 +155,7 @@ def load_phase02_config(path: Path, workspace: Path) -> Phase02Config:
         "stage_1_start_utc",
         "stage_2_start_utc",
     }
-    bools = {"unknown_bits_masked"}
+    bools = {"unknown_bits_masked", "low_snr_inflation"}
     list_fields = {
         "filters",
         "centers_stage_1",

@@ -77,3 +77,41 @@ def test_tier_b_gain_hierarchy_requires_matching_units_and_authoritative_approxi
     )
     assert approximate.mode == "approximate"
     assert approximate.limitation.startswith("published generic")
+
+
+def test_tier_b_renderer_uses_real_wcs_times_and_is_deterministic():
+    from pathlib import Path
+
+    from indoria.experiments.inject import resolve_tier_b_gain
+    from indoria.experiments.tier_b import _render_real_mover
+    from indoria.experiments.workflow import _observation_value
+    from indoria.images.preparation import prepare_exposure
+
+    root = Path(__file__).parents[2]
+    observations = _observation_value(root / "data/fixtures/phase02/observation-set.json", root)
+    exposures = [
+        prepare_exposure(
+            root / row["science"]["path"],
+            root / row["mask"]["path"],
+            row["row"],
+            exposure_id=row["exposure_id"],
+        )
+        for row in observations["exposures"][:4]
+    ]
+    images = tuple(np.asarray(item.image, dtype=np.float32) for item in exposures)
+    variances = tuple(np.ones_like(item.image, dtype=float) for item in exposures)
+    gains = (resolve_tier_b_gain({}, "zr"),) * len(exposures)
+    psfs = ({"axis_ratio_major_minor": 1.1, "position_angle_pixel_radians": 0.25},) * len(exposures)
+    scenario = next(
+        item
+        for item in tier_a_scenarios()
+        if item.available_exposures == 4 and item.missing_exposure_index is None
+    )
+    rendered_a, truth_a = _render_real_mover(exposures, images, variances, gains, psfs, scenario)
+    rendered_b, truth_b = _render_real_mover(exposures, images, variances, gains, psfs, scenario)
+    assert all(np.array_equal(a, b) for a, b in zip(rendered_a, rendered_b, strict=True))
+    assert truth_a == truth_b
+    assert len(truth_a["truth"]) == 4
+    assert truth_a["gain_mode"] == "omitted"
+    assert truth_a["target_flux_formula"].startswith("background-only")
+    assert any(np.any(a != b) for a, b in zip(images, rendered_a, strict=True))

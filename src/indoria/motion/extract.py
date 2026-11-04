@@ -12,6 +12,14 @@ from astropy.wcs import WCS
 
 ZTF_BAD_BITS = sum(1 << bit for bit in (0, *range(2, 11), 12))
 ZTF_DOCUMENTED_BITS = (1 << 13) - 1
+PRODUCTION_MINIMUM_SNR = 5.0
+
+
+def low_snr_covariance_factor(snr: float) -> float:
+    """The sole pre-authorized eligible-source inflation; never fitted from recovery."""
+    if not np.isfinite(snr) or snr < PRODUCTION_MINIMUM_SNR:
+        return 1.0
+    return 1.0 + (PRODUCTION_MINIMUM_SNR / float(snr)) ** 2
 
 
 def mask_from_ztf_bits(mask: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -78,6 +86,7 @@ class Detection:
         (0.0, 0.0),
     )
     covariance_scale: float = 1.0
+    covariance_snr_inflation: float = 1.0
 
 
 def _offset(wcs: WCS, x: float, y: float, x0: float, y0: float) -> np.ndarray:
@@ -104,6 +113,7 @@ def extract_candidates(
     background_evidence: dict | None = None,
     background_maps: dict | None = None,
     covariance_scale: float = 1.0,
+    low_snr_inflation: bool = False,
 ) -> list[Detection]:
     data = np.ascontiguousarray(image, dtype=np.float64)
     bad = np.asarray(mask, dtype=bool)
@@ -228,7 +238,7 @@ def extract_candidates(
         axis_ratio = float(obj["a"] / max(obj["b"], 1e-12))
         if int(obj["flag"]) != 0 or int(aperture_flags) != 0:
             rejected_reasons.append("extraction_flags")
-        if snr < 5.0:
+        if snr < PRODUCTION_MINIMUM_SNR:
             rejected_reasons.append("snr_below_5")
         if not 0.6 <= fwhm / seeing_fwhm_px <= 3.0:
             rejected_reasons.append("shape_fwhm_ratio")
@@ -259,7 +269,8 @@ def extract_candidates(
             continue
         a = 1.0 + 8.0 / (1.5 * 2.354820045) ** 2
         base_covariance_px = a * moment / snr**2 + np.eye(2) * 0.05**2
-        covariance_px = covariance_scale * base_covariance_px
+        snr_inflation = low_snr_covariance_factor(snr) if low_snr_inflation else 1.0
+        covariance_px = covariance_scale * snr_inflation * base_covariance_px
         eig = np.linalg.eigvalsh(covariance_px)
         if not np.all(np.isfinite(covariance_px)) or np.min(eig) <= 0:
             continue
@@ -311,6 +322,7 @@ def extract_candidates(
                 time_source,
                 tuple(map(tuple, base_covariance_px.tolist())),
                 covariance_scale,
+                snr_inflation,
             )
         )
     return detections

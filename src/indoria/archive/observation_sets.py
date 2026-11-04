@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import heapq
+import itertools
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -70,6 +72,12 @@ def _night(row: dict[str, str]) -> str:
 def ordered_windows(
     rows: list[dict[str, str]], *, limit: int | None = None
 ) -> list[list[dict[str, str]]]:
+    iterator = iter_ordered_windows(rows)
+    return list(itertools.islice(iterator, limit)) if limit is not None else list(iterator)
+
+
+def iter_ordered_windows(rows: list[dict[str, str]]):
+    """Yield qualifying subsequences in the frozen total order without materializing all."""
     groups: dict[tuple, list[dict[str, str]]] = {}
     for row in rows:
         groups.setdefault(
@@ -79,58 +87,64 @@ def ordered_windows(
     for group in groups.values():
         group.sort(key=lambda r: (float(r["obsjd"]), _product_identity(r)))
 
-    def group_candidates(
-        group: list[dict[str, str]], member_count: int
-    ) -> list[list[dict[str, str]]]:
-        found: list[list[dict[str, str]]] = []
+    def minutes_between(left: dict, right: dict) -> float:
+        first = Time(float(left["obsjd"]), format="jd", scale="utc")
+        second = Time(float(right["obsjd"]), format="jd", scale="utc")
+        return float((second - first).to_value("min"))
 
-        def extend(chosen: list[int], start: int) -> None:
-            if limit is not None and len(found) >= limit:
-                return
-            if len(chosen) == member_count:
+    def group_candidates(group: list[dict[str, str]], count: int):
+        def extend(chosen: tuple[int, ...], start: int):
+            remaining = count - len(chosen)
+            if remaining == 0:
                 window = [group[index] for index in chosen]
-                span = (float(window[-1]["obsjd"]) - float(window[0]["obsjd"])) * 1440
-                if 20 <= span <= 120:
-                    found.append(window)
+                span = minutes_between(window[0], window[-1])
+                if 20.0 <= span <= 120.0:
+                    yield window
                 return
-            for index in range(start, len(group)):
-                if limit is not None and len(found) >= limit:
-                    return
+            if len(group) - start < remaining:
+                return
+            last_start = len(group) - remaining
+            for index in range(start, last_start + 1):
                 if chosen:
-                    gap = (float(group[index]["obsjd"]) - float(group[chosen[-1]]["obsjd"])) * 1440
-                    span = (float(group[index]["obsjd"]) - float(group[chosen[0]]["obsjd"])) * 1440
-                    if gap < 2:
+                    gap = minutes_between(group[chosen[-1]], group[index])
+                    span = minutes_between(group[chosen[0]], group[index])
+                    if gap < 2.0:
                         continue
-                    if gap > 40 or span > 120:
+                    if gap > 40.0 or span > 120.0:
                         break
-                extend([*chosen, index], index + 1)
+                yield from extend((*chosen, index), index + 1)
 
-        extend([], 0)
-        return found
+        yield from extend((), 0)
 
-    result = []
-    for member_count in (6, 5, 7, 8, 4):
-        candidates = []
-        for group in groups.values():
-            if len(group) >= member_count:
-                candidates.extend(group_candidates(group, member_count))
-        candidates.sort(
-            key=lambda window: (
-                float(window[0]["obsjd"]),
-                tuple((float(row["obsjd"]), _product_identity(row)) for row in window),
-                (
-                    int(window[0]["field"]),
-                    int(window[0]["ccdid"]),
-                    int(window[0]["qid"]),
-                    window[0]["filtercode"],
-                    _night(window[0]),
-                ),
-            )
+    def candidate_key(window: list[dict[str, str]]) -> tuple:
+        group_key = (
+            int(window[0]["field"]),
+            int(window[0]["ccdid"]),
+            int(window[0]["qid"]),
+            window[0]["filtercode"],
+            _night(window[0]),
         )
-        result.extend(candidates)
-        if limit is not None and len(result) >= limit:
-            return result[:limit]
-    return result
+        sequence_key = tuple((float(row["obsjd"]), _product_identity(row)) for row in window)
+        return float(window[0]["obsjd"]), sequence_key, group_key
+
+    for member_count in (6, 5, 7, 8, 4):
+        heap = []
+        for group_key in sorted(groups):
+            group = groups[group_key]
+            if len(group) < member_count:
+                continue
+            candidates = iter(group_candidates(group, member_count))
+            first = next(candidates, None)
+            if first is not None:
+                heapq.heappush(heap, (candidate_key(first), group_key, first, candidates))
+        while heap:
+            _, group_key, window, candidates = heapq.heappop(heap)
+            yield window
+            next_window = next(candidates, None)
+            if next_window is not None:
+                heapq.heappush(
+                    heap, (candidate_key(next_window), group_key, next_window, candidates)
+                )
 
 
 def _product_identity(row: dict[str, str]) -> tuple:
@@ -142,6 +156,12 @@ def _product_identity(row: dict[str, str]) -> tuple:
         row["filtercode"],
         row["pid"],
     )
+
+
+def _observation_product_record(artifact: dict) -> dict:
+    record = dict(artifact)
+    record["path"] = record.pop("relative_path")
+    return record
 
 
 async def _acquire(
@@ -230,16 +250,17 @@ async def _acquire_retained(
             raise ValueError("conflicting retained duplicate identity")
         rows[identity] = selected_row
         row_query[identity] = metadata_query(row)[0]
-    # Keep one ordered sentinel beyond the attempt cap so a capped failure is
-    # distinguishable from exhaustion of all retained metadata candidates.
-    candidates = ordered_windows(list(rows.values()), limit=WINDOW_CAP + 1)
+    candidates = iter_ordered_windows(list(rows.values()))
+    candidate_attempts_path = run_dir / "candidate-attempts.jsonl"
     evidence = {
         "status": "preparing_retained_candidates",
         "source_census_sha256": sha256_file(census_path)[0],
         "metadata_query_count": 0,
         "retained_row_count": len(rows),
-        "candidate_count_with_cap_sentinel": len(candidates),
-        "candidate_attempts": [],
+        "candidate_attempts_path": candidate_attempts_path.relative_to(root).as_posix(),
+        "candidate_windows_seen": 0,
+        "full_preparation_attempts": 0,
+        "inherited_failure_rejections": 0,
         "product_pairs": 0,
         "product_bytes": 0,
         "selected": None,
@@ -247,99 +268,231 @@ async def _acquire_retained(
     }
     query_digests = sorted({row_query[observation_identity(row)] for row in census["rows"]})
     query_artifacts = [query_by_key[d] for d in query_digests]
-    for candidate_index, window in enumerate(candidates[:WINDOW_CAP], start=1):
-        if monotonic() - started >= ACTIVE_SECONDS_CAP:
-            break
-        skipped = []
+    preparation_config_sha = digest_json(
+        {"preparation": config.values["preparation"], "timestamp_policy": "v2"}
+    )
+    exposure_cache = {}
+    unique_pairs = set()
+    full_attempts = 0
+    candidates_exhausted = True
+
+    def cache_key(row):
+        return (
+            observation_identity(row),
+            digest_json(row),
+            preparation_config_sha,
+        )
+
+    def verify_cached_products(entry):
+        for artifact in entry.get("products", []):
+            path = (root / artifact["path"]).resolve()
+            path.relative_to(root)
+            digest, size = sha256_file(path)
+            if digest != artifact["sha256"] or size != artifact["size_bytes"]:
+                raise ValueError("cached exposure preparation artifact integrity mismatch")
+
+    def skipped_rows(window):
         chosen_ids = {observation_identity(row) for row in window}
-        all_group_rows = [
-            r
-            for r in rows.values()
-            if (int(r["field"]), int(r["ccdid"]), int(r["qid"]), r["filtercode"], _night(r))
-            == (
-                int(window[0]["field"]),
-                int(window[0]["ccdid"]),
-                int(window[0]["qid"]),
-                window[0]["filtercode"],
-                _night(window[0]),
-            )
-        ]
+        group_key = (
+            int(window[0]["field"]),
+            int(window[0]["ccdid"]),
+            int(window[0]["qid"]),
+            window[0]["filtercode"],
+            _night(window[0]),
+        )
         lo, hi = float(window[0]["obsjd"]), float(window[-1]["obsjd"])
-        skipped = [
-            {"identity": list(observation_identity(r)), "obsjd": r["obsjd"], "pid": r["pid"]}
-            for r in all_group_rows
-            if lo <= float(r["obsjd"]) <= hi and observation_identity(r) not in chosen_ids
+        return [
+            {"identity": list(observation_identity(row)), "obsjd": row["obsjd"], "pid": row["pid"]}
+            for row in rows.values()
+            if (
+                int(row["field"]),
+                int(row["ccdid"]),
+                int(row["qid"]),
+                row["filtercode"],
+                _night(row),
+            )
+            == group_key
+            and lo <= float(row["obsjd"]) <= hi
+            and observation_identity(row) not in chosen_ids
         ]
-        attempt = {
-            "candidate_index": candidate_index,
-            "member_count": len(window),
-            "selected_identities": [list(observation_identity(r)) for r in window],
-            "skipped_intervening": skipped,
-        }
-        evidence["candidate_attempts"].append(attempt)
-        if evidence["product_pairs"] + len(window) > PAIR_CAP:
-            attempt["rejection"] = "product_pair_cap"
-            evidence["status"] = "cap_limited"
-            break
-        evidence["product_pairs"] += len(window)
-        prepared, exposure_records = [], []
-        try:
+
+    def append_attempt(handle, record):
+        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        handle.write("\n")
+        handle.flush()
+
+    with candidate_attempts_path.open("w", encoding="utf-8", newline="\n") as attempts_file:
+        for candidate_index, window in enumerate(candidates, start=1):
+            if monotonic() - started >= ACTIVE_SECONDS_CAP:
+                evidence["status"] = "active_resource_cap"
+                candidates_exhausted = False
+                break
+            evidence["candidate_windows_seen"] = candidate_index
+            attempt = {
+                "candidate_index": candidate_index,
+                "member_count": len(window),
+                "selected_identities": [list(observation_identity(row)) for row in window],
+                "skipped_intervening": skipped_rows(window),
+                "preparation_config_sha256": preparation_config_sha,
+            }
+            inherited = []
             for row in window:
-                if (
-                    monotonic() - started >= ACTIVE_SECONDS_CAP
-                    or evidence["product_bytes"] >= BYTE_CAP
-                ):
-                    raise RuntimeError("active_resource_cap")
-                exposure = ScienceExposure(row)
-                products = []
-                for product_kind in ("science", "mask"):
-                    remaining = BYTE_CAP - evidence["product_bytes"]
-                    if remaining <= 0:
-                        raise RuntimeError("product_byte_cap")
-                    path, digest, size = await client.get(
-                        exposure.product_url_for(product_kind),
-                        media_type="application/fits",
-                        kind="science_full" if product_kind == "science" else "mask_full",
-                        max_bytes=min(NETWORK["max_product_bytes"], remaining),
-                        offline=offline,
+                cached = exposure_cache.get(cache_key(row))
+                if cached is not None and cached["status"] == "failed":
+                    try:
+                        verify_cached_products(cached)
+                    except (OSError, ValueError) as exc:
+                        attempt.update(
+                            {
+                                "rejection": "cached_artifact_integrity_failure",
+                                "rejection_detail": str(exc)[:500],
+                                "inherited_failures": [
+                                    {
+                                        "identity": list(observation_identity(row)),
+                                        "failure": cached["failure"],
+                                    }
+                                ],
+                                "counted_full_preparation_attempt": False,
+                            }
+                        )
+                        append_attempt(attempts_file, attempt)
+                        evidence["status"] = "integrity_failure"
+                        candidates_exhausted = False
+                        break
+                    inherited.append(
+                        {
+                            "identity": list(observation_identity(row)),
+                            "failure": cached["failure"],
+                            "product_sha256": [x["sha256"] for x in cached["products"]],
+                        }
                     )
-                    if not client.last_evidence.get("cache_hit"):
-                        evidence["product_bytes"] += size
-                    products.append((path, digest, size, client.last_evidence.copy()))
-                science_artifact, mask_artifact = [
-                    artifact_record(
-                        product[0],
-                        root,
-                        kind="science_full" if kind == "science" else "mask_full",
-                        media_type="application/fits",
-                        source_service="irsa_ztf",
-                        request_url=exposure.product_url_for(kind),
-                        request_params=None,
-                        retrieved_at_utc=product[3]["retrieved_at_utc"],
-                        request_evidence=product[3],
-                        selected_row=row,
-                        parent_ids=["sha256:" + row_query[observation_identity(row)]],
-                    )
-                    for kind, product in zip(("science", "mask"), products, strict=True)
-                ]
-                item = prepare_exposure(
-                    products[0][0],
-                    products[1][0],
-                    row,
-                    exposure_id=":".join(map(str, observation_identity(row))),
-                )
-                prepared.append(item)
-                qsha = row_query[observation_identity(row)]
-                exposure_records.append(
+            if inherited:
+                attempt.update(
                     {
+                        "rejection": "inherited_exposure_local_failure",
+                        "inherited_failures": inherited,
+                        "counted_full_preparation_attempt": False,
+                    }
+                )
+                evidence["inherited_failure_rejections"] += 1
+                append_attempt(attempts_file, attempt)
+                continue
+            if evidence["status"] == "integrity_failure":
+                break
+            if full_attempts >= WINDOW_CAP:
+                evidence["status"] = "candidate_window_cap_exhausted"
+                candidates_exhausted = False
+                attempt.update(
+                    {
+                        "rejection": "candidate_window_attempt_cap",
+                        "counted_full_preparation_attempt": False,
+                        "full_preparation_attempts_used": full_attempts,
+                    }
+                )
+                append_attempt(attempts_file, attempt)
+                break
+            full_attempts += 1
+            evidence["full_preparation_attempts"] = full_attempts
+            attempt["full_preparation_attempt_number"] = full_attempts
+            attempt["counted_full_preparation_attempt"] = True
+            prepared, exposure_records = [], []
+            try:
+                for row in window:
+                    if monotonic() - started >= ACTIVE_SECONDS_CAP:
+                        raise RuntimeError("active_resource_cap")
+                    key = cache_key(row)
+                    cached = exposure_cache.get(key)
+                    if cached is not None:
+                        verify_cached_products(cached)
+                        if cached["status"] == "success":
+                            prepared.append(cached["prepared"])
+                            exposure_records.append(cached["record"])
+                            attempt.setdefault("exposure_cache_hits", []).append(
+                                list(observation_identity(row))
+                            )
+                            continue
+                    exposure = ScienceExposure(row)
+                    pair_key = (
+                        observation_identity(row),
+                        exposure.product_url_for("science"),
+                        exposure.product_url_for("mask"),
+                    )
+                    if pair_key not in unique_pairs and len(unique_pairs) >= PAIR_CAP:
+                        raise RuntimeError("product_pair_cap")
+                    products = []
+                    for product_kind in ("science", "mask"):
+                        remaining = BYTE_CAP - evidence["product_bytes"]
+                        if remaining <= 0:
+                            raise RuntimeError("product_byte_cap")
+                        path, digest, size = await client.get(
+                            exposure.product_url_for(product_kind),
+                            media_type="application/fits",
+                            kind="science_full" if product_kind == "science" else "mask_full",
+                            max_bytes=min(NETWORK["max_product_bytes"], remaining),
+                            offline=offline,
+                        )
+                        if not client.last_evidence.get("cache_hit"):
+                            evidence["product_bytes"] += size
+                        products.append(
+                            {
+                                "path_obj": path,
+                                "sha256": digest,
+                                "size_bytes": size,
+                                "evidence": client.last_evidence.copy(),
+                                "kind": product_kind,
+                            }
+                        )
+                    if pair_key not in unique_pairs:
+                        unique_pairs.add(pair_key)
+                        evidence["product_pairs"] = len(unique_pairs)
+                    qsha = row_query[observation_identity(row)]
+                    product_records = [
+                        artifact_record(
+                            product["path_obj"],
+                            root,
+                            kind="science_full" if product["kind"] == "science" else "mask_full",
+                            media_type="application/fits",
+                            source_service="irsa_ztf",
+                            request_url=exposure.product_url_for(product["kind"]),
+                            request_params=None,
+                            retrieved_at_utc=product["evidence"]["retrieved_at_utc"],
+                            request_evidence=product["evidence"],
+                            selected_row=row,
+                            parent_ids=["sha256:" + qsha],
+                        )
+                        for product in products
+                    ]
+                    try:
+                        item = prepare_exposure(
+                            products[0]["path_obj"],
+                            products[1]["path_obj"],
+                            row,
+                            exposure_id=":".join(map(str, observation_identity(row))),
+                        )
+                    except (OSError, ValueError) as exc:
+                        exposure_cache[key] = {
+                            "status": "failed",
+                            "failure": {
+                                "code": getattr(exc, "code", type(exc).__name__),
+                                "detail": str(exc)[:500],
+                                "timestamp_evidence": getattr(exc, "evidence", None),
+                            },
+                            "products": [
+                                {
+                                    "path": product_record["relative_path"],
+                                    "sha256": product_record["sha256"],
+                                    "size_bytes": product_record["size_bytes"],
+                                }
+                                for product_record in product_records
+                            ],
+                        }
+                        raise RuntimeError("exposure_local_failure") from exc
+                    exposure_record = {
                         "exposure_id": item.exposure_id,
                         "row": row,
                         "query_artifact_sha256": qsha,
-                        "science": {
-                            **science_artifact,
-                            "path": science_artifact.pop("relative_path"),
-                        },
-                        "mask": {**mask_artifact, "path": mask_artifact.pop("relative_path")},
+                        "science": _observation_product_record(product_records[0]),
+                        "mask": _observation_product_record(product_records[1]),
                         "inspection": item.inspection,
                         "mask_evidence": item.mask_evidence,
                         "quality": item.quality,
@@ -349,71 +502,115 @@ async def _acquire_retained(
                         "exposure_seconds": item.exposure_seconds,
                         "seeing_fwhm_px": item.seeing_fwhm_px,
                     }
-                )
-            quality = _validate_window(prepared)
-        except Exception as exc:  # noqa: BLE001 - a failed candidate is evidence; continue within the authorized cap.
-            attempt["rejection"] = getattr(exc, "code", type(exc).__name__)
-            attempt["rejection_detail"] = str(exc)[:500]
-            attempt["request_evidence"] = client.last_evidence.copy()
-            if "cap" in attempt["rejection"] or attempt["rejection"] == "active_resource_cap":
-                evidence["status"] = "cap_limited"
-                break
-            continue
-        observation_set = seal_record(
-            {
-                "schema_name": "observation_set",
-                "schema_version": 1,
-                "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-                "status": "success",
-                "parents": [{"role": "query_metadata", "sha256": q} for q in query_digests],
-                "plan_id": "phase-02",
-                "plan_sha256": config.values["plan"]["sha256"],
-                "code_head": source_identity(root)["git_head"],
-                "code_dirty": source_identity(root)["git_dirty"],
-                "source_inventory": source_identity(root)["source_inventory"],
-                "config_sha256": config.normalized_sha256,
-                "original_config": {
-                    "path": config.source_path.relative_to(root).as_posix(),
-                    "sha256": config.source_sha256,
-                    "size_bytes": config.source_path.stat().st_size,
-                    "media_type": "application/toml",
-                    "kind": "config",
-                },
-                "selection_config_sha256": digest_json(
-                    {
-                        "algorithm": "retained_temporal_subsequence_v1",
-                        "priority": [6, 5, 7, 8, 4],
-                        "candidate_window_attempt_cap": WINDOW_CAP,
-                        "one_extra_candidate_sentinel": True,
+                    exposure_cache[key] = {
+                        "status": "success",
+                        "prepared": item,
+                        "record": exposure_record,
+                        "products": [
+                            {
+                                "path": product["path_obj"].resolve().relative_to(root).as_posix(),
+                                "sha256": product["sha256"],
+                                "size_bytes": product["size_bytes"],
+                            }
+                            for product in products
+                        ],
                     }
-                ),
-                "temporal_selection": {
-                    "method": "retained_metadata_temporal_subsequence_v1",
-                    "candidate_index": candidate_index,
-                    "member_count": len(window),
-                    "selected_identities": [
-                        [str(value) for value in observation_identity(row)] for row in window
-                    ],
-                    "skipped_intervening": skipped,
-                    "source_census_path": census_path.relative_to(root).as_posix(),
-                    "source_census_sha256": evidence["source_census_sha256"],
-                },
-                "set_quality": quality,
-                "exposures": exposure_records,
-                "query_artifacts": query_artifacts,
+                    prepared.append(item)
+                    exposure_records.append(exposure_record)
+                quality = _validate_window(prepared)
+            except Exception as exc:  # noqa: BLE001 - candidate failures remain evidence.
+                cause = getattr(exc, "__cause__", None)
+                if isinstance(exc, RuntimeError) and str(exc) == "exposure_local_failure" and cause:
+                    reason = getattr(cause, "code", type(cause).__name__)
+                    detail = str(cause)[:500]
+                else:
+                    reason = getattr(
+                        exc,
+                        "code",
+                        str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__,
+                    )
+                    detail = str(exc)[:500]
+                attempt["rejection"] = reason
+                attempt["rejection_detail"] = detail
+                attempt["timestamp_evidence"] = getattr(cause, "evidence", None)
+                attempt["request_evidence"] = client.last_evidence.copy()
+                append_attempt(attempts_file, attempt)
+                if "cached exposure preparation artifact integrity mismatch" in detail:
+                    evidence["status"] = "integrity_failure"
+                    candidates_exhausted = False
+                    break
+                if "cap" in reason or reason == "active_resource_cap":
+                    evidence["status"] = "cap_limited"
+                    candidates_exhausted = False
+                    break
+                continue
+            observation_set = seal_record(
+                {
+                    "schema_name": "observation_set",
+                    "schema_version": 1,
+                    "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    "status": "success",
+                    "parents": [{"role": "query_metadata", "sha256": q} for q in query_digests],
+                    "plan_id": "phase-02",
+                    "plan_sha256": config.values["plan"]["sha256"],
+                    "code_head": source_identity(root)["git_head"],
+                    "code_dirty": source_identity(root)["git_dirty"],
+                    "source_inventory": source_identity(root)["source_inventory"],
+                    "config_sha256": config.normalized_sha256,
+                    "original_config": {
+                        "path": config.source_path.relative_to(root).as_posix(),
+                        "sha256": config.source_sha256,
+                        "size_bytes": config.source_path.stat().st_size,
+                        "media_type": "application/toml",
+                        "kind": "config",
+                    },
+                    "selection_config_sha256": digest_json(
+                        {
+                            "algorithm": "retained_temporal_subsequence_v1",
+                            "priority": [6, 5, 7, 8, 4],
+                            "candidate_window_attempt_cap": WINDOW_CAP,
+                            "exposure_local_cache": "immutable_product_hashes_and_config_v1",
+                        }
+                    ),
+                    "temporal_selection": {
+                        "method": "retained_metadata_temporal_subsequence_v1",
+                        "candidate_index": candidate_index,
+                        "member_count": len(window),
+                        "selected_identities": [
+                            [str(value) for value in observation_identity(row)] for row in window
+                        ],
+                        "skipped_intervening": skipped_rows(window),
+                        "source_census_path": census_path.relative_to(root).as_posix(),
+                        "source_census_sha256": evidence["source_census_sha256"],
+                    },
+                    "set_quality": quality,
+                    "exposures": exposure_records,
+                    "query_artifacts": query_artifacts,
+                }
+            )
+            atomic_json(run_dir / "observation-set.json", observation_set)
+            attempt["accepted"] = True
+            append_attempt(attempts_file, attempt)
+            evidence["selected"] = {
+                "path": (run_dir / "observation-set.json").relative_to(root).as_posix(),
+                "record_id": observation_set["record_id"],
+                "exposure_ids": [item["exposure_id"] for item in observation_set["exposures"]],
             }
-        )
-        atomic_json(run_dir / "observation-set.json", observation_set)
-        attempt["accepted"] = True
-        evidence["selected"] = observation_set
-        evidence["status"] = "success"
-        break
+            evidence["status"] = "success"
+            candidates_exhausted = False
+            break
     if evidence["selected"] is None and evidence["status"] == "preparing_retained_candidates":
         evidence["status"] = (
-            "candidate_window_cap_exhausted"
-            if len(candidates) > WINDOW_CAP
-            else "retained_candidates_exhausted"
+            "retained_candidates_exhausted" if candidates_exhausted else "cap_limited"
         )
+    if candidate_attempts_path.is_file():
+        digest, size = sha256_file(candidate_attempts_path)
+        evidence["candidate_attempts_artifact"] = {
+            "sha256": digest,
+            "size_bytes": size,
+            "path": candidate_attempts_path.relative_to(root).as_posix(),
+            "kind": "candidate_window_evidence",
+        }
     evidence["elapsed_seconds"] = monotonic() - started
     atomic_json(run_dir / "census.json", evidence)
     return evidence

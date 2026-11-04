@@ -233,12 +233,18 @@ def _integrated_psf(
     exptime_s: float,
     rng: np.random.Generator,
     gain: float | None,
+    axis_ratio: float = 1.0,
+    position_angle_rad: float = 0.0,
 ) -> np.ndarray:
-    sigma = fwhm / 2.354820045
+    if not np.isfinite(axis_ratio) or axis_ratio < 1 or axis_ratio > 2.5:
+        raise ValueError("invalid bounded elliptical PSF axis ratio")
+    sigma_major = fwhm / 2.354820045 * np.sqrt(axis_ratio)
+    sigma_minor = fwhm / 2.354820045 / np.sqrt(axis_ratio)
+    cos_theta, sin_theta = np.cos(position_angle_rad), np.sin(position_angle_rad)
     distance_per_second = float(np.hypot(*velocity_px_s))
     n = max(8, int(np.ceil(exptime_s)), int(np.ceil(distance_per_second * exptime_s / 0.1)))
     times = (np.arange(n) + 0.5) / n * exptime_s - exptime_s / 2
-    radius = int(np.ceil(4 * sigma + distance_per_second * exptime_s / 2)) + 2
+    radius = int(np.ceil(4 * sigma_major + distance_per_second * exptime_s / 2)) + 2
     x0 = int(np.floor(x - radius))
     x1 = int(np.ceil(x + radius)) + 1
     y0 = int(np.floor(y - radius))
@@ -253,7 +259,10 @@ def _integrated_psf(
         sample = np.zeros_like(expected)
         for oy in subpixel:
             for ox in subpixel:
-                sample += np.exp(-((xx + ox - xt) ** 2 + (yy + oy - yt) ** 2) / (2 * sigma**2))
+                dx, dy = xx + ox - xt, yy + oy - yt
+                major = dx * cos_theta + dy * sin_theta
+                minor = -dx * sin_theta + dy * cos_theta
+                sample += np.exp(-(major**2 / sigma_major**2 + minor**2 / sigma_minor**2) / 2)
         sample /= len(subpixel) ** 2
         sample_sum = float(sample.sum())
         if sample_sum > 0:

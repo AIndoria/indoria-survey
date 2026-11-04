@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -47,25 +48,146 @@ def _select_image(path: Path) -> tuple[np.ndarray, fits.Header]:
 
 
 def _best_start(inspection: dict, row: dict[str, str]) -> tuple[Time, str]:
-    documented = [
-        item
-        for item in inspection["timestamps"]
-        if item.get("interpretation") == "exposure_start"
-        and item.get("normalized_utc")
-        and item.get("source_type") == "fits_header"
-    ]
-    if documented:
-        chosen = documented[0]
-        return Time(chosen["normalized_utc"], scale="utc"), str(chosen["source_keyword"])
-    for key, fmt in (("obsjd", "jd"), ("obsdate", "iso")):
-        if row.get(key):
-            t = (
-                Time(float(row[key]), format="jd", scale="utc")
-                if fmt == "jd"
-                else Time(row[key].replace(" ", "T"), scale="utc")
+    evidence = _timestamp_consistency(inspection, row)
+    return evidence["time"], evidence["source_keyword"]
+
+
+class TimestampConsistencyError(ValueError):
+    """Exposure clock inconsistency with the raw comparisons retained for evidence."""
+
+    def __init__(self, message: str, evidence: dict):
+        super().__init__(message)
+        self.evidence = {key: value for key, value in evidence.items() if key != "time"}
+
+
+def _timestamp_time(item: dict) -> Time:
+    """Parse one documented exposure-start value without round-tripping through ISO text."""
+    keyword = str(item["source_keyword"]).upper()
+    raw = item["raw_value"]
+    if keyword in {"OBSJD", "JD"}:
+        return Time(float(raw), format="jd", scale="utc")
+    if keyword in {"OBSMJD", "MJD-OBS"}:
+        return Time(float(raw), format="mjd", scale="utc")
+    text = str(raw).strip().replace(" ", "T", 1)
+    try:
+        return Time(datetime.fromisoformat(text), scale="utc")
+    except ValueError:
+        return Time(text, scale="utc")
+
+
+def _timestamp_consistency(inspection: dict, row: dict[str, str]) -> dict:
+    """Select the canonical clock and retain diagnostic comparisons for every source."""
+    items = inspection.get("timestamps", [])
+    by_key = {
+        (str(item.get("source_type")), str(item.get("source_keyword")).upper()): item
+        for item in items
+    }
+    # Preserve exact canonical precedence. Generic JD/MJD-OBS remain diagnostic
+    # timestamps and never displace the documented ZTF or linked IRSA clocks.
+    precedence = (
+        ("fits_header", "OBSJD"),
+        ("fits_header", "OBSMJD"),
+        ("fits_header", "SHUTOPEN"),
+        ("fits_header", "DATE-OBS"),
+        ("irsa_metadata", "OBSJD"),
+        ("irsa_metadata", "OBSDATE"),
+    )
+    item = next((by_key[key] for key in precedence if key in by_key), None)
+    if item is None:
+        raise ValueError("documented exposure start time unavailable")
+    if not item.get("normalized_utc"):
+        raise ValueError(f"malformed documented timestamp {item.get('source_keyword')}")
+    canonical = _timestamp_time(item)
+    source_keyword = str(item["source_keyword"])
+    primary = {key: by_key.get(("fits_header", key)) for key in ("OBSJD", "OBSMJD")}
+    # Archive column names are lower-case in records.
+    if ("irsa_metadata", "OBSJD") in by_key:
+        primary["archive_obsjd"] = by_key[("irsa_metadata", "OBSJD")]
+    comparisons = []
+    warnings = []
+
+    def compare(other: dict, *, tolerance: float, label: str, gross: bool = False) -> float:
+        if not other.get("normalized_utc"):
+            raise TimestampConsistencyError(
+                f"malformed documented timestamp {other.get('source_keyword')}", evidence
             )
-            return t, f"irsa_metadata:{key}"
-    raise ValueError("documented exposure start time unavailable")
+        delta = float((_timestamp_time(other) - canonical).to_value("sec"))
+        comparisons.append(
+            {
+                "source_type": other.get("source_type"),
+                "source_keyword": other.get("source_keyword"),
+                "raw_value": other.get("raw_value"),
+                "delta_seconds_signed": delta,
+                "comparison": label,
+            }
+        )
+        if gross:
+            if abs(delta) > 5.0:
+                raise TimestampConsistencyError(
+                    f"gross secondary exposure-start disagreement: {abs(delta):.6f}s", evidence
+                )
+            if abs(delta) > 1.0:
+                warnings.append(f"secondary_clock_disagreement:{other.get('source_keyword')}")
+        elif abs(delta) > tolerance:
+            raise TimestampConsistencyError(
+                f"primary exposure-start clocks disagree: {abs(delta):.6f}s", evidence
+            )
+        return delta
+
+    evidence = {
+        "time": canonical,
+        "source_keyword": source_keyword,
+        "source_type": item.get("source_type"),
+        "raw_value": item.get("raw_value"),
+        "normalized_utc": canonical.utc.isot + "Z",
+        "comparisons": comparisons,
+        "warnings": warnings,
+        "policy": "ztf-exposure-start-hierarchy-v2",
+        "numeric_agreement_tolerance_seconds": 0.1,
+        "secondary_warning_threshold_seconds": 1.0,
+        "secondary_gross_rejection_threshold_seconds": 5.0,
+    }
+    fits_jd = primary["OBSJD"]
+    fits_mjd = primary["OBSMJD"]
+    archive_jd = primary.get("archive_obsjd")
+    if fits_jd is not None and not fits_jd.get("normalized_utc"):
+        raise ValueError("malformed present OBSJD")
+    if fits_mjd is not None and not fits_mjd.get("normalized_utc"):
+        raise ValueError("malformed present OBSMJD")
+    if archive_jd is not None and not archive_jd.get("normalized_utc"):
+        raise ValueError("malformed present archive obsjd")
+    if fits_jd is not None and fits_mjd is not None:
+        compare(fits_mjd, tolerance=0.1, label="primary_numeric_fits")
+    if archive_jd is not None and (fits_jd is not None or fits_mjd is not None):
+        for primary_item in (fits_jd, fits_mjd):
+            if primary_item is not None:
+                # Compare both against the canonical source; when OBSMJD is
+                # canonical behind OBSJD its disagreement is already checked above.
+                compare(archive_jd, tolerance=0.1, label="archive_vs_fits_numeric")
+                break
+    canonical_is_numeric = source_keyword.upper() in {"OBSJD", "OBSMJD"}
+    secondary_keys = (
+        ("fits_header", "SHUTOPEN"),
+        ("fits_header", "DATE-OBS"),
+        ("irsa_metadata", "OBSDATE"),
+    )
+    if not canonical_is_numeric:
+        # With no numeric canonical clock, every other documented start is a
+        # diagnostic secondary representation under the same warning/reject rule.
+        secondary_keys += (("irsa_metadata", "OBSJD"),)
+        secondary_keys += (("fits_header", "OBSJD"), ("fits_header", "OBSMJD"))
+    for key in secondary_keys:
+        other = by_key.get(key)
+        if other is not None and other is not item:
+            compare(other, tolerance=5.0, label="secondary_exposure_start", gross=True)
+    for source, key in (
+        ("fits_header", "SHUTOPEN"),
+        ("fits_header", "DATE-OBS"),
+        ("irsa_metadata", "OBSDATE"),
+    ):
+        if (source, key) not in by_key:
+            warnings.append(f"optional_timestamp_unavailable:{source}:{key}")
+    return evidence
 
 
 def _estimate_seeing(image: np.ndarray, mask: np.ndarray) -> float:
@@ -117,7 +239,7 @@ def prepare_exposure(
 ) -> PreparedExposure:
     """Validate science/mask identity, structure, time, WCS and quality evidence."""
     science_inspection = inspect(science_path, row)
-    inspect(mask_path)
+    mask_inspection = inspect(mask_path, row)
     sci, header = _select_image(science_path)
     raw_mask, mask_header = _select_image(mask_path)
     if raw_mask.shape != sci.shape:
@@ -150,10 +272,6 @@ def prepare_exposure(
         expected_header = ZTF_FILTER_HEADERS.get(archive_filter, "").lower()
         if header_filter not in {archive_filter, expected_header}:
             raise ValueError("science FITS filter does not match selected metadata row")
-    for key in ("OBSMJD", "OBSJD", "SHUTOPEN", "DATE-OBS"):
-        if key in header and key in mask_header and str(header[key]) != str(mask_header[key]):
-            # Mask products may omit timestamps; when both carry one, require identity.
-            raise ValueError(f"science/mask FITS {key} exposure identity differs")
     wcs = WCS(header).celestial
     if not wcs.has_celestial:
         raise ValueError("science WCS is not celestial")
@@ -176,32 +294,23 @@ def prepare_exposure(
         or np.max(np.hypot(mask_pixels[0] - points[:, 0], mask_pixels[1] - points[:, 1])) > 0.05
     ):
         raise ValueError("science/mask WCS registration exceeds 0.05 pixel")
-    start, source_keyword = _best_start(science_inspection, row)
-    valid_starts = [
-        Time(t["normalized_utc"], scale="utc")
-        for t in science_inspection["timestamps"]
-        if t.get("source_type") == "fits_header"
-        and t.get("interpretation") == "exposure_start"
-        and t.get("normalized_utc")
-    ]
-    if (
-        len(valid_starts) > 1
-        and max(abs((t - valid_starts[0]).to_value("sec")) for t in valid_starts[1:]) > 1.0
-    ):
-        raise ValueError("FITS exposure-start keywords disagree by more than one second")
-    archive_time_differences = {}
-    if row.get("obsjd"):
-        archive_start = Time(float(row["obsjd"]), format="jd", scale="utc")
-        difference = abs((start - archive_start).to_value("sec"))
-        archive_time_differences["obsjd"] = float(difference)
-        if difference > 1.0:
-            raise ValueError("FITS and IRSA obsjd start times disagree by more than one second")
-    if row.get("obsdate") and "T" in row["obsdate"]:
-        archive_date = Time(row["obsdate"].replace(" ", "T"), scale="utc")
-        difference = abs((start - archive_date).to_value("sec"))
-        archive_time_differences["obsdate"] = float(difference)
-        if difference > 1.0:
-            raise ValueError("FITS and IRSA obsdate start times disagree by more than one second")
+    timestamp_evidence = _timestamp_consistency(science_inspection, row)
+    start, source_keyword = timestamp_evidence["time"], timestamp_evidence["source_keyword"]
+    mask_timestamps = mask_inspection.get("timestamps", [])
+    if any(t.get("source_type") == "fits_header" for t in mask_timestamps):
+        mask_timestamp_evidence = _timestamp_consistency(mask_inspection, row)
+        mask_delta = float((mask_timestamp_evidence["time"] - start).to_value("sec"))
+        timestamp_evidence["science_mask_canonical_delta_seconds"] = mask_delta
+        if abs(mask_delta) > 5.0:
+            raise TimestampConsistencyError(
+                f"science and mask canonical exposure starts differ by {abs(mask_delta):.6f}s",
+                {**timestamp_evidence, "time": start},
+            )
+        if abs(mask_delta) > 1.0:
+            timestamp_evidence["warnings"].append("science_mask_clock_disagreement")
+        timestamp_evidence["mask_timestamp_evidence"] = {
+            key: value for key, value in mask_timestamp_evidence.items() if key != "time"
+        }
     exptime = float(header.get("EXPTIME", row.get("exptime", 0)))
     if not np.isfinite(exptime) or not 1.0 <= exptime <= 120.0:
         raise ValueError("exposure time outside documented quality bounds")
@@ -249,7 +358,9 @@ def prepare_exposure(
         {
             "usable_fraction": usable_fraction,
             "source_time_keyword": source_keyword,
-            "archive_time_differences_seconds": archive_time_differences,
+            "timestamp_evidence": {
+                key: value for key, value in timestamp_evidence.items() if key != "time"
+            },
             "science_rows": sci.shape[0],
             "science_columns": sci.shape[1],
             "nonfinite_pixel_count": int(np.count_nonzero(~np.isfinite(sci))),

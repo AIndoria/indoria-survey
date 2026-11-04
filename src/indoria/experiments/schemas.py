@@ -131,7 +131,13 @@ RECORD_FIELDS = {
     },
 }
 HASH = re.compile(r"^[0-9a-f]{64}$")
-PHASE02_PLAN_SHA256 = "6a36dfc195e73dabf0894f1d7c366c81e466bba877b92f0e7da695ec909908cd"
+PHASE02_PLAN_SHA256 = "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2"
+PHASE02_PLAN_SHA256_HISTORY = {
+    PHASE02_PLAN_SHA256,
+    "6a36dfc195e73dabf0894f1d7c366c81e466bba877b92f0e7da695ec909908cd",
+    "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a",
+    "711a13425e928f8a17235cb2982094cbd23a980c5501a14c4b8f8dd5b77f0a4b",
+}
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -162,7 +168,7 @@ def _validate_common(record: dict) -> None:
         or not HASH.fullmatch(record["record_id"][7:])
     ):
         raise ValueError("invalid Phase 02 record identity")
-    if record["plan_id"] != "phase-02" or record["plan_sha256"] != PHASE02_PLAN_SHA256:
+    if record["plan_id"] != "phase-02" or record["plan_sha256"] not in PHASE02_PLAN_SHA256_HISTORY:
         raise ValueError("invalid Phase 02 plan identity")
     if record["code_head"] is not None and (
         not isinstance(record["code_head"], str)
@@ -385,6 +391,7 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 "covariance_pixel_xy",
                 "base_covariance_pixel_xy",
                 "covariance_global_scale",
+                "covariance_snr_inflation",
                 "measured_moment_pixel2",
                 "flux_image_units",
                 "flux_error_image_units",
@@ -436,6 +443,7 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 "fwhm_px",
                 "axis_ratio",
                 "covariance_global_scale",
+                "covariance_snr_inflation",
                 "aperture_mask_fraction",
                 "exposure_seconds",
             ):
@@ -458,6 +466,8 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
             _finite_matrix(detection["measured_moment_pixel2"], (2, 2), positive_definite=True)
             if detection["covariance_global_scale"] < 1:
                 raise ValueError("invalid positional covariance scale")
+            if detection["covariance_snr_inflation"] < 1:
+                raise ValueError("invalid positional covariance SNR inflation")
             _finite_vector(detection["pixel_xy_zero_based"], 2)
             _finite_vector(detection["sep_second_moment_errors"], 3)
         if set(value["stationary_detection_ids"]) - ids:

@@ -208,6 +208,7 @@ def detection_record(
         "covariance_pixel_xy": [list(x) for x in d.centroid_covariance_pixel],
         "base_covariance_pixel_xy": [list(x) for x in d.base_centroid_covariance_pixel],
         "covariance_global_scale": d.covariance_scale,
+        "covariance_snr_inflation": d.covariance_snr_inflation,
         "measured_moment_pixel2": [list(x) for x in d.measured_moment_pixel2],
         "flux_image_units": d.flux,
         "flux_error_image_units": d.flux_error,
@@ -342,6 +343,7 @@ def run_detect_link(
                     background_evidence=evidence,
                     background_maps=maps,
                     covariance_scale=config.values["covariance"]["global_scale"],
+                    low_snr_inflation=config.values["covariance"]["low_snr_inflation"],
                 )
             )
             background_evidence.append(evidence)

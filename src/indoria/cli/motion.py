@@ -156,6 +156,7 @@ def run_motion(root: Path, args, *, transport=None) -> dict:
             outputs = []
             for path, kind in (
                 (census_path, "census_evidence"),
+                (run_dir / "candidate-attempts.jsonl", "candidate_window_evidence"),
                 (run_dir / "observation-set.json", "observation_set"),
             ):
                 if not path.is_file():
@@ -226,7 +227,23 @@ def run_motion(root: Path, args, *, transport=None) -> dict:
                 from indoria.experiments.tier_a import run_tier_a_grid
 
                 try:
-                    return run_tier_a_grid(root, run_id, config)
+                    result = run_tier_a_grid(root, run_id, config)
+                    if not result["complete"]:
+                        raise FitsError("tier_a_grid_incomplete")
+                    return result
+                except BaseException as error:
+                    _persist_failed_run(
+                        root, run_id, config, "inject", error, observations=args.observations
+                    )
+                    raise
+            if args.tier == "B":
+                from indoria.experiments.tier_b import run_tier_b_grid
+
+                try:
+                    result = run_tier_b_grid(root, run_id, config, args.observations)
+                    if not result["complete"]:
+                        raise FitsError("tier_b_grid_incomplete")
+                    return result
                 except BaseException as error:
                     _persist_failed_run(
                         root, run_id, config, "inject", error, observations=args.observations

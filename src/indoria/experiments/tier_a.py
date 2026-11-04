@@ -54,6 +54,7 @@ def _run_image_sequence(
             config_sha256=config.normalized_sha256,
             background_evidence=background,
             covariance_scale=config.values["covariance"]["global_scale"],
+            low_snr_inflation=config.values["covariance"]["low_snr_inflation"],
         )
         frames.append(found)
         background_evidence.append(background)
@@ -310,9 +311,11 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
     path.relative_to(root)
     manifest = validate_record(json.loads(path.read_text("utf-8")), require_success=True)
     if manifest["command"] != "inject":
-        raise ValueError("Tier A evaluation requires injection workflow manifest")
+        raise ValueError("injection workflow manifest required")
     run_dir = path.parent
-    truth_record = json.loads((run_dir / "truth" / "tier-a-truth.json").read_text("utf-8"))
+    truth_artifact = next(x for x in manifest["outputs"] if x["kind"] == "truth_set")
+    truth_record = json.loads((root / truth_artifact["path"]).read_text("utf-8"))
+    tier = str(truth_record.get("tier", "A"))
     results = [
         json.loads(line)
         for line in (run_dir / "scenarios.jsonl").read_text("utf-8").splitlines()
@@ -332,6 +335,10 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
     normalized_residuals = []
     velocity_errors = []
     direction_errors = []
+    censored_appearances = 0
+    censored_reasons: dict[str, int] = {}
+    unavailable_scenarios = 0
+    failed_scenarios = 0
 
     def assign(rows, detections):
         """One-to-one per-exposure evaluator assignment, inaccessible to detector."""
@@ -377,16 +384,58 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
         return matches
 
     for scenario_id, truth_bundle in truth_by_id.items():
+        scen = truth_bundle["scenario"]
+        if truth_bundle.get("unavailable_reason"):
+            unavailable_scenarios += 1
+            cells.append(
+                {
+                    "scenario_id": scenario_id,
+                    "status": "unavailable",
+                    "unavailable_reason": truth_bundle["unavailable_reason"],
+                    "snr_target": scen["target_snr"],
+                    "speed_arcsec_min": scen["speed_arcsec_min"],
+                    "available_exposures": scen["available_exposures"],
+                    "missing_exposure_index": scen["missing_exposure_index"],
+                    "gain_mode": truth_bundle["gain_mode"],
+                    "eligible_appearances": 0,
+                    "tracklet_count": 0,
+                }
+            )
+            continue
         scenario_truth = truth_bundle["truth"]
         result = result_by_id[scenario_id]
+        if result.get("status", "success") != "success":
+            failed_scenarios += 1
+            cells.append(
+                {
+                    "scenario_id": scenario_id,
+                    "status": result.get("status", "failed"),
+                    "error": result.get("error"),
+                    "snr_target": scen["target_snr"],
+                    "speed_arcsec_min": scen["speed_arcsec_min"],
+                    "available_exposures": scen["available_exposures"],
+                    "missing_exposure_index": scen["missing_exposure_index"],
+                    "gain_mode": truth_bundle["gain_mode"],
+                    "eligible_appearances": 0,
+                    "tracklet_count": 0,
+                }
+            )
+            continue
         detections = result["detections"]
         image_size = int(truth_bundle["image_size_px"])
         all_visible_rows = [row for row in scenario_truth if not row.get("dropped", False)]
         visible_rows = [
             row
             for row in all_visible_rows
-            if 20 <= row.get("x", -1) < image_size - 20 and 20 <= row.get("y", -1) < image_size - 20
+            if row.get("eligible_for_detection", True)
+            and 20 <= row.get("x", -1) < image_size - 20
+            and 20 <= row.get("y", -1) < image_size - 20
         ]
+        censored_rows = [row for row in all_visible_rows if row not in visible_rows]
+        censored_appearances += len(censored_rows)
+        for row in censored_rows:
+            reason = row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin"
+            censored_reasons[reason] = censored_reasons.get(reason, 0) + 1
         raw_matches = assign(visible_rows, detections)
         stationary_ids = set(result["stationary_detection_ids"])
         post_matches = assign(
@@ -420,7 +469,6 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             t["conflict_group"] is None and not (set(t["member_detection_ids"]) & post_ids)
             for t in all_tracklets
         )
-        scen = truth_bundle["scenario"]
         truth_velocity = np.asarray(truth_bundle["velocity_east_north_arcsec_min"], dtype=float)
         cell_velocity_errors = []
         cell_direction_errors = []
@@ -438,6 +486,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
         cells.append(
             {
                 "scenario_id": scenario_id,
+                "status": "measured",
                 "snr_target": scen["target_snr"],
                 "speed_arcsec_min": scen["speed_arcsec_min"],
                 "direction_deg_east_of_north": scen["direction_deg_east_of_north"],
@@ -451,6 +500,15 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
                 "requested_pre_render_target_snr": scen["target_snr"],
                 "total_non_dropped_appearances": len(all_visible_rows),
                 "visible_appearances": len(visible_rows),
+                "censored_appearances": len(censored_rows),
+                "censored_reasons": {
+                    row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin": sum(
+                        (item.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
+                        == (row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
+                        for item in censored_rows
+                    )
+                    for row in censored_rows
+                },
                 "matched_raw_appearances": len(raw_matches),
                 "matched_post_suppression_appearances": len(post_matches),
                 "achieved_measured_snr": [x["achieved_measured_snr"] for x in post_matches],
@@ -463,6 +521,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
                 "recoverable_object": recoverable,
                 "recovered_tracklet": bool(recovered),
                 "tracklet_count": len(all_tracklets),
+                "analyzed_exposures": int(result["exposure_count"]),
                 "pure_tracklets": len(recovered_any),
                 "impure_tracklets": sum(
                     bool(set(t["member_detection_ids"]) & post_ids) and t not in recovered_any
@@ -487,7 +546,11 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             }
         )
     control = json.loads((run_dir / "no-injection-control.json").read_text("utf-8"))
-    total_exposures = sum(int(x["available_exposures"]) for x in cells)
+    total_exposures = sum(
+        int(x.get("analyzed_exposures", x.get("available_exposures", 0)))
+        for x in cells
+        if x.get("status") == "measured"
+    )
     from indoria.experiments.evaluate import wilson_interval
 
     det_interval = wilson_interval(total_matched_post, total_visible)
@@ -495,21 +558,61 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
     track_interval = wilson_interval(total_recovered, total_recoverable)
     purity_interval = wilson_interval(pure_tracks, total_tracks)
     control_tracks = len(control["tracklets"])
+    if tier == "A":
+        unmatched_tracklet_metrics = {
+            "false_tracklets_per_exposure": false_tracks / total_exposures
+            if total_exposures
+            else None,
+            "false_tracklets_per_field_sequence": false_tracks,
+            "noise_control_false_tracklets": control_tracks,
+            "noise_control_false_tracklets_per_exposure": control_tracks / 6,
+        }
+        unmatched_tracklet_denominator = {"false_unambiguous_tracklets": false_tracks}
+        control_metrics = {"noise_control_false_tracklets": control_tracks}
+    else:
+        unmatched_tracklet_metrics = {
+            "unmatched_tracklets_to_injected_object": false_tracks,
+            "unmatched_tracklets_to_injected_object_per_exposure": (
+                false_tracks / total_exposures if total_exposures else None
+            ),
+        }
+        unmatched_tracklet_denominator = {"unmatched_tracklets_to_injected_object": false_tracks}
+        control_metrics = {
+            "unmodified_background_tracklet_count": control_tracks,
+            "interpretation": "unclassified real-background candidates, not a false-tracklet count",
+        }
     return {
         "schema_name": "phase02_metrics",
         "schema_version": 1,
-        "tier": "A",
+        "tier": tier,
         "scenario_count": len(cells),
         "target_scenario_count": len(tier_a_scenarios()),
         "gain_stratified": {
-            "exact": {
-                "source": "fixed synthetic gain parameter",
-                "limitation": "not exposure-specific ZTF gain",
+            mode: {
+                "scenario_count": sum(cell.get("gain_mode") == mode for cell in cells),
+                "eligible_appearances": sum(
+                    cell.get("visible_appearances", 0)
+                    for cell in cells
+                    if cell.get("gain_mode") == mode
+                ),
+                "matched_appearances": sum(
+                    cell.get("matched_post_suppression_appearances", 0)
+                    for cell in cells
+                    if cell.get("gain_mode") == mode
+                ),
             }
+            for mode in sorted({str(cell.get("gain_mode")) for cell in cells})
         },
         "denominators": {
             "rendered_objects": len(cells),
-            "total_non_dropped_appearances": sum(x["total_non_dropped_appearances"] for x in cells),
+            "measured_scenarios": len(cells) - unavailable_scenarios - failed_scenarios,
+            "unavailable_scenarios": unavailable_scenarios,
+            "failed_scenarios": failed_scenarios,
+            "total_non_dropped_appearances": sum(
+                x.get("total_non_dropped_appearances", 0) for x in cells
+            ),
+            "censored_appearances": censored_appearances,
+            "eligible_appearances": total_visible,
             "visible_appearances": total_visible,
             "matched_raw_appearances": total_matched_raw,
             "matched_post_suppression_appearances": total_matched_post,
@@ -519,7 +622,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             "pure_tracklets": pure_tracks,
             "impure_tracklets": impure_tracks,
             "ambiguous_tracklets": ambiguous_tracks,
-            "false_unambiguous_tracklets": false_tracks,
+            **unmatched_tracklet_denominator,
             "analyzed_exposures": total_exposures,
         },
         "metrics": {
@@ -538,10 +641,8 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             "tracklet_recovery_unconditional": total_recovered / len(cells) if cells else None,
             "tracklet_purity": pure_tracks / total_tracks if total_tracks else None,
             "tracklet_purity_wilson95": purity_interval,
-            "false_tracklets_per_exposure": false_tracks / total_exposures
-            if total_exposures
-            else None,
-            "false_tracklets_per_field_sequence": false_tracks,
+            "unmatched_tracklets_to_injected_object": false_tracks,
+            **unmatched_tracklet_metrics,
             "astrometric_residual_rms_arcsec": float(np.sqrt(np.mean(np.square(residuals))))
             if residuals
             else None,
@@ -573,11 +674,21 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             "direction_error_median_deg": float(np.median(direction_errors))
             if direction_errors
             else None,
-            "noise_control_false_tracklets": control_tracks,
-            "noise_control_false_tracklets_per_exposure": control_tracks / 6,
+            **control_metrics,
+        },
+        "censoring": {
+            "appearance_count": censored_appearances,
+            "reasons": censored_reasons,
+            "unavailable_scenario_count": unavailable_scenarios,
+            "failed_scenario_count": failed_scenarios,
         },
         "cells": cells,
         "control_tracklet_count": control_tracks,
+        "control_tracklet_interpretation": (
+            "synthetic-background noise control"
+            if tier == "A"
+            else "unclassified real-background tracklets; not false-object evidence"
+        ),
         "timing": {
             "total_wall_seconds": sum(x.get("elapsed_seconds", 0.0) for x in results),
             "median_scenario_seconds": float(
@@ -587,8 +698,16 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             else None,
             "scenario_timings_count": len(results),
         },
-        "limitations": [
-            "Tier A is a synthetic engineering baseline; not a public-sky accuracy claim",
-            "flux gain is synthetic input, not a calibrated ZTF parameter",
-        ],
+        "limitations": (
+            [
+                "Tier A is a synthetic engineering baseline; not a public-sky accuracy claim",
+                "flux gain is synthetic input, not a calibrated ZTF parameter",
+            ]
+            if tier == "A"
+            else [
+                "unmatched-to-injection real-background tracklets may be real sources and are not false-object claims",
+                "Tier B does not identify unmodified real tracklets",
+                "gain-stratified SNR interpretation is limited by each recorded gain mode",
+            ]
+        ),
     }
