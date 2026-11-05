@@ -57,7 +57,7 @@ def test_phase02_fixture_schema_and_product_hashes_are_valid():
         assert exposure["science"]["sha256"]
 
 
-def test_small_deterministic_tier_a_run_and_post_output_evaluation(tmp_path):
+def test_small_deterministic_tier_a_run_and_streamed_post_output_evaluation(tmp_path, monkeypatch):
     root = tmp_path / "tier-a"
     root.mkdir()
     config_dir = root / "configs/phase02"
@@ -71,8 +71,19 @@ def test_small_deterministic_tier_a_run_and_post_output_evaluation(tmp_path):
     run = run_tier_a_grid(root, "tier-a-smoke", config, full=False)
     assert run["complete"] and run["scenario_count"] == 16
     manifest_path = root / run["run_path"] / "manifest.json"
+
+    read_text = Path.read_text
+
+    def forbid_reading_full_scenario_file(path, *args, **kwargs):
+        if path.name == "scenarios.jsonl":
+            raise AssertionError("scenario results must be streamed")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", forbid_reading_full_scenario_file)
     metrics = evaluate_tier_a(root, manifest_path)
     assert metrics["scenario_count"] == 16
     assert metrics["denominators"]["visible_appearances"] > 0
     assert "velocity_error_median_arcsec_min" in metrics["metrics"]
     assert metrics["target_scenario_count"] == 512
+    assert metrics["timing"]["scenario_timings_count"] == 16
+    assert metrics["timing"]["peak_rss_kib"] > 0

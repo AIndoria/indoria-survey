@@ -316,13 +316,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
     truth_artifact = next(x for x in manifest["outputs"] if x["kind"] == "truth_set")
     truth_record = json.loads((root / truth_artifact["path"]).read_text("utf-8"))
     tier = str(truth_record.get("tier", "A"))
-    results = [
-        json.loads(line)
-        for line in (run_dir / "scenarios.jsonl").read_text("utf-8").splitlines()
-        if line
-    ]
-    truth_by_id = {x["scenario"]["scenario_id"]: x for x in truth_record["scenarios"]}
-    result_by_id = {x["scenario_id"]: x for x in results}
+    scenario_elapsed_seconds = []
     from astropy.coordinates import SkyCoord
     from scipy.optimize import linear_sum_assignment
 
@@ -383,168 +377,177 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
                     )
         return matches
 
-    for scenario_id, truth_bundle in truth_by_id.items():
-        scen = truth_bundle["scenario"]
-        if truth_bundle.get("unavailable_reason"):
-            unavailable_scenarios += 1
+    results_path = run_dir / "scenarios.jsonl"
+    with results_path.open(encoding="utf-8") as result_stream:
+        for truth_bundle, result_line in zip(truth_record["scenarios"], result_stream, strict=True):
+            result = json.loads(result_line)
+            scenario_id = truth_bundle["scenario"]["scenario_id"]
+            if result.get("scenario_id") != scenario_id:
+                raise ValueError("scenario result order/identity differs from frozen truth")
+            scenario_elapsed_seconds.append(float(result.get("elapsed_seconds", 0.0)))
+            scen = truth_bundle["scenario"]
+            if truth_bundle.get("unavailable_reason"):
+                unavailable_scenarios += 1
+                cells.append(
+                    {
+                        "scenario_id": scenario_id,
+                        "status": "unavailable",
+                        "unavailable_reason": truth_bundle["unavailable_reason"],
+                        "snr_target": scen["target_snr"],
+                        "speed_arcsec_min": scen["speed_arcsec_min"],
+                        "available_exposures": scen["available_exposures"],
+                        "missing_exposure_index": scen["missing_exposure_index"],
+                        "gain_mode": truth_bundle["gain_mode"],
+                        "eligible_appearances": 0,
+                        "tracklet_count": 0,
+                    }
+                )
+                continue
+            scenario_truth = truth_bundle["truth"]
+            if result.get("status", "success") != "success":
+                failed_scenarios += 1
+                cells.append(
+                    {
+                        "scenario_id": scenario_id,
+                        "status": result.get("status", "failed"),
+                        "error": result.get("error"),
+                        "snr_target": scen["target_snr"],
+                        "speed_arcsec_min": scen["speed_arcsec_min"],
+                        "available_exposures": scen["available_exposures"],
+                        "missing_exposure_index": scen["missing_exposure_index"],
+                        "gain_mode": truth_bundle["gain_mode"],
+                        "eligible_appearances": 0,
+                        "tracklet_count": 0,
+                    }
+                )
+                continue
+            detections = result["detections"]
+            image_size = int(truth_bundle["image_size_px"])
+            all_visible_rows = [row for row in scenario_truth if not row.get("dropped", False)]
+            visible_rows = [
+                row
+                for row in all_visible_rows
+                if row.get("eligible_for_detection", True)
+                and 20 <= row.get("x", -1) < image_size - 20
+                and 20 <= row.get("y", -1) < image_size - 20
+            ]
+            censored_rows = [row for row in all_visible_rows if row not in visible_rows]
+            censored_appearances += len(censored_rows)
+            for row in censored_rows:
+                reason = row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin"
+                censored_reasons[reason] = censored_reasons.get(reason, 0) + 1
+            raw_matches = assign(visible_rows, detections)
+            stationary_ids = set(result["stationary_detection_ids"])
+            post_matches = assign(
+                visible_rows, [d for d in detections if d["detection_id"] not in stationary_ids]
+            )
+            post_ids = {m["detection_id"] for m in post_matches}
+            residuals.extend(m["separation_arcsec"] for m in post_matches)
+            normalized_residuals.extend(m["normalized_residual"] for m in post_matches)
+            recovered_any = [
+                t
+                for t in result["tracklets"]
+                if len(t["member_detection_ids"]) >= 4
+                and all(d in post_ids for d in t["member_detection_ids"])
+            ]
+            recovered = [t for t in recovered_any if t["conflict_group"] is None]
+            all_tracklets = result["tracklets"]
+            recoverable = len(visible_rows) >= 4
+            total_visible += len(visible_rows)
+            total_matched_raw += len(raw_matches)
+            total_matched_post += len(post_matches)
+            total_recoverable += int(recoverable)
+            total_recovered += int(bool(recovered))
+            total_tracks += len(all_tracklets)
+            pure_tracks += len(recovered_any)
+            impure_tracks += sum(
+                bool(set(t["member_detection_ids"]) & post_ids) and t not in recovered_any
+                for t in all_tracklets
+            )
+            ambiguous_tracks += sum(t["conflict_group"] is not None for t in all_tracklets)
+            false_tracks += sum(
+                t["conflict_group"] is None and not (set(t["member_detection_ids"]) & post_ids)
+                for t in all_tracklets
+            )
+            truth_velocity = np.asarray(truth_bundle["velocity_east_north_arcsec_min"], dtype=float)
+            cell_velocity_errors = []
+            cell_direction_errors = []
+            for tracklet in recovered:
+                measured = np.asarray(tracklet["velocity_east_north_arcsec_min"], dtype=float)
+                delta_v = measured - truth_velocity
+                cell_velocity_errors.append(float(np.linalg.norm(delta_v)))
+                velocity_errors.append(float(np.linalg.norm(delta_v)))
+                if np.linalg.norm(measured) > 0 and np.linalg.norm(truth_velocity) > 0:
+                    measured_angle = np.degrees(np.arctan2(measured[0], measured[1])) % 360
+                    truth_angle = np.degrees(np.arctan2(truth_velocity[0], truth_velocity[1])) % 360
+                    error_angle = abs((measured_angle - truth_angle + 180) % 360 - 180)
+                    cell_direction_errors.append(float(error_angle))
+                    direction_errors.append(float(error_angle))
             cells.append(
                 {
                     "scenario_id": scenario_id,
-                    "status": "unavailable",
-                    "unavailable_reason": truth_bundle["unavailable_reason"],
+                    "status": "measured",
                     "snr_target": scen["target_snr"],
                     "speed_arcsec_min": scen["speed_arcsec_min"],
+                    "direction_deg_east_of_north": scen["direction_deg_east_of_north"],
+                    "fractional_position_xy": scen["start_fraction_xy"],
                     "available_exposures": scen["available_exposures"],
                     "missing_exposure_index": scen["missing_exposure_index"],
                     "gain_mode": truth_bundle["gain_mode"],
-                    "eligible_appearances": 0,
-                    "tracklet_count": 0,
+                    "gain_e_per_unit": truth_bundle["gain_e_per_unit"],
+                    "gain_source": truth_bundle["gain_source"],
+                    "gain_limitation": truth_bundle["gain_limitation"],
+                    "requested_pre_render_target_snr": scen["target_snr"],
+                    "total_non_dropped_appearances": len(all_visible_rows),
+                    "visible_appearances": len(visible_rows),
+                    "censored_appearances": len(censored_rows),
+                    "censored_reasons": {
+                        row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin": sum(
+                            (item.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
+                            == (row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
+                            for item in censored_rows
+                        )
+                        for row in censored_rows
+                    },
+                    "matched_raw_appearances": len(raw_matches),
+                    "matched_post_suppression_appearances": len(post_matches),
+                    "achieved_measured_snr": [x["achieved_measured_snr"] for x in post_matches],
+                    "detection_completeness_raw": len(raw_matches) / len(visible_rows)
+                    if visible_rows
+                    else None,
+                    "detection_completeness_post_suppression": len(post_matches) / len(visible_rows)
+                    if visible_rows
+                    else None,
+                    "recoverable_object": recoverable,
+                    "recovered_tracklet": bool(recovered),
+                    "tracklet_count": len(all_tracklets),
+                    "analyzed_exposures": int(result["exposure_count"]),
+                    "pure_tracklets": len(recovered_any),
+                    "impure_tracklets": sum(
+                        bool(set(t["member_detection_ids"]) & post_ids) and t not in recovered_any
+                        for t in all_tracklets
+                    ),
+                    "ambiguous_tracklets": sum(
+                        t["conflict_group"] is not None for t in all_tracklets
+                    ),
+                    "duplicate_recovered_tracklets": max(
+                        0, len(recovered_any) - int(bool(recovered_any))
+                    ),
+                    "false_unambiguous_tracklets": sum(
+                        t["conflict_group"] is None
+                        and not (set(t["member_detection_ids"]) & post_ids)
+                        for t in all_tracklets
+                    ),
+                    "matched_astrometric_residuals_arcsec": [
+                        x["separation_arcsec"] for x in post_matches
+                    ],
+                    "normalized_astrometric_residual_chi2": [
+                        x["normalized_residual"] for x in post_matches
+                    ],
+                    "velocity_error_arcsec_min": cell_velocity_errors,
+                    "direction_error_deg": cell_direction_errors,
                 }
             )
-            continue
-        scenario_truth = truth_bundle["truth"]
-        result = result_by_id[scenario_id]
-        if result.get("status", "success") != "success":
-            failed_scenarios += 1
-            cells.append(
-                {
-                    "scenario_id": scenario_id,
-                    "status": result.get("status", "failed"),
-                    "error": result.get("error"),
-                    "snr_target": scen["target_snr"],
-                    "speed_arcsec_min": scen["speed_arcsec_min"],
-                    "available_exposures": scen["available_exposures"],
-                    "missing_exposure_index": scen["missing_exposure_index"],
-                    "gain_mode": truth_bundle["gain_mode"],
-                    "eligible_appearances": 0,
-                    "tracklet_count": 0,
-                }
-            )
-            continue
-        detections = result["detections"]
-        image_size = int(truth_bundle["image_size_px"])
-        all_visible_rows = [row for row in scenario_truth if not row.get("dropped", False)]
-        visible_rows = [
-            row
-            for row in all_visible_rows
-            if row.get("eligible_for_detection", True)
-            and 20 <= row.get("x", -1) < image_size - 20
-            and 20 <= row.get("y", -1) < image_size - 20
-        ]
-        censored_rows = [row for row in all_visible_rows if row not in visible_rows]
-        censored_appearances += len(censored_rows)
-        for row in censored_rows:
-            reason = row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin"
-            censored_reasons[reason] = censored_reasons.get(reason, 0) + 1
-        raw_matches = assign(visible_rows, detections)
-        stationary_ids = set(result["stationary_detection_ids"])
-        post_matches = assign(
-            visible_rows, [d for d in detections if d["detection_id"] not in stationary_ids]
-        )
-        post_ids = {m["detection_id"] for m in post_matches}
-        residuals.extend(m["separation_arcsec"] for m in post_matches)
-        normalized_residuals.extend(m["normalized_residual"] for m in post_matches)
-        recovered_any = [
-            t
-            for t in result["tracklets"]
-            if len(t["member_detection_ids"]) >= 4
-            and all(d in post_ids for d in t["member_detection_ids"])
-        ]
-        recovered = [t for t in recovered_any if t["conflict_group"] is None]
-        all_tracklets = result["tracklets"]
-        recoverable = len(visible_rows) >= 4
-        total_visible += len(visible_rows)
-        total_matched_raw += len(raw_matches)
-        total_matched_post += len(post_matches)
-        total_recoverable += int(recoverable)
-        total_recovered += int(bool(recovered))
-        total_tracks += len(all_tracklets)
-        pure_tracks += len(recovered_any)
-        impure_tracks += sum(
-            bool(set(t["member_detection_ids"]) & post_ids) and t not in recovered_any
-            for t in all_tracklets
-        )
-        ambiguous_tracks += sum(t["conflict_group"] is not None for t in all_tracklets)
-        false_tracks += sum(
-            t["conflict_group"] is None and not (set(t["member_detection_ids"]) & post_ids)
-            for t in all_tracklets
-        )
-        truth_velocity = np.asarray(truth_bundle["velocity_east_north_arcsec_min"], dtype=float)
-        cell_velocity_errors = []
-        cell_direction_errors = []
-        for tracklet in recovered:
-            measured = np.asarray(tracklet["velocity_east_north_arcsec_min"], dtype=float)
-            delta_v = measured - truth_velocity
-            cell_velocity_errors.append(float(np.linalg.norm(delta_v)))
-            velocity_errors.append(float(np.linalg.norm(delta_v)))
-            if np.linalg.norm(measured) > 0 and np.linalg.norm(truth_velocity) > 0:
-                measured_angle = np.degrees(np.arctan2(measured[0], measured[1])) % 360
-                truth_angle = np.degrees(np.arctan2(truth_velocity[0], truth_velocity[1])) % 360
-                error_angle = abs((measured_angle - truth_angle + 180) % 360 - 180)
-                cell_direction_errors.append(float(error_angle))
-                direction_errors.append(float(error_angle))
-        cells.append(
-            {
-                "scenario_id": scenario_id,
-                "status": "measured",
-                "snr_target": scen["target_snr"],
-                "speed_arcsec_min": scen["speed_arcsec_min"],
-                "direction_deg_east_of_north": scen["direction_deg_east_of_north"],
-                "fractional_position_xy": scen["start_fraction_xy"],
-                "available_exposures": scen["available_exposures"],
-                "missing_exposure_index": scen["missing_exposure_index"],
-                "gain_mode": truth_bundle["gain_mode"],
-                "gain_e_per_unit": truth_bundle["gain_e_per_unit"],
-                "gain_source": truth_bundle["gain_source"],
-                "gain_limitation": truth_bundle["gain_limitation"],
-                "requested_pre_render_target_snr": scen["target_snr"],
-                "total_non_dropped_appearances": len(all_visible_rows),
-                "visible_appearances": len(visible_rows),
-                "censored_appearances": len(censored_rows),
-                "censored_reasons": {
-                    row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin": sum(
-                        (item.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
-                        == (row.get("censored_reason") or "outside_frozen_20_pixel_edge_margin")
-                        for item in censored_rows
-                    )
-                    for row in censored_rows
-                },
-                "matched_raw_appearances": len(raw_matches),
-                "matched_post_suppression_appearances": len(post_matches),
-                "achieved_measured_snr": [x["achieved_measured_snr"] for x in post_matches],
-                "detection_completeness_raw": len(raw_matches) / len(visible_rows)
-                if visible_rows
-                else None,
-                "detection_completeness_post_suppression": len(post_matches) / len(visible_rows)
-                if visible_rows
-                else None,
-                "recoverable_object": recoverable,
-                "recovered_tracklet": bool(recovered),
-                "tracklet_count": len(all_tracklets),
-                "analyzed_exposures": int(result["exposure_count"]),
-                "pure_tracklets": len(recovered_any),
-                "impure_tracklets": sum(
-                    bool(set(t["member_detection_ids"]) & post_ids) and t not in recovered_any
-                    for t in all_tracklets
-                ),
-                "ambiguous_tracklets": sum(t["conflict_group"] is not None for t in all_tracklets),
-                "duplicate_recovered_tracklets": max(
-                    0, len(recovered_any) - int(bool(recovered_any))
-                ),
-                "false_unambiguous_tracklets": sum(
-                    t["conflict_group"] is None and not (set(t["member_detection_ids"]) & post_ids)
-                    for t in all_tracklets
-                ),
-                "matched_astrometric_residuals_arcsec": [
-                    x["separation_arcsec"] for x in post_matches
-                ],
-                "normalized_astrometric_residual_chi2": [
-                    x["normalized_residual"] for x in post_matches
-                ],
-                "velocity_error_arcsec_min": cell_velocity_errors,
-                "direction_error_deg": cell_direction_errors,
-            }
-        )
     control = json.loads((run_dir / "no-injection-control.json").read_text("utf-8"))
     total_exposures = sum(
         int(x.get("analyzed_exposures", x.get("available_exposures", 0)))
@@ -690,13 +693,12 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
             else "unclassified real-background tracklets; not false-object evidence"
         ),
         "timing": {
-            "total_wall_seconds": sum(x.get("elapsed_seconds", 0.0) for x in results),
-            "median_scenario_seconds": float(
-                np.median([x.get("elapsed_seconds", 0.0) for x in results])
-            )
-            if results
+            "total_wall_seconds": sum(scenario_elapsed_seconds),
+            "median_scenario_seconds": float(np.median(scenario_elapsed_seconds))
+            if scenario_elapsed_seconds
             else None,
-            "scenario_timings_count": len(results),
+            "scenario_timings_count": len(scenario_elapsed_seconds),
+            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         },
         "limitations": (
             [
