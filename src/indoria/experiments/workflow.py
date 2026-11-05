@@ -736,10 +736,15 @@ def _replay_acquisition(root: Path, manifest_path: Path, manifest: dict) -> dict
             item = json.loads(line)
             if item.get("accepted") is True:
                 accepted.append(item)
+    selected_from_attempts = (
+        [[str(value) for value in identity] for identity in accepted[0]["selected_identities"]]
+        if len(accepted) == 1
+        else None
+    )
     if (
         len(accepted) != 1
         or accepted[0].get("candidate_index") != selection["candidate_index"]
-        or accepted[0].get("selected_identities") != selection["selected_identities"]
+        or selected_from_attempts != selection["selected_identities"]
         or accepted[0].get("skipped_intervening") != selection["skipped_intervening"]
     ):
         raise ValueError("candidate-window evidence does not match frozen selection")
