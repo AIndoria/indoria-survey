@@ -895,19 +895,26 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 raise ValueError("invalid discarded tracklet subset record")
             if not set(discarded["member_ids"]) < set(discarded["superset_member_ids"]):
                 raise ValueError("invalid discarded subset relationship")
+        required_counts = (
+            "duplicate_candidates",
+            "seed_pairs",
+            "active_hypotheses",
+            "final_hypotheses",
+            "conflict_groups",
+        )
         if any(
             type(value["counts"].get(k)) is not int or value["counts"][k] < 0
-            for k in (
-                "duplicate_candidates",
-                "seed_pairs",
-                "active_hypotheses",
-                "visited_hypothesis_nodes",
-                "final_hypotheses",
-                "conflict_groups",
-            )
+            for k in required_counts
         ):
             raise ValueError("invalid linker counts")
-        if value["counts"]["active_hypotheses"] != value["counts"]["visited_hypothesis_nodes"]:
+        visited = value["counts"].get(
+            "visited_hypothesis_nodes", value["counts"]["active_hypotheses"]
+        )
+        if (
+            type(visited) is not int
+            or visited < 0
+            or value["counts"]["active_hypotheses"] != visited
+        ):
             raise ValueError("legacy active_hypotheses alias does not match cumulative node count")
     if kind == "observation_set":
         exposures = value["exposures"]

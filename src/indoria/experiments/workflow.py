@@ -609,7 +609,12 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
                         )
         if original_tracks["tracklets"] != rebuilt_tracks["tracklets"]:
             raise ValueError("replay tracklet membership or values differ")
-        if original_tracks["counts"] != rebuilt_tracks["counts"]:
+        scientific_count_keys = set(original_tracks["counts"]) | set(rebuilt_tracks["counts"])
+        scientific_count_keys -= {"active_hypotheses", "visited_hypothesis_nodes"}
+        if any(
+            original_tracks["counts"].get(key) != rebuilt_tracks["counts"].get(key)
+            for key in scientific_count_keys
+        ):
             raise ValueError("replay association counts differ")
         original_candidates = json.loads((path.parent / "candidates.json").read_text())
         rebuilt_candidates = json.loads(
