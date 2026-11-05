@@ -1,7 +1,13 @@
 import json
 import shutil
+from argparse import Namespace
 from pathlib import Path
 
+import pytest
+
+from indoria.cli.motion import run_motion
+from indoria.errors import CapacityError
+from indoria.experiments import workflow
 from indoria.experiments.config import load_phase02_config
 from indoria.experiments.tier_a import evaluate_tier_a, run_tier_a_grid
 from indoria.experiments.workflow import replay_motion_run, run_detect_link
@@ -55,6 +61,33 @@ def test_phase02_fixture_schema_and_product_hashes_are_valid():
     for exposure in manifest["exposures"]:
         assert exposure["mask"]["sha256"]
         assert exposure["science"]["sha256"]
+
+
+def test_linker_capacity_failure_preserves_candidate_and_preparation_evidence(
+    tmp_path, monkeypatch
+):
+    root = _workspace(tmp_path / "capacity")
+
+    def fail_linking(*args, **kwargs):
+        raise CapacityError("linking_capacity_exceeded:active_hypotheses")
+
+    monkeypatch.setattr(workflow, "bounded_link_result", fail_linking)
+    args = Namespace(
+        motion_command="detect-link",
+        config=Path("configs/phase02/detect-link.toml"),
+        run_id="workflow-capacity",
+        observations=Path("data/fixtures/phase02/observation-set.json"),
+    )
+    with pytest.raises(CapacityError, match="active_hypotheses"):
+        run_motion(root, args)
+
+    run_dir = root / "runs/phase02/workflow-capacity"
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    output_paths = {item["path"] for item in manifest["outputs"]}
+    assert "runs/phase02/workflow-capacity/preparation.json" in output_paths
+    assert "runs/phase02/workflow-capacity/candidates.json" in output_paths
+    assert any(path.endswith(".npz") for path in output_paths)
 
 
 def test_small_deterministic_tier_a_run_and_streamed_post_output_evaluation(tmp_path, monkeypatch):

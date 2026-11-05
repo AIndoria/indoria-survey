@@ -373,16 +373,6 @@ def run_detect_link(
         else d
         for d in detections
     ]
-    link_result = bounded_link_result(
-        link_input,
-        min_speed=config.values["linking"]["min_speed_arcsec_min"],
-        max_speed=config.values["linking"]["max_speed_arcsec_min"],
-        max_chi2_reduced=config.values["linking"]["max_reduced_chi2"],
-        max_hypotheses=config.values["limits"]["active_hypotheses"],
-        max_seed_pairs=config.values["limits"]["seed_pairs"],
-        max_final_hypotheses=config.values["limits"]["final_hypotheses"],
-        deadline_seconds=config.values["limits"]["linker_seconds"],
-    )
     run_dir = config.path_values["runs"] / "phase02" / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     inputs = [_file_artifact(obs_path, root, kind="observation_set", media_type="application/json")]
@@ -473,6 +463,19 @@ def run_detect_link(
         background_names.append(name)
     atomic_json(run_dir / "candidates.json", candidates)
     candidate_table_sha256 = sha256_file(run_dir / "candidates.json")[0]
+    # Persist measured detections and stationary suppression before linking. A
+    # bounded linker capacity failure must retain those valid upstream results
+    # as safe partial evidence instead of losing the entire observation pass.
+    link_result = bounded_link_result(
+        link_input,
+        min_speed=config.values["linking"]["min_speed_arcsec_min"],
+        max_speed=config.values["linking"]["max_speed_arcsec_min"],
+        max_chi2_reduced=config.values["linking"]["max_reduced_chi2"],
+        max_hypotheses=config.values["limits"]["active_hypotheses"],
+        max_seed_pairs=config.values["limits"]["seed_pairs"],
+        max_final_hypotheses=config.values["limits"]["final_hypotheses"],
+        deadline_seconds=config.values["limits"]["linker_seconds"],
+    )
     links = seal_record(
         table_base(
             "tracklet_table", [{"role": "candidate_table", "sha256": candidate_table_sha256}]

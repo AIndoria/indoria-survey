@@ -13,7 +13,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.enable_socket]
     os.getenv("INDORIA_RUN_PHASE02") != "1",
     reason="set INDORIA_RUN_PHASE02=1 to run bounded public ZTF cadence integration",
 )
-def test_public_bounded_census_and_frozen_real_observation_workflow():
+def test_retained_public_observation_set_passes_live_product_preparation():
     from indoria.archive.observation_sets import _acquire
     from indoria.experiments.config import load_phase02_config
 
@@ -30,9 +30,13 @@ def test_public_bounded_census_and_frozen_real_observation_workflow():
         and result["product_pairs"] <= 24
         and result["product_bytes"] <= 6 * 1024**3
     )
-    assert not result.get("selected"), f"unexpected passing exposure prep; evidence: {census_path}"
-    assert result["status"] == "candidate_window_cap_exhausted"
-    assert len(result["candidate_attempts"]) == 3
-    assert all(x.get("rejection_detail") for x in result["candidate_attempts"])
-    assert all(isinstance(x.get("request_evidence"), dict) for x in result["candidate_attempts"])
+    assert result.get("selected"), f"no preparation-valid retained window: {census_path}"
+    assert result["status"] == "success"
+    assert result["candidate_windows_seen"] == 1
+    assert result["full_preparation_attempts"] == 1
+    assert result["product_pairs"] == 6
+    assert result["metadata_query_count"] == 0
+    assert result["remote_unavailable_products"] == []
+    observation_set = source / result["selected"]["path"]
+    assert observation_set.is_file()
     assert run_dir.exists()
