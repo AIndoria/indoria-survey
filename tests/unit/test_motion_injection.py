@@ -115,3 +115,17 @@ def test_tier_b_renderer_uses_real_wcs_times_and_is_deterministic():
     assert truth_a["gain_mode"] == "omitted"
     assert truth_a["target_flux_formula"].startswith("background-only")
     assert any(np.any(a != b) for a, b in zip(images, rendered_a, strict=True))
+
+
+def test_tier_b_background_and_psf_accept_noncontiguous_masks():
+    from indoria.experiments.tier_b import _background_variance, _psf_ellipse
+
+    rng = np.random.default_rng(20261105)
+    image = 500 + rng.normal(0, 3, (256, 256))
+    mask = np.zeros((256, 512), dtype=bool)[:, ::2]
+    assert not mask.flags.c_contiguous
+    _background_variance(image, mask)
+    try:
+        _psf_ellipse(image, mask, 2.8)
+    except ValueError as error:
+        assert "requires at least 20" in str(error)

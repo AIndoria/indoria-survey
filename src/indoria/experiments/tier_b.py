@@ -41,14 +41,15 @@ def _now() -> str:
 
 def _psf_ellipse(image: np.ndarray, mask: np.ndarray, seeing: float) -> dict:
     data = np.ascontiguousarray(image, dtype=np.float64)
-    background = sep.Background(data, mask=mask, bw=64, bh=64)
+    bad = np.ascontiguousarray(mask, dtype=bool)
+    background = sep.Background(data, mask=bad, bw=64, bh=64)
     sub = np.ascontiguousarray(data - background.back())
     rms = np.ascontiguousarray(background.rms())
     sources = sep.extract(
         sub,
         8.0,
         err=rms,
-        mask=mask,
+        mask=bad,
         minarea=8,
         deblend_nthresh=16,
         deblend_cont=0.01,
@@ -80,7 +81,8 @@ def _psf_ellipse(image: np.ndarray, mask: np.ndarray, seeing: float) -> dict:
 
 def _background_variance(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, dict]:
     data = np.ascontiguousarray(image, dtype=np.float64)
-    background = sep.Background(data, mask=mask, bw=64, bh=64)
+    bad = np.ascontiguousarray(mask, dtype=bool)
+    background = sep.Background(data, mask=bad, bw=64, bh=64)
     rms = np.ascontiguousarray(background.rms(), dtype=np.float32)
     if np.any(~np.isfinite(rms)) or np.any(rms <= 0):
         raise ValueError("invalid Tier B real-background RMS map")
