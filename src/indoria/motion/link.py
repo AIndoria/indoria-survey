@@ -146,8 +146,13 @@ def suppress_stationary(detections: list[Detection]) -> tuple[set[str], list[dic
     """Flag repeated constant-position detections using mutual nearest matches."""
     if not detections:
         return set(), [], []
-    ra0 = float(np.median([d.ra_deg for d in detections]))
-    dec0 = float(np.median([d.dec_deg for d in detections]))
+    center = np.mean(_unit_vectors(detections), axis=0)
+    norm = float(np.linalg.norm(center))
+    if not np.isfinite(norm) or norm <= 0:
+        raise ValueError("stationary group has no finite spherical center")
+    center /= norm
+    ra0 = float(np.rad2deg(np.arctan2(center[1], center[0])) % 360)
+    dec0 = float(np.rad2deg(np.arcsin(np.clip(center[2], -1, 1))))
     xy = tangent_xy(
         np.array([d.ra_deg for d in detections]),
         np.array([d.dec_deg for d in detections]),

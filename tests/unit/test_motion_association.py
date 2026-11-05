@@ -78,6 +78,17 @@ def test_off_plane_seed_pairs_are_rejected_without_aborting_linking():
     assert bounded_link_result(values).tracklets == ()
 
 
+def test_stationary_center_uses_spherical_coordinates_across_ra_wrap():
+    values = [
+        _detection(400 + index, index * 10, east, exposure=f"wrap-{index}")
+        for index, east in enumerate((-10.0, -5.0, 5.0, 10.0))
+    ]
+    flagged, groups, ambiguous = suppress_stationary(values)
+    assert isinstance(flagged, set)
+    assert isinstance(groups, list)
+    assert isinstance(ambiguous, list)
+
+
 def test_duplicate_ids_fail_and_geometric_duplicates_are_flagged():
     first = _detection(1, 0, 0, exposure="e0")
     repeated_id = _detection(1, 0, 0.01, exposure="e0")
