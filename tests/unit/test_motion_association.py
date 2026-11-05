@@ -70,6 +70,14 @@ def test_linker_respects_missed_frames_and_geometry_cuts():
     assert bounded_link_result(too_short).tracklets == ()
 
 
+def test_off_plane_seed_pairs_are_rejected_without_aborting_linking():
+    values = [
+        _detection(300 + index, minute, minute * 30.0, exposure=f"off-plane-{index}")
+        for index, minute in enumerate((0, 40, 80, 120))
+    ]
+    assert bounded_link_result(values).tracklets == ()
+
+
 def test_duplicate_ids_fail_and_geometric_duplicates_are_flagged():
     first = _detection(1, 0, 0, exposure="e0")
     repeated_id = _detection(1, 0, 0.01, exposure="e0")

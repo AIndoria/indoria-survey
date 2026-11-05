@@ -398,12 +398,16 @@ def bounded_link_result(
             first = by_exp[exp_first][int(first_index)]
             second = by_exp[exp_second][int(second_index)]
             origin_ra, origin_dec = first.ra_deg, first.dec_deg
-            seed_xy = tangent_xy(
-                np.array([first.ra_deg, second.ra_deg]),
-                np.array([first.dec_deg, second.dec_deg]),
-                origin_ra,
-                origin_dec,
-            )
+            try:
+                seed_xy = tangent_xy(
+                    np.array([first.ra_deg, second.ra_deg]),
+                    np.array([first.dec_deg, second.dec_deg]),
+                    origin_ra,
+                    origin_dec,
+                )
+            except ValueError:
+                # This pair lies outside the declared local tangent-plane domain.
+                continue
             velocity = (seed_xy[1] - seed_xy[0]) / dt_min
             speed = float(np.linalg.norm(velocity))
             seed_sigma = (
@@ -511,12 +515,15 @@ def bounded_link_result(
                 options = []
                 for index in possible:
                     candidate = by_exp[exp_id][index]
-                    point = tangent_xy(
-                        np.array([candidate.ra_deg]),
-                        np.array([candidate.dec_deg]),
-                        origin_ra,
-                        origin_dec,
-                    )[0]
+                    try:
+                        point = tangent_xy(
+                            np.array([candidate.ra_deg]),
+                            np.array([candidate.dec_deg]),
+                            origin_ra,
+                            origin_dec,
+                        )[0]
+                    except ValueError:
+                        continue
                     delta = point - predicted
                     cov = seed_cov + np.asarray(candidate.covariance_arcsec2)
                     try:
