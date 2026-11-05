@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -216,7 +217,13 @@ def detection_record(
         "fwhm_px": d.fwhm,
         "axis_ratio": d.axis_ratio,
         "sep_flags": d.flags,
-        "sep_second_moment_errors": list(d.second_moment_errors),
+        # JSON has no representation for NaN/inf. SEP can report those for a
+        # moment-error estimate even when the measured moments and positional
+        # covariance remain valid; preserve the unavailable estimate as null.
+        "sep_second_moment_errors": [
+            float(value) if math.isfinite(float(value)) else None
+            for value in d.second_moment_errors
+        ],
         "aperture_mask_fraction": d.aperture_mask_fraction,
         "eligible": d.eligible,
         "quality_reasons": list(d.quality_reasons),

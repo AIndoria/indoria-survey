@@ -663,7 +663,7 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
             if detection["covariance_snr_inflation"] < 1:
                 raise ValueError("invalid positional covariance SNR inflation")
             _finite_vector(detection["pixel_xy_zero_based"], 2)
-            _finite_vector(detection["sep_second_moment_errors"], 3)
+            _finite_nullable_vector(detection["sep_second_moment_errors"], 3)
         if set(value["stationary_detection_ids"]) - ids:
             raise ValueError("stationary suppression references unknown detections")
         for ambiguous in value["ambiguous_stationary_matches"]:
@@ -1220,6 +1220,18 @@ def _finite_vector(value: object, length: int) -> None:
         or any(type(x) not in (int, float) or not math.isfinite(float(x)) for x in value)
     ):
         raise ValueError("invalid finite vector")
+
+
+def _finite_nullable_vector(value: object, length: int) -> None:
+    if (
+        not isinstance(value, list)
+        or len(value) != length
+        or any(
+            item is not None and (type(item) not in (int, float) or not math.isfinite(float(item)))
+            for item in value
+        )
+    ):
+        raise ValueError("invalid finite or unavailable vector")
 
 
 def _finite_matrix(

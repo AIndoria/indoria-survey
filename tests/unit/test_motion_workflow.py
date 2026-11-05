@@ -35,6 +35,12 @@ def test_mocked_full_detect_link_replay_after_workspace_relocation_and_no_cache(
     assert replay["status"] == "success"
     assert result["exposure_count"] == 6
     assert result["candidate_count"] > 0
+    candidate_record = json.loads((original / result["run_path"] / "candidates.json").read_text())
+    candidate_record.pop("record_id")
+    candidate_record["detections"][0]["sep_second_moment_errors"] = [None, 0.1, None]
+    from indoria.experiments.schemas import seal_record
+
+    assert seal_record(candidate_record)["schema_name"] == "candidate_table"
 
     relocated = _workspace(tmp_path / "elsewhere" / "copied")
     relocated_marker = relocated / "src/indoria/replay-provenance-marker.py"
