@@ -495,6 +495,7 @@ def run_detect_link(
                 "duplicate_candidates": link_result.duplicate_member_sets,
                 "seed_pairs": link_result.seed_pairs,
                 "active_hypotheses": link_result.active_hypotheses,
+                "visited_hypothesis_nodes": link_result.visited_hypothesis_nodes,
                 "final_hypotheses": link_result.final_hypotheses,
                 "conflict_groups": link_result.conflict_groups,
             },

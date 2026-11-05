@@ -289,6 +289,11 @@ class LinkResult:
     final_hypotheses: int
     conflict_groups: int
 
+    @property
+    def visited_hypothesis_nodes(self) -> int:
+        """Cumulative recursive states visited (legacy field name is retained)."""
+        return self.active_hypotheses
+
 
 def deduplicate_detections(
     detections: list[Detection], *, tolerance_px: float = 0.1
@@ -434,6 +439,66 @@ def bounded_link_result(
             selected = [first, second]
             misses = 0
 
+            # Prediction depends only on this seed and the target exposure. Keep
+            # every compatible option; recursion must not repeat sky/KD/covariance work.
+            option_sets: dict[str, tuple[tuple[float, str, Detection], ...]] = {}
+            for exp_id in exps[i + 1 :]:
+                if monotonic() - start_clock > deadline_seconds:
+                    raise CapacityError("linking_capacity_exceeded:deadline")
+                if exp_id == exp_second:
+                    continue
+                epoch = float(np.mean([x.time_tai_mjd for x in by_exp[exp_id]]))
+                predicted = seed_xy[0] + velocity * ((epoch - first.time_tai_mjd) * 1440)
+                p_ra, p_dec = tangent_to_sky(predicted, origin_ra, origin_dec)
+                seed_cov = np.asarray(first.covariance_arcsec2) + (
+                    (epoch - first.time_tai_mjd) * 1440 / dt_min
+                ) ** 2 * (
+                    np.asarray(first.covariance_arcsec2) + np.asarray(second.covariance_arcsec2)
+                )
+                query_cov = seed_cov + np.eye(2) * max_covariance_eigenvalue
+                radius = max(3 * np.sqrt(max(np.linalg.eigvalsh(query_cov))), 1.5)
+                chord = 2 * np.sin(np.deg2rad(radius / 3600) / 2)
+                possible = tree_by_exp[exp_id].query_ball_point(
+                    np.array(
+                        [
+                            np.cos(np.deg2rad(p_dec)) * np.cos(np.deg2rad(p_ra)),
+                            np.cos(np.deg2rad(p_dec)) * np.sin(np.deg2rad(p_ra)),
+                            np.sin(np.deg2rad(p_dec)),
+                        ]
+                    ),
+                    chord,
+                )
+                options = []
+                for option_index, index in enumerate(possible):
+                    if option_index % 256 == 0 and monotonic() - start_clock > deadline_seconds:
+                        raise CapacityError("linking_capacity_exceeded:deadline")
+                    candidate = by_exp[exp_id][index]
+                    try:
+                        point = tangent_xy(
+                            np.array([candidate.ra_deg]),
+                            np.array([candidate.dec_deg]),
+                            origin_ra,
+                            origin_dec,
+                        )[0]
+                    except ValueError:
+                        continue
+                    delta = point - predicted
+                    cov = seed_cov + np.asarray(candidate.covariance_arcsec2)
+                    try:
+                        mahal = float(delta @ np.linalg.solve(cov, delta))
+                    except np.linalg.LinAlgError:
+                        continue
+                    if (
+                        np.linalg.norm(delta)
+                        <= max(1.5, 3 * np.sqrt(np.linalg.eigvalsh(cov).max()))
+                        and mahal <= 12.25
+                    ):
+                        options.append((mahal, candidate.detection_id, candidate))
+                option_sets[exp_id] = tuple(sorted(options, key=lambda x: (x[0], x[1])))
+
+            if sum(bool(options) for options in option_sets.values()) < 2:
+                continue
+
             def visit(
                 k: int,
                 missing: int,
@@ -446,6 +511,7 @@ def bounded_link_result(
                 velocity=velocity,
                 dt_min=dt_min,
                 selected=selected,
+                option_sets=option_sets,
             ) -> None:
                 nonlocal active
                 active += 1
@@ -459,7 +525,10 @@ def bounded_link_result(
                     except ValueError:
                         fit = None
                     if fit is not None:
-                        members = sorted(selected, key=lambda x: (x.time_tai_mjd, x.detection_id))
+                        members = sorted(
+                            selected,
+                            key=lambda item: (item.time_tai_mjd, item.detection_id),
+                        )
                         span_min = (members[-1].time_tai_mjd - members[0].time_tai_mjd) * 1440
                         covs = [np.asarray(m.covariance_arcsec2) for m in members]
                         residuals = np.asarray(fit.residuals_arcsec)
@@ -491,57 +560,37 @@ def bounded_link_result(
                                 raise CapacityError("linking_capacity_exceeded:final_hypotheses")
                 if k >= len(exps):
                     return
+                # Upper bounds are deliberately optimistic. Check each reachable
+                # prefix because an acceptable partial fit can precede later misses.
+                selected_exp_ids = {d.exposure_id for d in selected}
+                prefix_options = 0
+                prefix_empty = 0
+                viable_prefix = False
+                earliest = min(d.time_tai_mjd for d in selected)
+                for future_exp in exps[k:]:
+                    if future_exp not in selected_exp_ids:
+                        options = option_sets.get(future_exp, ())
+                        if options:
+                            prefix_options += 1
+                        else:
+                            prefix_empty += 1
+                    if len(selected) + prefix_options >= 4 and prefix_empty <= 2 - missing:
+                        latest_times = [
+                            float(np.mean([d.time_tai_mjd for d in by_exp[e]]))
+                            for e in exps[k:]
+                            if e not in selected_exp_ids and option_sets.get(e)
+                        ]
+                        if latest_times and (max(latest_times) - earliest) * 1440 >= 20:
+                            viable_prefix = True
+                            break
+                if not viable_prefix:
+                    return
                 exp_id = exps[k]
                 if exp_id in {d.exposure_id for d in selected}:
                     visit(k + 1, missing)
                     return
-                epoch = float(np.mean([x.time_tai_mjd for x in by_exp[exp_id]]))
-                predicted = seed_xy[0] + velocity * ((epoch - first.time_tai_mjd) * 1440)
-                p_ra, p_dec = tangent_to_sky(predicted, origin_ra, origin_dec)
-                seed_cov = np.asarray(first.covariance_arcsec2) + (
-                    (epoch - first.time_tai_mjd) * 1440 / dt_min
-                ) ** 2 * (
-                    np.asarray(first.covariance_arcsec2) + np.asarray(second.covariance_arcsec2)
-                )
-                query_cov = seed_cov + np.eye(2) * max_covariance_eigenvalue
-                radius = 3 * np.sqrt(max(np.linalg.eigvalsh(query_cov)))
-                radius = max(radius, 1.5)
-                chord = 2 * np.sin(np.deg2rad(radius / 3600) / 2)
-                possible = tree_by_exp[exp_id].query_ball_point(
-                    np.array(
-                        [
-                            np.cos(np.deg2rad(p_dec)) * np.cos(np.deg2rad(p_ra)),
-                            np.cos(np.deg2rad(p_dec)) * np.sin(np.deg2rad(p_ra)),
-                            np.sin(np.deg2rad(p_dec)),
-                        ]
-                    ),
-                    chord,
-                )
-                options = []
-                for index in possible:
-                    candidate = by_exp[exp_id][index]
-                    try:
-                        point = tangent_xy(
-                            np.array([candidate.ra_deg]),
-                            np.array([candidate.dec_deg]),
-                            origin_ra,
-                            origin_dec,
-                        )[0]
-                    except ValueError:
-                        continue
-                    delta = point - predicted
-                    cov = seed_cov + np.asarray(candidate.covariance_arcsec2)
-                    try:
-                        mahal = float(delta @ np.linalg.solve(cov, delta))
-                    except np.linalg.LinAlgError:
-                        continue
-                    if (
-                        np.linalg.norm(delta)
-                        <= max(1.5, 3 * np.sqrt(np.linalg.eigvalsh(cov).max()))
-                        and mahal <= 12.25
-                    ):
-                        options.append((mahal, candidate.detection_id, candidate))
-                for _, _, candidate in sorted(options, key=lambda x: (x[0], x[1])):
+                options = option_sets.get(exp_id, ())
+                for _, _, candidate in options:
                     selected.append(candidate)
                     visit(k + 1, missing)
                     selected.pop()

@@ -901,11 +901,14 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 "duplicate_candidates",
                 "seed_pairs",
                 "active_hypotheses",
+                "visited_hypothesis_nodes",
                 "final_hypotheses",
                 "conflict_groups",
             )
         ):
             raise ValueError("invalid linker counts")
+        if value["counts"]["active_hypotheses"] != value["counts"]["visited_hypothesis_nodes"]:
+            raise ValueError("legacy active_hypotheses alias does not match cumulative node count")
     if kind == "observation_set":
         exposures = value["exposures"]
         queries = value["query_artifacts"]

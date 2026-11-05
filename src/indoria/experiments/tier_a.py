@@ -104,6 +104,7 @@ def _run_image_sequence(
         "link_counts": {
             "seed_pairs": linked.seed_pairs,
             "active_hypotheses": linked.active_hypotheses,
+            "visited_hypothesis_nodes": linked.visited_hypothesis_nodes,
             "final_hypotheses": linked.final_hypotheses,
             "conflict_groups": linked.conflict_groups,
             "duplicate_candidates": linked.duplicate_member_sets,
