@@ -1,7 +1,9 @@
+import hashlib
 import json
 import shutil
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +11,8 @@ from indoria.cli.motion import run_motion
 from indoria.errors import CapacityError
 from indoria.experiments import workflow
 from indoria.experiments.config import load_phase02_config
+from indoria.experiments.provenance import environment_identity
+from indoria.experiments.schemas import seal_record
 from indoria.experiments.tier_a import evaluate_tier_a, run_tier_a_grid
 from indoria.experiments.workflow import replay_motion_run, run_detect_link
 
@@ -67,6 +71,184 @@ def test_phase02_fixture_schema_and_product_hashes_are_valid():
     for exposure in manifest["exposures"]:
         assert exposure["mask"]["sha256"]
         assert exposure["science"]["sha256"]
+
+
+def test_acquisition_manifest_replay_survives_workspace_relocation(tmp_path, monkeypatch):
+    root = _workspace(tmp_path / "acquisition-source")
+    run_dir = root / "runs/phase02/acquisition-run"
+    run_dir.mkdir(parents=True)
+    config = load_phase02_config(root / "configs/phase02/acquire.toml", root)
+
+    retained_path = root / "runs/phase02/acquisition/amended-census.json"
+    retained_path.parent.mkdir(parents=True)
+    retained_path.write_text('{"retained":true}\n')
+    retained_sha = hashlib.sha256(retained_path.read_bytes()).hexdigest()
+    selected_identity = ["20180811252708", "540", "10", "1", "zr"]
+    selected_rows = [selected_identity]
+    quality = {"registration_scatter_arcsec": 0.07, "registration": []}
+    product_records = []
+    for kind in ("science", "mask"):
+        path = root / f"data/raw/{kind}.fits"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((kind + " product").encode())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        product_records.append(
+            {
+                "path": path.relative_to(root).as_posix(),
+                "sha256": digest,
+                "size_bytes": path.stat().st_size,
+            }
+        )
+    exposure = {
+        "exposure_id": "exp-1",
+        "row": {"pid": "p1"},
+        "science": product_records[0],
+        "mask": product_records[1],
+        "inspection": {"shape": [16, 16]},
+        "mask_evidence": {"masked": 0},
+        "quality": {"source_time_keyword": "OBSJD"},
+        "start_utc": "2018-08-11T06:04:01.004Z",
+        "start_tai_mjd": 58341.253,
+        "midpoint_tai_mjd": 58341.258,
+        "exposure_seconds": 30.0,
+        "seeing_fwhm_px": 2.8,
+    }
+    observation = {
+        "schema_name": "observation_set",
+        "schema_version": 1,
+        "record_id": "sha256:" + "0" * 64,
+        "plan_id": "phase-02",
+        "plan_sha256": config.values["plan"]["sha256"],
+        "config_sha256": config.normalized_sha256,
+        "temporal_selection": {
+            "candidate_index": 1,
+            "selected_identities": selected_rows,
+            "skipped_intervening": [],
+            "source_census_path": retained_path.relative_to(root).as_posix(),
+            "source_census_sha256": retained_sha,
+        },
+        "set_quality": quality,
+        "exposures": [exposure],
+    }
+    observation_path = run_dir / "observation-set.json"
+    observation_path.write_text('{"fixture":"test"}\n')
+    (run_dir / "census.json").write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "metadata_query_count": 0,
+                "source_census_sha256": retained_sha,
+                "selected": {
+                    "record_id": observation["record_id"],
+                    "path": observation_path.relative_to(root).as_posix(),
+                },
+            }
+        )
+        + "\n"
+    )
+    attempts_path = run_dir / "candidate-attempts.jsonl"
+    attempts_path.write_text(
+        json.dumps(
+            {
+                "accepted": True,
+                "candidate_index": 1,
+                "selected_identities": selected_rows,
+                "skipped_intervening": [],
+            }
+        )
+        + "\n"
+    )
+    census_record = json.loads((run_dir / "census.json").read_text())
+    census_record["candidate_attempts_artifact"] = {
+        "path": attempts_path.relative_to(root).as_posix(),
+        "sha256": hashlib.sha256(attempts_path.read_bytes()).hexdigest(),
+        "size_bytes": attempts_path.stat().st_size,
+    }
+    (run_dir / "census.json").write_text(json.dumps(census_record) + "\n")
+    monkeypatch.setattr(workflow, "_observation_value", lambda path, workspace: observation)
+    monkeypatch.setattr(
+        workflow,
+        "prepare_exposure",
+        lambda science, mask, row, *, exposure_id: SimpleNamespace(
+            science_sha256=product_records[0]["sha256"],
+            mask_sha256=product_records[1]["sha256"],
+            inspection=exposure["inspection"],
+            mask_evidence=exposure["mask_evidence"],
+            quality=exposure["quality"],
+            start_utc=exposure["start_utc"],
+            start_tai_mjd=exposure["start_tai_mjd"],
+            midpoint_tai_mjd=exposure["midpoint_tai_mjd"],
+            exposure_seconds=exposure["exposure_seconds"],
+            seeing_fwhm_px=exposure["seeing_fwhm_px"],
+        ),
+    )
+    from indoria.archive import observation_sets
+
+    monkeypatch.setattr(observation_sets, "_validate_window", lambda prepared: quality)
+
+    def artifact(path: Path, kind: str, media_type: str) -> dict:
+        return {
+            "path": path.relative_to(root).as_posix(),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "size_bytes": path.stat().st_size,
+            "media_type": media_type,
+            "kind": kind,
+        }
+
+    config_artifact = artifact(config.source_path, "config", "application/toml")
+    manifest = seal_record(
+        {
+            "schema_name": "motion_run",
+            "schema_version": 1,
+            "created_at_utc": "2026-11-05T00:00:00Z",
+            "status": "success",
+            "parents": [],
+            "plan_id": "phase-02",
+            "plan_sha256": config.values["plan"]["sha256"],
+            "code_head": None,
+            "code_dirty": None,
+            "source_inventory": {},
+            "config_sha256": config.normalized_sha256,
+            "original_config": config_artifact,
+            "command": "acquire",
+            "environment": environment_identity(root),
+            "inputs": [],
+            "outputs": [
+                artifact(run_dir / "census.json", "census_evidence", "application/json"),
+                artifact(
+                    run_dir / "candidate-attempts.jsonl",
+                    "candidate_window_evidence",
+                    "application/json",
+                ),
+                artifact(observation_path, "observation_set", "application/json"),
+            ],
+            "error": None,
+        }
+    )
+    manifest_path = run_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+    original = replay_motion_run(root, manifest_path)
+    assert original["status"] == "success"
+    assert original["replay_kind"] == "acquisition"
+
+    relocated = _workspace(tmp_path / "different-parent" / "workspace")
+    shutil.copytree(
+        root / "runs/phase02/acquisition-run", relocated / "runs/phase02/acquisition-run"
+    )
+    (relocated / retained_path.relative_to(root)).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(retained_path, relocated / retained_path.relative_to(root))
+    for record in product_records:
+        source = root / record["path"]
+        target = relocated / record["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    (relocated / "data/cache").mkdir(parents=True)
+    relocated_result = replay_motion_run(
+        relocated, relocated / "runs/phase02/acquisition-run/manifest.json"
+    )
+    assert relocated_result["status"] == "success"
+    assert relocated_result["observation_set_record_id"] == original["observation_set_record_id"]
+    assert str(root) not in json.dumps(manifest)
 
 
 def test_linker_capacity_failure_preserves_candidate_and_preparation_evidence(

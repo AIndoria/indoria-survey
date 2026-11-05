@@ -563,6 +563,8 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
             target.relative_to(root)
             if sha256_file(target) != (artifact["sha256"], artifact["size_bytes"]):
                 raise ValueError("artifact hash or size mismatch")
+        if manifest["command"] == "acquire":
+            return _replay_acquisition(root, path, manifest)
         observation = (root / manifest["inputs"][0]["path"]).resolve()
         config_path = (root / manifest["original_config"]["path"]).resolve()
         from indoria.experiments.config import load_phase02_config
@@ -675,3 +677,134 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
         }
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
         raise ReplayError("motion_manifest_invalid_or_replay_mismatch") from error
+
+
+def _replay_acquisition(root: Path, manifest_path: Path, manifest: dict) -> dict:
+    """Verify a fetched observation set and its preparation without archive access."""
+    from indoria.archive.observation_sets import _validate_window
+
+    outputs = {artifact["kind"]: artifact for artifact in manifest["outputs"]}
+    required = {"census_evidence", "candidate_window_evidence", "observation_set"}
+    if not required <= outputs.keys():
+        raise ValueError("successful acquisition manifest outputs are incomplete")
+
+    observation_artifact = outputs["observation_set"]
+    observation_path = (root / observation_artifact["path"]).resolve()
+    observation_path.relative_to(root)
+    observation = _observation_value(observation_path, root)
+    selection = observation["temporal_selection"]
+    if (
+        observation["plan_id"] != manifest["plan_id"]
+        or observation["plan_sha256"] != manifest["plan_sha256"]
+    ):
+        raise ValueError("acquisition and observation-set plan identities differ")
+    if observation["config_sha256"] != manifest["config_sha256"]:
+        raise ValueError("acquisition and observation-set configuration identities differ")
+
+    census_artifact = outputs["census_evidence"]
+    census_path = (root / census_artifact["path"]).resolve()
+    census_path.relative_to(root)
+    census = json.loads(census_path.read_text("utf-8"))
+    if (
+        census.get("status") != "success"
+        or census.get("metadata_query_count") != 0
+        or census.get("source_census_sha256") != selection["source_census_sha256"]
+        or census.get("selected", {}).get("record_id") != observation["record_id"]
+        or census.get("selected", {}).get("path") != observation_artifact["path"]
+    ):
+        raise ValueError("acquisition census does not identify the selected observation set")
+    source_census_path = (root / selection["source_census_path"]).resolve()
+    source_census_path.relative_to(root)
+    if sha256_file(source_census_path)[0] != selection["source_census_sha256"]:
+        raise ValueError("retained metadata census hash mismatch")
+
+    attempts_artifact = outputs["candidate_window_evidence"]
+    attempts_path = (root / attempts_artifact["path"]).resolve()
+    attempts_path.relative_to(root)
+    attempts_reference = census.get("candidate_attempts_artifact", {})
+    if (
+        attempts_reference.get("path") != attempts_artifact["path"]
+        or attempts_reference.get("sha256") != attempts_artifact["sha256"]
+        or attempts_reference.get("size_bytes") != attempts_artifact["size_bytes"]
+    ):
+        raise ValueError("census candidate-attempt artifact linkage is invalid")
+    accepted = []
+    with attempts_path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if item.get("accepted") is True:
+                accepted.append(item)
+    if (
+        len(accepted) != 1
+        or accepted[0].get("candidate_index") != selection["candidate_index"]
+        or accepted[0].get("selected_identities") != selection["selected_identities"]
+        or accepted[0].get("skipped_intervening") != selection["skipped_intervening"]
+    ):
+        raise ValueError("candidate-window evidence does not match frozen selection")
+
+    config_path = (root / manifest["original_config"]["path"]).resolve()
+    config_path.relative_to(root)
+    from indoria.experiments.config import load_phase02_config
+
+    config = load_phase02_config(config_path, root)
+    if config.normalized_sha256 != manifest["config_sha256"]:
+        raise ValueError("acquisition normalized configuration hash mismatch")
+
+    prepared = []
+    for entry in observation["exposures"]:
+        products = []
+        for kind in ("science", "mask"):
+            artifact = entry[kind]
+            product_path = (root / artifact["path"]).resolve()
+            product_path.relative_to(root)
+            if sha256_file(product_path) != (artifact["sha256"], artifact["size_bytes"]):
+                raise ValueError(f"{kind} product integrity mismatch")
+            products.append(product_path)
+        item = prepare_exposure(
+            products[0], products[1], entry["row"], exposure_id=entry["exposure_id"]
+        )
+        if (
+            item.science_sha256 != entry["science"]["sha256"]
+            or item.mask_sha256 != entry["mask"]["sha256"]
+            or item.inspection != entry["inspection"]
+            or item.mask_evidence != entry["mask_evidence"]
+            or item.quality != entry["quality"]
+            or item.start_utc != entry["start_utc"]
+            or item.start_tai_mjd != entry["start_tai_mjd"]
+            or item.midpoint_tai_mjd != entry["midpoint_tai_mjd"]
+            or item.exposure_seconds != entry["exposure_seconds"]
+            or item.seeing_fwhm_px != entry["seeing_fwhm_px"]
+        ):
+            raise ValueError("prepared exposure differs from frozen observation evidence")
+        prepared.append(item)
+    if _validate_window(prepared) != observation["set_quality"]:
+        raise ValueError("replayed observation-window quality or registration differs")
+
+    current_environment = environment_identity(root)
+    current_source = source_identity(root)
+    environment_differences = {
+        key: {"recorded": manifest["environment"].get(key), "current": current_environment.get(key)}
+        for key in set(manifest["environment"]) | set(current_environment)
+        if manifest["environment"].get(key) != current_environment.get(key)
+    }
+    return {
+        "status": "success",
+        "replay_kind": "acquisition",
+        "source_run": manifest_path.parent.relative_to(root).as_posix(),
+        "observation_set_record_id": observation["record_id"],
+        "observation_set_sha256": observation_artifact["sha256"],
+        "exposure_count": len(prepared),
+        "metadata_query_count": census["metadata_query_count"],
+        "environment": current_environment,
+        "environment_differences": environment_differences,
+        "source_identity_differences": {
+            "recorded_code_head": manifest["code_head"],
+            "current_code_head": current_source["git_head"],
+            "recorded_git_dirty": manifest["code_dirty"],
+            "current_git_dirty": current_source["git_dirty"],
+            "source_inventory_matches": manifest["source_inventory"]
+            == current_source["source_inventory"],
+        },
+    }
