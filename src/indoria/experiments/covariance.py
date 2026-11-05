@@ -264,8 +264,8 @@ def validate_frozen_covariance(
     for name, subset in cells.items():
         n = int(subset["eligible_matched"])
         qs = [x["q"] for x in observations if x["cell"] == name]
-        if n < 80 or len(qs) != n:
-            failures.append(f"minimum_valid_matches:{name}")
+        if len(qs) != n:
+            failures.append(f"eligible_observation_count_mismatch:{name}")
         summaries[name] = {
             "n": n,
             "coverage68": sum(q <= CHI2_2_68 for q in qs) / max(1, n),

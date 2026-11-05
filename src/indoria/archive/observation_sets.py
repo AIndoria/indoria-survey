@@ -24,6 +24,17 @@ WINDOW_CAP = 3
 PAIR_CAP = 24
 BYTE_CAP = 6 * 1024**3
 ACTIVE_SECONDS_CAP = 3 * 3600
+_RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
+_RETRYABLE_ERRORS = {
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "ReadError",
+    "WriteError",
+    "HTTPStatusError",
+    "TimeoutError",
+}
 RETAINED_CENSUS_PLAN_SHA256 = "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a"
 NETWORK = {
     "user_agent": "indoria-survey/0.1.0 (Phase02; public-archive-client)",
@@ -52,6 +63,40 @@ IRSA_ROW_FIELDS = (
     "ra",
     "dec",
 )
+
+
+def retryable_terminal_request(evidence: dict) -> bool:
+    """Whether ArchiveClient exhausted retries solely on retryable failures."""
+    attempts = evidence.get("attempts", [])
+    return (
+        bool(attempts)
+        and str(evidence.get("error", "")).startswith("archive_request_failed:")
+        and all(
+            item.get("status") in _RETRYABLE_STATUSES
+            or (item.get("status") is None and item.get("error") in _RETRYABLE_ERRORS)
+            for item in attempts
+        )
+    )
+
+
+def inherited_remote_failures(window: list[dict], unavailable: dict) -> list[dict]:
+    """Return product failures this ordered window inherits from the current run."""
+    inherited = []
+    for row in window:
+        exposure = ScienceExposure(row)
+        for product_kind in ("science", "mask"):
+            product_url = exposure.product_url_for(product_kind)
+            prior = unavailable.get(product_url)
+            if prior is not None:
+                inherited.append(
+                    {
+                        "identity": list(observation_identity(row)),
+                        "product_kind": product_kind,
+                        "product_url": product_url,
+                        "failure": prior,
+                    }
+                )
+    return inherited
 
 
 def observation_identity(row: dict[str, str]) -> tuple[str, int, int, int, str]:
@@ -261,6 +306,8 @@ async def _acquire_retained(
         "candidate_windows_seen": 0,
         "full_preparation_attempts": 0,
         "inherited_failure_rejections": 0,
+        "inherited_remote_failure_rejections": 0,
+        "remote_unavailable_products": [],
         "product_pairs": 0,
         "product_bytes": 0,
         "selected": None,
@@ -272,6 +319,7 @@ async def _acquire_retained(
         {"preparation": config.values["preparation"], "timestamp_policy": "v2"}
     )
     exposure_cache = {}
+    remote_unavailable = {}
     unique_pairs = set()
     full_attempts = 0
     candidates_exhausted = True
@@ -335,6 +383,18 @@ async def _acquire_retained(
                 "skipped_intervening": skipped_rows(window),
                 "preparation_config_sha256": preparation_config_sha,
             }
+            unavailable = inherited_remote_failures(window, remote_unavailable)
+            if unavailable:
+                attempt.update(
+                    {
+                        "rejection": "inherited_remote_unavailable",
+                        "inherited_remote_failures": unavailable,
+                        "counted_full_preparation_attempt": False,
+                    }
+                )
+                evidence["inherited_remote_failure_rejections"] += 1
+                append_attempt(attempts_file, attempt)
+                continue
             inherited = []
             for row in window:
                 cached = exposure_cache.get(cache_key(row))
@@ -391,12 +451,9 @@ async def _acquire_retained(
                 )
                 append_attempt(attempts_file, attempt)
                 break
-            full_attempts += 1
-            evidence["full_preparation_attempts"] = full_attempts
-            attempt["full_preparation_attempt_number"] = full_attempts
-            attempt["counted_full_preparation_attempt"] = True
             prepared, exposure_records = [], []
             try:
+                acquired = []
                 for row in window:
                     if monotonic() - started >= ACTIVE_SECONDS_CAP:
                         raise RuntimeError("active_resource_cap")
@@ -405,8 +462,7 @@ async def _acquire_retained(
                     if cached is not None:
                         verify_cached_products(cached)
                         if cached["status"] == "success":
-                            prepared.append(cached["prepared"])
-                            exposure_records.append(cached["record"])
+                            acquired.append({"row": row, "key": key, "cached": cached})
                             attempt.setdefault("exposure_cache_hits", []).append(
                                 list(observation_identity(row))
                             )
@@ -424,13 +480,36 @@ async def _acquire_retained(
                         remaining = BYTE_CAP - evidence["product_bytes"]
                         if remaining <= 0:
                             raise RuntimeError("product_byte_cap")
-                        path, digest, size = await client.get(
-                            exposure.product_url_for(product_kind),
-                            media_type="application/fits",
-                            kind="science_full" if product_kind == "science" else "mask_full",
-                            max_bytes=min(NETWORK["max_product_bytes"], remaining),
-                            offline=offline,
-                        )
+                        product_url = exposure.product_url_for(product_kind)
+                        try:
+                            path, digest, size = await client.get(
+                                product_url,
+                                media_type="application/fits",
+                                kind="science_full" if product_kind == "science" else "mask_full",
+                                max_bytes=min(NETWORK["max_product_bytes"], remaining),
+                                offline=offline,
+                            )
+                        except Exception as exc:
+                            request_evidence = client.last_evidence.copy()
+                            attempt["product_acquisition_failure"] = {
+                                "product_identity": list(observation_identity(row)),
+                                "product_kind": product_kind,
+                                "product_url": product_url,
+                                "request_evidence": request_evidence,
+                            }
+                            if retryable_terminal_request(request_evidence):
+                                failure = {
+                                    "code": "remote_unavailable",
+                                    "product_identity": list(observation_identity(row)),
+                                    "product_kind": product_kind,
+                                    "product_url": product_url,
+                                    "request_evidence": request_evidence,
+                                }
+                                remote_unavailable[product_url] = failure
+                                evidence["remote_unavailable_products"].append(failure)
+                                attempt["remote_unavailable_product"] = failure
+                                raise RuntimeError("remote_product_unavailable") from exc
+                            raise
                         if not client.last_evidence.get("cache_hit"):
                             evidence["product_bytes"] += size
                         products.append(
@@ -462,6 +541,33 @@ async def _acquire_retained(
                         )
                         for product in products
                     ]
+                    acquired.append(
+                        {
+                            "row": row,
+                            "key": key,
+                            "exposure": exposure,
+                            "products": products,
+                            "product_records": product_records,
+                            "query_sha256": qsha,
+                        }
+                    )
+
+                # A candidate consumes a preparation-window attempt only after
+                # every science/mask pair is available and preparation begins.
+                full_attempts += 1
+                evidence["full_preparation_attempts"] = full_attempts
+                attempt["full_preparation_attempt_number"] = full_attempts
+                attempt["counted_full_preparation_attempt"] = True
+                for entry in acquired:
+                    row, key = entry["row"], entry["key"]
+                    cached = entry.get("cached")
+                    if cached is not None:
+                        prepared.append(cached["prepared"])
+                        exposure_records.append(cached["record"])
+                        continue
+                    products = entry["products"]
+                    product_records = entry["product_records"]
+                    qsha = entry["query_sha256"]
                     try:
                         item = prepare_exposure(
                             products[0]["path_obj"],

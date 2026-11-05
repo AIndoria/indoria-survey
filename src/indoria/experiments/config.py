@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 PLAN_ID = "phase-02"
-PLAN_SHA256 = "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2"
+PLAN_SHA256 = "7b039c8e297c866748815d8badeeaa0b2f461bb4bed470fd66749084f393b5f9"
 HARD_LIMITS = {
     "metadata_queries": 18,
     "candidate_windows": 3,

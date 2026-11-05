@@ -1,6 +1,11 @@
 from itertools import pairwise
 
-from indoria.archive.observation_sets import ordered_windows
+from indoria.archive.irsa import ScienceExposure
+from indoria.archive.observation_sets import (
+    inherited_remote_failures,
+    ordered_windows,
+    retryable_terminal_request,
+)
 
 
 def _row(index, minute, *, field="700", ccd="1", qid="1", filtercode="zr"):
@@ -64,3 +69,39 @@ def test_dense_cadence_selection_is_deterministic_and_records_skippable_sequence
     ]
     assert all(2 <= gap <= 40 for gap in gaps)
     assert 20 <= (float(selected[-1]["obsjd"]) - float(selected[0]["obsjd"])) * 1440 <= 120
+
+
+def test_terminal_retryable_product_failures_are_run_local_classifiable_evidence():
+    assert retryable_terminal_request(
+        {
+            "error": "archive_request_failed:HTTPStatusError",
+            "attempts": [
+                {"status": 502, "error": "HTTPStatusError"},
+                {"status": None, "error": "ConnectError"},
+                {"status": 502, "error": "HTTPStatusError"},
+            ],
+        }
+    )
+    assert not retryable_terminal_request(
+        {
+            "error": "archive_request_failed:SSLError",
+            "attempts": [{"status": None, "error": "SSLError"}],
+        }
+    )
+    assert not retryable_terminal_request(
+        {"error": "archive_request_failed:IntegrityError", "attempts": []}
+    )
+
+
+def test_remote_product_failure_is_inherited_without_cross_run_negative_cache():
+    shared = _row(1, 0)
+    exposure = ScienceExposure(shared)
+    failure = {"code": "remote_unavailable", "product_url": exposure.product_url_for("science")}
+    current_run = {failure["product_url"]: failure}
+    first = inherited_remote_failures([shared], current_run)
+    later_window = inherited_remote_failures([shared, _row(2, 10)], current_run)
+    assert len(first) == 1
+    assert len(later_window) == 1
+    assert later_window[0]["failure"] == failure
+    assert later_window[0]["product_kind"] == "science"
+    assert inherited_remote_failures([shared], {}) == []

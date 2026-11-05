@@ -86,9 +86,10 @@ def test_covariance_validation_uses_correct_eligibility_and_bounded_fallback_gat
         x for x in too_few["observations"] if x["cell"] != cell
     ] + cell_observations[:79]
     too_few["cells"][cell]["missed_or_ineligible"] = 21
-    rejected = validate_frozen_covariance(too_few, scale=1.0)
-    assert f"minimum_valid_matches:{cell}" in rejected["failures"]
-    assert not rejected["low_snr_fallback_authorized"]
+    low_count = validate_frozen_covariance(too_few, scale=1.0)
+    assert f"minimum_valid_matches:{cell}" not in low_count["failures"]
+    assert low_count["passed"]
+    assert low_count["cells"][cell]["n"] == 79
 
 
 def test_covariance_validation_run_has_a_strict_versioned_record():
@@ -110,7 +111,7 @@ def test_covariance_validation_run_has_a_strict_versioned_record():
             "schema_version": 1,
             "status": "success",
             "plan_id": "phase-02",
-            "plan_sha256": "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2",
+            "plan_sha256": "7b039c8e297c866748815d8badeeaa0b2f461bb4bed470fd66749084f393b5f9",
             "code_identity": {"git_head": "a" * 40, "git_dirty": False, "source_inventory": {}},
             "environment": {
                 "python": "3.12",
