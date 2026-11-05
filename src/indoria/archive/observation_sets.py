@@ -68,14 +68,10 @@ IRSA_ROW_FIELDS = (
 def retryable_terminal_request(evidence: dict) -> bool:
     """Whether ArchiveClient exhausted retries solely on retryable failures."""
     attempts = evidence.get("attempts", [])
-    return (
-        bool(attempts)
-        and str(evidence.get("error", "")).startswith("archive_request_failed:")
-        and all(
-            item.get("status") in _RETRYABLE_STATUSES
-            or (item.get("status") is None and item.get("error") in _RETRYABLE_ERRORS)
-            for item in attempts
-        )
+    return len(attempts) >= NETWORK["attempts"] and all(
+        item.get("status") in _RETRYABLE_STATUSES
+        or (item.get("status") is None and item.get("error") in _RETRYABLE_ERRORS)
+        for item in attempts
     )
 
 

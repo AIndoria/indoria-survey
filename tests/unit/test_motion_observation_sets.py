@@ -74,22 +74,34 @@ def test_dense_cadence_selection_is_deterministic_and_records_skippable_sequence
 def test_terminal_retryable_product_failures_are_run_local_classifiable_evidence():
     assert retryable_terminal_request(
         {
-            "error": "archive_request_failed:HTTPStatusError",
+            "error": "HTTPStatusError:503",
             "attempts": [
                 {"status": 502, "error": "HTTPStatusError"},
-                {"status": None, "error": "ConnectError"},
-                {"status": 502, "error": "HTTPStatusError"},
+                {"status": 503, "error": "HTTPStatusError"},
+                {"status": 503, "error": "HTTPStatusError"},
             ],
         }
     )
     assert not retryable_terminal_request(
         {
-            "error": "archive_request_failed:SSLError",
+            "error": "ConnectError:None",
             "attempts": [{"status": None, "error": "SSLError"}],
         }
     )
     assert not retryable_terminal_request(
-        {"error": "archive_request_failed:IntegrityError", "attempts": []}
+        {
+            "error": "HTTPStatusError:404",
+            "attempts": [{"status": 404, "error": "HTTPStatusError"}],
+        }
+    )
+    assert not retryable_terminal_request(
+        {
+            "error": "HTTPStatusError:503",
+            "attempts": [
+                {"status": 503, "error": "HTTPStatusError"},
+                {"status": 503, "error": "HTTPStatusError"},
+            ],
+        }
     )
 
 
