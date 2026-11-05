@@ -1,3 +1,7 @@
+import json
+import shutil
+from pathlib import Path
+
 import numpy as np
 
 from indoria.experiments.evaluate import summarize_recovery, wilson_interval
@@ -129,3 +133,49 @@ def test_tier_b_background_and_psf_accept_noncontiguous_masks():
         _psf_ellipse(image, mask, 2.8)
     except ValueError as error:
         assert "requires at least 20" in str(error)
+
+
+def test_tier_b_retains_control_link_failure_and_continues_scenario(tmp_path, monkeypatch):
+    from indoria.errors import CapacityError
+    from indoria.experiments import tier_b
+    from indoria.experiments.config import load_phase02_config
+
+    source = Path(__file__).parents[2]
+    root = tmp_path / "workspace"
+    root.mkdir()
+    shutil.copytree(source / "data/fixtures/phase02", root / "data/fixtures/phase02")
+    shutil.copytree(source / "configs/phase02", root / "configs/phase02")
+    scenario = next(
+        item
+        for item in tier_a_scenarios()
+        if item.available_exposures == 4 and item.missing_exposure_index is None
+    )
+    monkeypatch.setattr(tier_b, "tier_a_scenarios", lambda seed: [scenario])
+    calls = 0
+
+    def fail_control_then_continue(exposures, images, config, scenario_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CapacityError("linking_capacity_exceeded:active_hypotheses")
+        return {
+            "scenario_id": scenario_id,
+            "detections": [],
+            "stationary_detection_ids": [],
+        }
+
+    monkeypatch.setattr(tier_b, "_run_real_images", fail_control_then_continue)
+    config = load_phase02_config(root / "configs/phase02/inject-grid.toml", root)
+    result = tier_b.run_tier_b_grid(
+        root,
+        "tier-b-control-failure",
+        config,
+        Path("data/fixtures/phase02/observation-set.json"),
+    )
+    run_dir = root / result["run_path"]
+    control = json.loads((run_dir / "no-injection-control.json").read_text())
+    rows = [json.loads(line) for line in (run_dir / "scenarios.jsonl").read_text().splitlines()]
+    assert control["status"] == "failed"
+    assert "active_hypotheses" in control["error"]
+    assert len(rows) == 1 and rows[0]["status"] == "success"
+    assert result["complete"] is False

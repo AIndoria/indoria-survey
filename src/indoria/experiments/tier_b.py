@@ -472,7 +472,17 @@ def run_tier_b_grid(root: Path, run_id: str, config, observations_path: Path) ->
         ],
     }
     atomic_json(run_dir / "preparation.json", preparation)
-    control = _run_real_images(exposures, base_images, config, "tier-b-no-injection-control")
+    try:
+        control = _run_real_images(exposures, base_images, config, "tier-b-no-injection-control")
+        control["status"] = "success"
+    except Exception as exc:  # noqa: BLE001 - retain the control failure and continue bounded cells.
+        control = {
+            "scenario_id": "tier-b-no-injection-control",
+            "status": "failed",
+            "error": f"{type(exc).__name__}:{str(exc)[:300]}",
+            "detections": [],
+            "stationary_detection_ids": [],
+        }
     atomic_json(run_dir / "no-injection-control.json", control)
     scenario_truth = []
     scenario_times = []
@@ -603,10 +613,14 @@ def run_tier_b_grid(root: Path, run_id: str, config, observations_path: Path) ->
         },
     )
     expected_unavailable = {"insufficient_frozen_exposure_count"}
-    complete = len(scenario_truth) == len(scenario_set) and all(
-        bundle.get("failed_reason") is None
-        and bundle.get("unavailable_reason") in (None, *expected_unavailable)
-        for bundle in scenario_truth
+    complete = (
+        control["status"] == "success"
+        and len(scenario_truth) == len(scenario_set)
+        and all(
+            bundle.get("failed_reason") is None
+            and bundle.get("unavailable_reason") in (None, *expected_unavailable)
+            for bundle in scenario_truth
+        )
     )
     injection_set = seal_record(
         {
