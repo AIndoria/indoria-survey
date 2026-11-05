@@ -116,7 +116,7 @@ def extract_candidates(
     low_snr_inflation: bool = False,
 ) -> list[Detection]:
     data = np.ascontiguousarray(image, dtype=np.float64)
-    bad = np.asarray(mask, dtype=bool)
+    bad = np.ascontiguousarray(mask, dtype=bool)
     if data.ndim != 2 or data.shape != bad.shape or not np.all(np.isfinite(time_tai_mjd)):
         raise ValueError("invalid image, mask, or time")
     if not np.isfinite(seeing_fwhm_px) or seeing_fwhm_px <= 0:

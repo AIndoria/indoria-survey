@@ -142,6 +142,25 @@ def test_noise_only_and_recurrent_subtraction_artifact_controls():
     )
 
 
+def test_candidate_extraction_accepts_noncontiguous_crop_mask():
+    rng = np.random.default_rng(20261105)
+    image = 500 + rng.normal(0, 3, (256, 256))
+    mask = np.zeros((256, 512), dtype=bool)[:, ::2]
+    assert mask.shape == image.shape
+    assert not mask.flags.c_contiguous
+    detections = extract_candidates(
+        image,
+        mask,
+        _wcs(),
+        exposure_id="noncontiguous-mask",
+        time_tai_mjd=61000,
+        seeing_fwhm_px=2.8,
+        registration_scatter_arcsec=0.2,
+        exposure_seconds=30,
+    )
+    assert isinstance(detections, list)
+
+
 def test_missing_detection_is_not_filled_and_timestamps_remain_ordered():
     complete = [_detection(600 + i, i * 10, i * 10, exposure=f"drop-{i}") for i in (0, 1, 3, 4)]
     result = bounded_link_result(complete)
