@@ -127,28 +127,26 @@ def iter_ordered_windows(rows: list[dict[str, str]]):
         ).append(row)
     for group in groups.values():
         group.sort(key=lambda r: (float(r["obsjd"]), _product_identity(r)))
+    group_offsets = {}
+    for group_key, group in groups.items():
+        times = Time([float(row["obsjd"]) for row in group], format="jd", scale="utc")
+        group_offsets[group_key] = [float(value) for value in (times - times[0]).to_value("min")]
 
-    def minutes_between(left: dict, right: dict) -> float:
-        first = Time(float(left["obsjd"]), format="jd", scale="utc")
-        second = Time(float(right["obsjd"]), format="jd", scale="utc")
-        return float((second - first).to_value("min"))
-
-    def group_candidates(group: list[dict[str, str]], count: int):
+    def group_candidates(group: list[dict[str, str]], offsets: list[float], count: int):
         def extend(chosen: tuple[int, ...], start: int):
             remaining = count - len(chosen)
             if remaining == 0:
-                window = [group[index] for index in chosen]
-                span = minutes_between(window[0], window[-1])
+                span = offsets[chosen[-1]] - offsets[chosen[0]]
                 if 20.0 <= span <= 120.0:
-                    yield window
+                    yield [group[index] for index in chosen]
                 return
             if len(group) - start < remaining:
                 return
             last_start = len(group) - remaining
             for index in range(start, last_start + 1):
                 if chosen:
-                    gap = minutes_between(group[chosen[-1]], group[index])
-                    span = minutes_between(group[chosen[0]], group[index])
+                    gap = offsets[index] - offsets[chosen[-1]]
+                    span = offsets[index] - offsets[chosen[0]]
                     if gap < 2.0:
                         continue
                     if gap > 40.0 or span > 120.0:
@@ -157,14 +155,7 @@ def iter_ordered_windows(rows: list[dict[str, str]]):
 
         yield from extend((), 0)
 
-    def candidate_key(window: list[dict[str, str]]) -> tuple:
-        group_key = (
-            int(window[0]["field"]),
-            int(window[0]["ccdid"]),
-            int(window[0]["qid"]),
-            window[0]["filtercode"],
-            _night(window[0]),
-        )
+    def candidate_key(window: list[dict[str, str]], group_key: tuple) -> tuple:
         sequence_key = tuple((float(row["obsjd"]), _product_identity(row)) for row in window)
         return float(window[0]["obsjd"]), sequence_key, group_key
 
@@ -174,17 +165,20 @@ def iter_ordered_windows(rows: list[dict[str, str]]):
             group = groups[group_key]
             if len(group) < member_count:
                 continue
-            candidates = iter(group_candidates(group, member_count))
+            candidates = iter(group_candidates(group, group_offsets[group_key], member_count))
             first = next(candidates, None)
             if first is not None:
-                heapq.heappush(heap, (candidate_key(first), group_key, first, candidates))
+                heapq.heappush(
+                    heap, (candidate_key(first, group_key), group_key, first, candidates)
+                )
         while heap:
             _, group_key, window, candidates = heapq.heappop(heap)
             yield window
             next_window = next(candidates, None)
             if next_window is not None:
                 heapq.heappush(
-                    heap, (candidate_key(next_window), group_key, next_window, candidates)
+                    heap,
+                    (candidate_key(next_window, group_key), group_key, next_window, candidates),
                 )
 
 
@@ -283,6 +277,8 @@ async def _acquire_retained(
 
     rows = {}
     row_query = {}
+    rows_by_group = {}
+    group_by_identity = {}
     for row in census["rows"]:
         identity = observation_identity(row)
         selected_row = {key: row[key] for key in IRSA_ROW_FIELDS}
@@ -291,6 +287,18 @@ async def _acquire_retained(
             raise ValueError("conflicting retained duplicate identity")
         rows[identity] = selected_row
         row_query[identity] = metadata_query(row)[0]
+    for identity, row in rows.items():
+        group_key = (
+            int(row["field"]),
+            int(row["ccdid"]),
+            int(row["qid"]),
+            row["filtercode"],
+            _night(row),
+        )
+        rows_by_group.setdefault(group_key, []).append(row)
+        group_by_identity[identity] = group_key
+    for group_rows in rows_by_group.values():
+        group_rows.sort(key=lambda row: (float(row["obsjd"]), _product_identity(row)))
     candidates = iter_ordered_windows(list(rows.values()))
     candidate_attempts_path = run_dir / "candidate-attempts.jsonl"
     evidence = {
@@ -337,27 +345,12 @@ async def _acquire_retained(
 
     def skipped_rows(window):
         chosen_ids = {observation_identity(row) for row in window}
-        group_key = (
-            int(window[0]["field"]),
-            int(window[0]["ccdid"]),
-            int(window[0]["qid"]),
-            window[0]["filtercode"],
-            _night(window[0]),
-        )
+        group_key = group_by_identity[observation_identity(window[0])]
         lo, hi = float(window[0]["obsjd"]), float(window[-1]["obsjd"])
         return [
             {"identity": list(observation_identity(row)), "obsjd": row["obsjd"], "pid": row["pid"]}
-            for row in rows.values()
-            if (
-                int(row["field"]),
-                int(row["ccdid"]),
-                int(row["qid"]),
-                row["filtercode"],
-                _night(row),
-            )
-            == group_key
-            and lo <= float(row["obsjd"]) <= hi
-            and observation_identity(row) not in chosen_ids
+            for row in rows_by_group[group_key]
+            if lo <= float(row["obsjd"]) <= hi and observation_identity(row) not in chosen_ids
         ]
 
     def append_attempt(handle, record):
