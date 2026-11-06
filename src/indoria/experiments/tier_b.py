@@ -487,6 +487,7 @@ def run_tier_b_grid(root: Path, run_id: str, config, observations_path: Path) ->
             "scenario_id": "tier-b-no-injection-control",
             "status": "failed",
             "error": f"{type(exc).__name__}:{str(exc)[:300]}",
+            "linker_diagnostics": getattr(exc, "diagnostics", None),
             "detections": [],
             "stationary_detection_ids": [],
         }
@@ -589,6 +590,7 @@ def run_tier_b_grid(root: Path, run_id: str, config, observations_path: Path) ->
                         "scenario": scenario.__dict__,
                         "status": "failed",
                         "error": f"{type(exc).__name__}:{str(exc)[:300]}",
+                        "linker_diagnostics": getattr(exc, "diagnostics", None),
                         "detections": [],
                         "tracklets": [],
                     }

@@ -265,7 +265,7 @@ def evaluate_motion_run(root: Path, truth_arg: Path, manifest_arg: Path) -> dict
     manifest_path.relative_to(root)
     try:
         manifest = validate_record(
-            json.loads(manifest_path.read_text("utf-8")), require_success=True
+            json.loads(manifest_path.read_text("utf-8")), require_success=False
         )
         if manifest.get("schema_name") != "motion_run":
             raise ValueError("successful motion run required")
@@ -282,7 +282,13 @@ def evaluate_motion_run(root: Path, truth_arg: Path, manifest_arg: Path) -> dict
             config_path = (root / manifest["original_config"]["path"]).resolve()
             config_path.relative_to(root)
             config = load_phase02_config(config_path, root)
-            metrics = evaluate_tier_a(root, manifest_path)
+            partial_run = manifest.get("status") == "failed"
+            if (
+                partial_run
+                and manifest.get("error") != "tier_b_grid_incomplete_or_scenarios_censored"
+            ):
+                raise ValueError("only a time-censored Tier B run permits partial evaluation")
+            metrics = evaluate_tier_a(root, manifest_path, allow_partial=partial_run)
             eval_id = f"phase02-evaluate-{uuid.uuid4().hex[:10]}"
             eval_dir = config.path_values["runs"] / "phase02" / eval_id
             eval_dir.mkdir(parents=True, exist_ok=False)

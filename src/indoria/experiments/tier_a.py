@@ -312,11 +312,13 @@ def run_tier_a_grid(root: Path, run_id: str, config, *, full: bool = True) -> di
     }
 
 
-def evaluate_tier_a(root: Path, run_manifest_path: Path) -> dict:
+def evaluate_tier_a(root: Path, run_manifest_path: Path, *, allow_partial: bool = False) -> dict:
     root = root.resolve()
     path = run_manifest_path.resolve()
     path.relative_to(root)
-    manifest = validate_record(json.loads(path.read_text("utf-8")), require_success=True)
+    manifest = validate_record(
+        json.loads(path.read_text("utf-8")), require_success=not allow_partial
+    )
     if manifest["command"] != "inject":
         raise ValueError("injection workflow manifest required")
     run_dir = path.parent
