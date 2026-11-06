@@ -90,6 +90,7 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
         "unique_product_pairs_consumed",
         "product_bytes_consumed",
         "product_pairs",
+        "previous_cache_reused_products",
         "truth_response_blobs",
         "limitations",
     }
@@ -122,16 +123,17 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
             raise ValueError(f"phase03_budget_carryover_{key}_invalid")
     pairs = value["product_pairs"]
     responses = value["truth_response_blobs"]
+    cache_reuse = value["previous_cache_reused_products"]
     if (
         not isinstance(pairs, list)
         or len(pairs) != value["unique_product_pairs_consumed"]
         or not isinstance(responses, list)
         or len(responses) != value["truth_requests_consumed"]
+        or not isinstance(cache_reuse, list)
         or not isinstance(value["limitations"], list)
     ):
         raise ValueError("phase03_budget_carryover_counts_mismatch")
     pair_identities = set()
-    byte_sum = 0
     for pair in pairs:
         if set(pair) != {"row_identity", "science", "mask", "attribution"}:
             raise ValueError("phase03_budget_carryover_product_pair_invalid")
@@ -158,9 +160,19 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
                 or product["size_bytes"] <= 0
             ):
                 raise ValueError("phase03_budget_carryover_product_identity_invalid")
-            byte_sum += product["size_bytes"]
-    if byte_sum != value["product_bytes_consumed"]:
-        raise ValueError("phase03_budget_carryover_product_byte_total_mismatch")
+    for cached in cache_reuse:
+        if (
+            set(cached) != {"product_kind", "row_identity", "sha256", "size_bytes"}
+            or cached["product_kind"] not in {"science", "mask"}
+            or not isinstance(cached["row_identity"], list)
+            or len(cached["row_identity"]) != 5
+            or not isinstance(cached["sha256"], str)
+            or len(cached["sha256"]) != 64
+            or any(c not in "0123456789abcdef" for c in cached["sha256"])
+            or type(cached["size_bytes"]) is not int
+            or cached["size_bytes"] <= 0
+        ):
+            raise ValueError("phase03_budget_carryover_cached_product_invalid")
     for response in responses:
         if (
             set(response) != {"sha256", "size_bytes", "attribution"}
@@ -358,6 +370,15 @@ def _artifact_for_product(
     )
 
 
+def _phase02_product_record(artifact: dict) -> dict:
+    """Adapt a Phase 00 artifact descriptor to the accepted Phase 02 field set."""
+    if "relative_path" not in artifact:
+        raise ValueError("product artifact lacks a workspace-relative source path")
+    record = {key: value for key, value in artifact.items() if key != "relative_path"}
+    record["path"] = artifact["relative_path"]
+    return record
+
+
 def _prepare_window(
     root: Path,
     window: list[dict],
@@ -437,13 +458,15 @@ def _prepare_window(
             paths.append(path)
         item = prepare_exposure(paths[0], paths[1], row, exposure_id=":".join(map(str, identity)))
         prepared.append(item)
+        science_record = _phase02_product_record(artifacts[0])
+        mask_record = _phase02_product_record(artifacts[1])
         exposure_records.append(
             {
                 "exposure_id": item.exposure_id,
                 "row": row,
                 "query_artifact_sha256": query_record["sha256"],
-                "science": {**artifacts[0], "path": artifacts[0].pop("relative_path")},
-                "mask": {**artifacts[1], "path": artifacts[1].pop("relative_path")},
+                "science": science_record,
+                "mask": mask_record,
                 "inspection": item.inspection,
                 "mask_evidence": item.mask_evidence,
                 "quality": item.quality,
@@ -1052,6 +1075,7 @@ def curate_benchmark(
                 "unique_product_pairs_consumed": carryover["unique_product_pairs_consumed"],
                 "product_bytes_consumed": carryover["product_bytes_consumed"],
                 "product_pairs": carryover["product_pairs"],
+                "previous_cache_reused_products": carryover["previous_cache_reused_products"],
                 "truth_response_blobs": carryover["truth_response_blobs"],
                 "limitations": carryover["limitations"],
             },

@@ -40,7 +40,7 @@ explicit path within the workspace.
 uv run --locked indoria --workspace . benchmark curate \
   --config configs/phase03/benchmark.toml \
   --census runs/phase02/acquisition/amended-census.json \
-  --budget-carryover runs/phase03/attempts/geometry-correction-budget-carryover.json
+  --budget-carryover runs/phase03/attempts/product-record-serialization-failure/budget-carryover.json
 uv run --locked indoria --workspace . benchmark run-all \
   --input-freeze runs/phase03/vault/freeze.json \
   --output runs/phase03/blind-results

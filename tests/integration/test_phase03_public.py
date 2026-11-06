@@ -22,7 +22,7 @@ def test_phase03_public_truth_curation():
         pytest.fail(f"enabled Phase 03 integration lacks retained census: {census}")
     carryover_value = os.environ.get(
         "INDORIA_PHASE03_BUDGET_CARRYOVER",
-        "runs/phase03/attempts/geometry-correction-budget-carryover.json",
+        "runs/phase03/attempts/product-record-serialization-failure/budget-carryover.json",
     )
     carryover = Path(carryover_value)
     if not carryover.is_absolute():

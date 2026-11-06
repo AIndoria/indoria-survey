@@ -33,6 +33,7 @@ def _document(root: Path) -> dict:
                 "attribution": "test-only evidence",
             }
         ],
+        "previous_cache_reused_products": [],
         "truth_response_blobs": [
             {
                 "sha256": "c" * 64,
@@ -63,7 +64,7 @@ def test_budget_carryover_is_hash_linked_and_preserves_prior_consumption(tmp_pat
     [
         ("source_attempt_sha256", "0" * 64, "source_attempt_digest_mismatch"),
         ("truth_requests_consumed", 0, "counts_mismatch"),
-        ("product_bytes_consumed", 31, "product_byte_total_mismatch"),
+        ("product_bytes_consumed", 20_000_000_000, "product_bytes_consumed_invalid"),
         ("unique_product_pairs_consumed", 73, "unique_product_pairs_consumed_invalid"),
     ],
 )

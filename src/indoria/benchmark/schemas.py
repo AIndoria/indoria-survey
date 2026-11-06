@@ -238,6 +238,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "unique_product_pairs_consumed",
             "product_bytes_consumed",
             "product_pairs",
+            "previous_cache_reused_products",
             "truth_response_blobs",
             "limitations",
         }:
@@ -264,6 +265,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("inventory budget carryover time is invalid")
         if (
             not isinstance(carryover["product_pairs"], list)
+            or not isinstance(carryover["previous_cache_reused_products"], list)
             or not isinstance(carryover["truth_response_blobs"], list)
             or not isinstance(carryover["limitations"], list)
         ):
