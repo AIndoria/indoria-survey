@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from itertools import combinations
+from pathlib import Path
 from time import monotonic
 
 import numpy as np
@@ -288,6 +289,12 @@ class LinkResult:
     active_hypotheses: int
     final_hypotheses: int
     conflict_groups: int
+    raw_candidate_pairs: int = 0
+    exact_admissible_seed_pairs: int = 0
+    root_impossible_seeds: int = 0
+    root_viable_seeds: int = 0
+    linker_elapsed_seconds: float = 0.0
+    peak_rss_bytes: int | None = None
 
     @property
     def visited_hypothesis_nodes(self) -> int:
@@ -336,7 +343,7 @@ def _unit_vectors(detections: list[Detection]) -> np.ndarray:
     return np.column_stack((np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)))
 
 
-def bounded_link_result(
+def _bounded_link_result_impl(
     detections: list[Detection],
     *,
     min_speed: float = 0.3,
@@ -378,7 +385,37 @@ def bounded_link_result(
     fits: dict[tuple[str, ...], Tracklet] = {}
     examined_seeds = 0
     active = 0
+    raw_candidate_pairs = 0
+    exact_admissible_seeds = 0
+    root_impossible_seeds = 0
+    viable_seeds = 0
     start_clock = monotonic()
+
+    def rss_high_water_bytes() -> int | None:
+        try:
+            import resource
+
+            value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Linux reports KiB; macOS reports bytes.
+            return int(value * 1024 if value < 10**10 else value)
+        except (ImportError, OSError, ValueError):
+            return None
+
+    def capacity(reason: str) -> CapacityError:
+        error = CapacityError(f"linking_capacity_exceeded:{reason}")
+        error.diagnostics = {
+            "raw_candidate_pairs": raw_candidate_pairs,
+            "exact_admissible_seed_pairs": exact_admissible_seeds,
+            "root_impossible_seeds": root_impossible_seeds,
+            "root_viable_seeds": viable_seeds,
+            "visited_hypothesis_nodes": active,
+            "final_hypotheses": len(fits),
+            "linker_elapsed_seconds": monotonic() - start_clock,
+            "peak_rss_bytes": rss_high_water_bytes(),
+            "failure_category": reason,
+        }
+        return error
+
     arcsec_per_radian = u.rad.to(u.arcsec)
     for i, j in combinations(range(len(exps)), 2):
         exp_first, exp_second = exps[i], exps[j]
@@ -401,10 +438,11 @@ def bounded_link_result(
         plausible = (approximate_speed + 3 * sigma_upper + 0.01 >= min_speed) & (
             approximate_speed - 3 * sigma_upper - 0.01 <= max_speed
         )
+        raw_candidate_pairs += int(plausible.size)
         candidate_indices = np.argwhere(plausible)
         for first_index, second_index in candidate_indices:
             if monotonic() - start_clock > deadline_seconds:
-                raise CapacityError("linking_capacity_exceeded:deadline")
+                raise capacity("deadline")
             first = by_exp[exp_first][int(first_index)]
             second = by_exp[exp_second][int(second_index)]
             origin_ra, origin_dec = first.ra_deg, first.dec_deg
@@ -433,9 +471,7 @@ def bounded_link_result(
             )
             if speed + 3 * seed_sigma < min_speed or speed - 3 * seed_sigma > max_speed:
                 continue
-            examined_seeds += 1
-            if examined_seeds > max_seed_pairs:
-                raise CapacityError("linking_capacity_exceeded:seed_pairs")
+            exact_admissible_seeds += 1
             selected = [first, second]
             misses = 0
 
@@ -444,7 +480,7 @@ def bounded_link_result(
             option_sets: dict[str, tuple[tuple[float, str, Detection], ...]] = {}
             for exp_id in exps[i + 1 :]:
                 if monotonic() - start_clock > deadline_seconds:
-                    raise CapacityError("linking_capacity_exceeded:deadline")
+                    raise capacity("deadline")
                 if exp_id == exp_second:
                     continue
                 epoch = float(np.mean([x.time_tai_mjd for x in by_exp[exp_id]]))
@@ -471,7 +507,7 @@ def bounded_link_result(
                 options = []
                 for option_index, index in enumerate(possible):
                     if option_index % 256 == 0 and monotonic() - start_clock > deadline_seconds:
-                        raise CapacityError("linking_capacity_exceeded:deadline")
+                        raise capacity("deadline")
                     candidate = by_exp[exp_id][index]
                     try:
                         point = tangent_xy(
@@ -496,8 +532,36 @@ def bounded_link_result(
                         options.append((mahal, candidate.detection_id, candidate))
                 option_sets[exp_id] = tuple(sorted(options, key=lambda x: (x[0], x[1])))
 
-            if sum(bool(options) for options in option_sets.values()) < 2:
+            # The reference traversal begins after the first seed, skips the
+            # second seed, and allows two empty exposures. Check whether any
+            # reachable prefix can satisfy member count and minimum span.
+            possible_members = 2
+            empty_exposures = 0
+            earliest_time = min(first.time_tai_mjd, second.time_tai_mjd)
+            root_viable = False
+            for exp_id in exps[i + 1 :]:
+                if exp_id == exp_second:
+                    continue
+                options = option_sets.get(exp_id, ())
+                if options:
+                    possible_members += 1
+                else:
+                    empty_exposures += 1
+                latest_time = max(d.time_tai_mjd for d in by_exp[exp_id])
+                if (
+                    possible_members >= 4
+                    and empty_exposures <= 2
+                    and (latest_time - earliest_time) * 1440 >= 20
+                ):
+                    root_viable = True
+                    break
+            if not root_viable:
+                root_impossible_seeds += 1
                 continue
+            viable_seeds += 1
+            examined_seeds = viable_seeds
+            if viable_seeds > max_seed_pairs:
+                raise capacity("root_viable_seeds")
 
             def visit(
                 k: int,
@@ -516,9 +580,9 @@ def bounded_link_result(
                 nonlocal active
                 active += 1
                 if active > max_hypotheses:
-                    raise CapacityError("linking_capacity_exceeded:active_hypotheses")
+                    raise capacity("active_hypotheses")
                 if monotonic() - start_clock > deadline_seconds:
-                    raise CapacityError("linking_capacity_exceeded:deadline")
+                    raise capacity("deadline")
                 if len(selected) >= 4:
                     try:
                         fit = fit_tracklet(selected)
@@ -557,7 +621,7 @@ def bounded_link_result(
                         if accepted:
                             fits[fit.member_ids] = fit
                             if len(fits) > max_final_hypotheses:
-                                raise CapacityError("linking_capacity_exceeded:final_hypotheses")
+                                raise capacity("final_hypotheses")
                 if k >= len(exps):
                     return
                 # Upper bounds are deliberately optimistic. Check each reachable
@@ -662,7 +726,58 @@ def bounded_link_result(
         active,
         len(fits),
         group_id,
+        raw_candidate_pairs,
+        exact_admissible_seeds,
+        root_impossible_seeds,
+        viable_seeds,
+        monotonic() - start_clock,
+        rss_high_water_bytes(),
     )
+
+
+def bounded_link_result(detections: list[Detection], **kwargs) -> LinkResult:
+    """Run the bounded linker and retain counters/timing/RSS on capacity errors."""
+    from threading import Event, Thread
+
+    started = monotonic()
+    stop_sampling = Event()
+    peak_rss = 0
+
+    def sample_rss() -> None:
+        nonlocal peak_rss
+        status = Path("/proc/self/status")
+        while not stop_sampling.wait(0.01):
+            try:
+                for line in status.read_text().splitlines():
+                    if line.startswith("VmRSS:"):
+                        peak_rss = max(peak_rss, int(line.split()[1]) * 1024)
+                        break
+            except (OSError, ValueError, IndexError):
+                break
+
+    sampler = Thread(target=sample_rss, name="link-rss-sampler", daemon=True)
+    sampler.start()
+    try:
+        result = _bounded_link_result_impl(detections, **kwargs)
+        stop_sampling.set()
+        sampler.join(timeout=1)
+        return replace(
+            result,
+            linker_elapsed_seconds=monotonic() - started,
+            peak_rss_bytes=peak_rss or result.peak_rss_bytes,
+        )
+    except CapacityError as error:
+        stop_sampling.set()
+        sampler.join(timeout=1)
+        diagnostics = getattr(error, "diagnostics", {})
+        diagnostics.update(
+            linker_elapsed_seconds=monotonic() - started,
+            peak_rss_bytes=peak_rss or diagnostics.get("peak_rss_bytes"),
+        )
+        error.diagnostics = diagnostics
+        raise
+    finally:
+        stop_sampling.set()
 
 
 def bounded_link(detections: list[Detection], **kwargs) -> list[Tracklet]:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from indoria.errors import FitsError, ReplayError
+from indoria.errors import CapacityError, FitsError, ReplayError
 from indoria.experiments.config import Phase02Config
 from indoria.experiments.provenance import environment_identity, source_identity
 from indoria.experiments.schemas import canonical_sha256, seal_record, validate_record
@@ -473,16 +473,34 @@ def run_detect_link(
     # Persist measured detections and stationary suppression before linking. A
     # bounded linker capacity failure must retain those valid upstream results
     # as safe partial evidence instead of losing the entire observation pass.
-    link_result = bounded_link_result(
-        link_input,
-        min_speed=config.values["linking"]["min_speed_arcsec_min"],
-        max_speed=config.values["linking"]["max_speed_arcsec_min"],
-        max_chi2_reduced=config.values["linking"]["max_reduced_chi2"],
-        max_hypotheses=config.values["limits"]["active_hypotheses"],
-        max_seed_pairs=config.values["limits"]["seed_pairs"],
-        max_final_hypotheses=config.values["limits"]["final_hypotheses"],
-        deadline_seconds=config.values["limits"]["linker_seconds"],
-    )
+    try:
+        link_result = bounded_link_result(
+            link_input,
+            min_speed=config.values["linking"]["min_speed_arcsec_min"],
+            max_speed=config.values["linking"]["max_speed_arcsec_min"],
+            max_chi2_reduced=config.values["linking"]["max_reduced_chi2"],
+            max_hypotheses=config.values["limits"]["active_hypotheses"],
+            max_seed_pairs=config.values["limits"]["seed_pairs"],
+            max_final_hypotheses=config.values["limits"]["final_hypotheses"],
+            deadline_seconds=config.values["limits"]["linker_seconds"],
+        )
+    except CapacityError as error:
+        # Preserve search accounting even when a hard guard prevents a complete
+        # link result. This is diagnostic evidence, never a partial success.
+        atomic_json(
+            run_dir / "linker-capacity-failure.json",
+            {
+                "schema_name": "linker_capacity_failure",
+                "schema_version": 1,
+                "error": str(error),
+                "diagnostics": getattr(error, "diagnostics", {}),
+                "limits": config.values["limits"],
+                "observation_set_sha256": inputs[0]["sha256"],
+                "candidate_table_sha256": candidate_table_sha256,
+                "code_head": identity["git_head"],
+            },
+        )
+        raise
     links = seal_record(
         table_base(
             "tracklet_table", [{"role": "candidate_table", "sha256": candidate_table_sha256}]
@@ -494,10 +512,16 @@ def run_detect_link(
             "counts": {
                 "duplicate_candidates": link_result.duplicate_member_sets,
                 "seed_pairs": link_result.seed_pairs,
+                "raw_candidate_pairs": link_result.raw_candidate_pairs,
+                "exact_admissible_seed_pairs": link_result.exact_admissible_seed_pairs,
+                "root_impossible_seeds": link_result.root_impossible_seeds,
+                "root_viable_seeds": link_result.root_viable_seeds,
                 "active_hypotheses": link_result.active_hypotheses,
                 "visited_hypothesis_nodes": link_result.visited_hypothesis_nodes,
                 "final_hypotheses": link_result.final_hypotheses,
                 "conflict_groups": link_result.conflict_groups,
+                "linker_elapsed_seconds": link_result.linker_elapsed_seconds,
+                "peak_rss_bytes": link_result.peak_rss_bytes,
             },
         }
     )
@@ -610,7 +634,17 @@ def replay_motion_run(root: Path, manifest_path: Path) -> dict:
         if original_tracks["tracklets"] != rebuilt_tracks["tracklets"]:
             raise ValueError("replay tracklet membership or values differ")
         scientific_count_keys = set(original_tracks["counts"]) | set(rebuilt_tracks["counts"])
-        scientific_count_keys -= {"active_hypotheses", "visited_hypothesis_nodes"}
+        scientific_count_keys -= {
+            "seed_pairs",
+            "raw_candidate_pairs",
+            "exact_admissible_seed_pairs",
+            "root_impossible_seeds",
+            "root_viable_seeds",
+            "active_hypotheses",
+            "visited_hypothesis_nodes",
+            "linker_elapsed_seconds",
+            "peak_rss_bytes",
+        }
         if any(
             original_tracks["counts"].get(key) != rebuilt_tracks["counts"].get(key)
             for key in scientific_count_keys

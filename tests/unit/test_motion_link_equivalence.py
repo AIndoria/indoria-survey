@@ -5,6 +5,7 @@ import pytest
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 
+from indoria.errors import CapacityError
 from indoria.motion.extract import Detection
 from indoria.motion.link import bounded_link_result
 from tests.oracles.phase02_link_reference import bounded_link_result as reference_link
@@ -40,6 +41,11 @@ def _assert_equivalent(values):
     assert actual.duplicate_member_sets == expected.duplicate_member_sets
     assert actual.final_hypotheses == expected.final_hypotheses
     assert actual.conflict_groups == expected.conflict_groups
+    assert actual.seed_pairs == actual.root_viable_seeds
+    assert actual.exact_admissible_seed_pairs >= actual.root_viable_seeds
+    assert actual.exact_admissible_seed_pairs == (
+        actual.root_viable_seeds + actual.root_impossible_seeds
+    )
     for got, want in zip(actual.tracklets, expected.tracklets, strict=True):
         assert (got.flags, got.conflict_group, got.rank, got.dof) == (
             want.flags,
@@ -140,3 +146,25 @@ def test_seeded_small_randomized_equivalence(seed):
                 )
             )
     _assert_equivalent(values)
+
+
+def test_exact_admissible_but_root_impossible_seed_is_diagnostic_only():
+    values = [_detection(0, 0, 0), _detection(1, 30, 30)]
+    result = bounded_link_result(values)
+    assert result.raw_candidate_pairs == 1
+    assert result.exact_admissible_seed_pairs == 1
+    assert result.root_impossible_seeds == 1
+    assert result.root_viable_seeds == result.seed_pairs == 0
+
+
+def test_viable_seed_cap_failure_preserves_all_search_diagnostics():
+    values = [_detection(i, i * 10, i * 10) for i in range(5)]
+    with pytest.raises(CapacityError, match="root_viable_seeds") as captured:
+        bounded_link_result(values, max_seed_pairs=0)
+    diagnostics = captured.value.diagnostics
+    assert diagnostics["raw_candidate_pairs"] > 0
+    assert diagnostics["exact_admissible_seed_pairs"] >= 1
+    assert diagnostics["root_viable_seeds"] == 1
+    assert diagnostics["visited_hypothesis_nodes"] == 0
+    assert diagnostics["failure_category"] == "root_viable_seeds"
+    assert diagnostics["linker_elapsed_seconds"] > 0

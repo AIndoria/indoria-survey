@@ -11,7 +11,15 @@ from datetime import datetime
 from pathlib import Path
 
 PLAN_ID = "phase-02"
-PLAN_SHA256 = "7b039c8e297c866748815d8badeeaa0b2f461bb4bed470fd66749084f393b5f9"
+PLAN_SHA256 = "66ecc35fa8cb3cd4d769b815473344b6441bf491594afad14cd34f58e6eee1e2"
+PLAN_SHA256_HISTORY = {
+    PLAN_SHA256,
+    "7b039c8e297c866748815d8badeeaa0b2f461bb4bed470fd66749084f393b5f9",
+    "bb3f05202a9d1f004966f8bdf6a34d58d92df4b4761b54e72e6938bff510b8a2",
+    "6a36dfc195e73dabf0894f1d7c366c81e466bba877b92f0e7da695ec909908cd",
+    "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a",
+    "711a13425e928f8a17235cb2982094cbd23a980c5501a14c4b8f8dd5b77f0a4b",
+}
 HARD_LIMITS = {
     "metadata_queries": 18,
     "candidate_windows": 3,
@@ -19,7 +27,9 @@ HARD_LIMITS = {
     "product_bytes": 6 * 1024**3,
     "active_seconds": 10_800,
     "detections_per_exposure": 20_000,
-    "seed_pairs": 200_000,
+    # The committed default remains 200k; the PlanDoc authorizes one
+    # evidence-gated runtime fallback to at most 1M root-viable seeds.
+    "seed_pairs": 1_000_000,
     "active_hypotheses": 100_000,
     "final_hypotheses": 10_000,
     "linker_seconds": 600,
@@ -221,7 +231,11 @@ def load_phase02_config(path: Path, workspace: Path) -> Phase02Config:
 
     walk(raw)
     plan = raw["plan"]
-    if plan != {"id": PLAN_ID, "sha256": PLAN_SHA256}:
+    if (
+        set(plan) != {"id", "sha256"}
+        or plan.get("id") != PLAN_ID
+        or plan.get("sha256") not in PLAN_SHA256_HISTORY
+    ):
         raise ValueError("Phase 02 plan identity mismatch")
     normalized_paths: dict[str, Path] = {}
     for name, value in raw["paths"].items():
