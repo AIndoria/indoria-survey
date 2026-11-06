@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import itertools
 import json
+import math
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -70,6 +71,116 @@ def _window_id(window: list[dict]) -> str:
     return hashlib.sha256(
         json.dumps([_row_identity(r) for r in window], separators=(",", ":")).encode()
     ).hexdigest()[:24]
+
+
+def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> tuple[dict, dict]:
+    source = path if path.is_absolute() else root / path
+    source = source.resolve(strict=True)
+    source.relative_to(root)
+    value = json.loads(source.read_text("utf-8"))
+    expected = {
+        "schema_name",
+        "schema_version",
+        "status",
+        "source_attempt_path",
+        "source_attempt_sha256",
+        "truth_requests_consumed",
+        "truth_elapsed_seconds_consumed",
+        "acquisition_elapsed_seconds_consumed",
+        "unique_product_pairs_consumed",
+        "product_bytes_consumed",
+        "product_pairs",
+        "truth_response_blobs",
+        "limitations",
+    }
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError("phase03_budget_carryover_schema_invalid")
+    if value["schema_name"] != "phase03_budget_carryover" or value["schema_version"] != 1:
+        raise ValueError("phase03_budget_carryover_version_invalid")
+    if value["status"] != "conservative":
+        raise ValueError("phase03_budget_carryover_status_invalid")
+    prior_attempt = (root / value["source_attempt_path"]).resolve(strict=True)
+    prior_attempt.relative_to(root)
+    if sha256_file(prior_attempt)[0] != value["source_attempt_sha256"]:
+        raise ValueError("phase03_budget_carryover_source_attempt_digest_mismatch")
+    for key, cap in (
+        ("truth_requests_consumed", config.raw["network"]["max_requests"]),
+        ("unique_product_pairs_consumed", config.raw["acquisition"]["max_unique_pairs"]),
+        ("product_bytes_consumed", config.raw["acquisition"]["max_bytes"]),
+    ):
+        if type(value[key]) is not int or not 0 <= value[key] <= cap:
+            raise ValueError(f"phase03_budget_carryover_{key}_invalid")
+    for key, cap in (
+        ("truth_elapsed_seconds_consumed", config.raw["network"]["active_seconds"]),
+        ("acquisition_elapsed_seconds_consumed", config.raw["acquisition"]["active_seconds"]),
+    ):
+        if (
+            type(value[key]) not in (int, float)
+            or not math.isfinite(value[key])
+            or not 0 <= value[key] < cap
+        ):
+            raise ValueError(f"phase03_budget_carryover_{key}_invalid")
+    pairs = value["product_pairs"]
+    responses = value["truth_response_blobs"]
+    if (
+        not isinstance(pairs, list)
+        or len(pairs) != value["unique_product_pairs_consumed"]
+        or not isinstance(responses, list)
+        or len(responses) != value["truth_requests_consumed"]
+        or not isinstance(value["limitations"], list)
+    ):
+        raise ValueError("phase03_budget_carryover_counts_mismatch")
+    pair_identities = set()
+    byte_sum = 0
+    for pair in pairs:
+        if set(pair) != {"row_identity", "science", "mask", "attribution"}:
+            raise ValueError("phase03_budget_carryover_product_pair_invalid")
+        row = pair["row_identity"]
+        if not isinstance(row, list) or len(row) != 5 or not all(isinstance(x, str) for x in row):
+            raise ValueError("phase03_budget_carryover_row_identity_invalid")
+        if not isinstance(pair["attribution"], str) or not pair["attribution"]:
+            raise ValueError("phase03_budget_carryover_attribution_missing")
+        normalized = (row[0], int(row[1]), int(row[2]), int(row[3]), row[4])
+        if normalized in pair_identities:
+            raise ValueError("phase03_budget_carryover_duplicate_product_pair")
+        pair_identities.add(normalized)
+        for kind in ("science", "mask"):
+            product = pair[kind]
+            if set(product) != {"filename", "sha256", "size_bytes"}:
+                raise ValueError("phase03_budget_carryover_product_invalid")
+            if (
+                not isinstance(product["filename"], str)
+                or not product["filename"].endswith(".fits")
+                or not isinstance(product["sha256"], str)
+                or len(product["sha256"]) != 64
+                or any(c not in "0123456789abcdef" for c in product["sha256"])
+                or type(product["size_bytes"]) is not int
+                or product["size_bytes"] <= 0
+            ):
+                raise ValueError("phase03_budget_carryover_product_identity_invalid")
+            byte_sum += product["size_bytes"]
+    if byte_sum != value["product_bytes_consumed"]:
+        raise ValueError("phase03_budget_carryover_product_byte_total_mismatch")
+    for response in responses:
+        if (
+            set(response) != {"sha256", "size_bytes", "attribution"}
+            or not isinstance(response["sha256"], str)
+            or len(response["sha256"]) != 64
+            or any(c not in "0123456789abcdef" for c in response["sha256"])
+            or type(response["size_bytes"]) is not int
+            or response["size_bytes"] < 0
+            or not isinstance(response["attribution"], str)
+            or not response["attribution"]
+        ):
+            raise ValueError("phase03_budget_carryover_truth_response_invalid")
+    artifact = {
+        "path": source.relative_to(root).as_posix(),
+        "sha256": sha256_file(source)[0],
+        "size_bytes": source.stat().st_size,
+        "kind": "phase03_budget_carryover",
+        "media_type": "application/json",
+    }
+    return value, artifact
 
 
 def load_retained_census(
@@ -308,6 +419,16 @@ def _prepare_window(
                 if caps["transferred_bytes"] + transferred > caps["max_bytes"]:
                     raise ValueError("phase03_product_byte_cap")
                 caps["transferred_bytes"] += transferred
+                caps["transferred_bytes_this_run"] += transferred
+                if client.last_evidence.get("cache_hit"):
+                    caps["product_cache_reused"].append(
+                        {
+                            "row_identity": _row_identity(row),
+                            "product_kind": product_kind,
+                            "sha256": digest,
+                            "size_bytes": size,
+                        }
+                    )
             path, digest, size, evidence = caps["product_cache"][cache_key]
             # artifact_record uses last_evidence; restore the identity-specific cache evidence.
             client.last_evidence = evidence
@@ -413,18 +534,25 @@ def _speed_and_geometry(
     design = np.column_stack((minutes, np.ones(len(minutes))))
     fit, *_ = np.linalg.lstsq(design, xy, rcond=None)
     speed = float(np.hypot(fit[0, 0], fit[0, 1]))
-    center = prepared[0].wcs.pixel_to_world_values(
-        (prepared[0].image.shape[1] - 1) / 2, (prepared[0].image.shape[0] - 1) / 2
-    )
-    roi = config.raw["selection"]["central_roi_margin_px"]
-    side = roi_pixels
+    # Apply the accepted Phase 02 crop transform first. This reproduces its
+    # anchor-sky-center, per-exposure WCS mapping, Python rounding and bounds;
+    # world coordinates must never be compared to detector pixel coordinates.
+    from indoria.experiments.workflow import _crop_set
+
+    roi_prepared, _ = _crop_set(prepared, roi_pixels)
+    roi = int(config.raw["selection"]["central_roi_margin_px"])
     usable = []
-    for item, record in zip(prepared, rows, strict=True):
+    for item, record in zip(roi_prepared, rows, strict=True):
         x, y = item.wcs.world_to_pixel_values(record["ra_deg"], record["dec_deg"])
-        cx, cy = center
-        within = abs(float(x) - cx) <= side / 2 - roi and abs(float(y) - cy) <= side / 2 - roi
+        height, width = item.image.shape
+        within = (
+            math.isfinite(float(x))
+            and math.isfinite(float(y))
+            and roi <= float(x) <= width - 1 - roi
+            and roi <= float(y) <= height - 1 - roi
+        )
         if within:
-            ix, iy = round(x), round(y)
+            ix, iy = round(float(x)), round(float(y))
             if (
                 0 <= iy < item.mask.shape[0]
                 and 0 <= ix < item.mask.shape[1]
@@ -491,6 +619,7 @@ def curate_benchmark(
     config: BenchmarkConfig,
     census_path: Path,
     *,
+    budget_carryover_path: Path,
     offline: bool = False,
     archive_transport=None,
     truth_transport=None,
@@ -498,6 +627,7 @@ def curate_benchmark(
     """Build the frozen truth vault and sanitized case bundles without running detections."""
     root = root.resolve()
     started = time.monotonic()
+    carryover, carryover_artifact = _load_budget_carryover(root, budget_carryover_path, config)
     census_artifact, all_rows, metadata_records = load_retained_census(census_path, root)
     excluded_windows = {PHASE02_ENGINEERING_WINDOW}
     windows = ordered_phase03_windows(
@@ -524,14 +654,27 @@ def curate_benchmark(
         max_bytes=config.raw["network"]["max_response_bytes"],
         max_requests=config.raw["network"]["max_requests"],
         attempts_per_request=config.raw["network"]["attempts_per_request"],
+        initial_request_count=carryover["truth_requests_consumed"],
+        initial_elapsed_seconds=carryover["truth_elapsed_seconds_consumed"],
         transport=truth_transport,
     )
     caps = {
-        "pair_identities": set(),
+        "pair_identities": {
+            (
+                pair["row_identity"][0],
+                int(pair["row_identity"][1]),
+                int(pair["row_identity"][2]),
+                int(pair["row_identity"][3]),
+                pair["row_identity"][4],
+            )
+            for pair in carryover["product_pairs"]
+        },
         "max_unique_pairs": config.raw["acquisition"]["max_unique_pairs"],
-        "transferred_bytes": 0,
+        "transferred_bytes": carryover["product_bytes_consumed"],
+        "transferred_bytes_this_run": 0,
+        "product_cache_reused": [],
         "max_bytes": config.raw["acquisition"]["max_bytes"],
-        "acquisition_started": started,
+        "acquisition_started": started - carryover["acquisition_elapsed_seconds_consumed"],
         "active_seconds": config.raw["acquisition"]["active_seconds"],
         "product_cache": {},
         "all_rows": all_rows,
@@ -765,7 +908,10 @@ def curate_benchmark(
                 record["failure"] = {"type": type(error).__name__, "reason": str(error)[:500]}
             record["elapsed_seconds"] = time.monotonic() - window_started
             windows_evidence.append(record)
-            if time.monotonic() - started >= config.raw["acquisition"]["active_seconds"]:
+            if (
+                time.monotonic() - caps["acquisition_started"]
+                >= config.raw["acquisition"]["active_seconds"]
+            ):
                 windows_evidence.append({"status": "stopped_active_time_cap"})
                 break
     finally:
@@ -896,6 +1042,19 @@ def curate_benchmark(
             ),
             "windows": windows_evidence,
             "truth_requests": truth_client.evidence,
+            "budget_carryover": {
+                "artifact": carryover_artifact,
+                "truth_requests_consumed": carryover["truth_requests_consumed"],
+                "truth_elapsed_seconds_consumed": carryover["truth_elapsed_seconds_consumed"],
+                "acquisition_elapsed_seconds_consumed": carryover[
+                    "acquisition_elapsed_seconds_consumed"
+                ],
+                "unique_product_pairs_consumed": carryover["unique_product_pairs_consumed"],
+                "product_bytes_consumed": carryover["product_bytes_consumed"],
+                "product_pairs": carryover["product_pairs"],
+                "truth_response_blobs": carryover["truth_response_blobs"],
+                "limitations": carryover["limitations"],
+            },
             "exclusions": [
                 {
                     "ordered_exposure_identities": [list(x) for x in PHASE02_ENGINEERING_WINDOW],
@@ -905,11 +1064,16 @@ def curate_benchmark(
             "resource_summary": {
                 "candidate_windows_seen": len(windows_evidence),
                 "prepared_windows": prepared_count,
-                "truth_logical_requests": truth_client.request_count,
+                "truth_logical_requests_total_including_carryover": truth_client.request_count,
+                "truth_logical_requests_this_execution": (
+                    truth_client.request_count - carryover["truth_requests_consumed"]
+                ),
                 "truth_elapsed_seconds": time.monotonic() - truth_client.started_at,
-                "product_pairs": len(caps["product_cache"]) // 2,
+                "product_pairs": len(caps["pair_identities"]),
+                "product_cache_reused": caps["product_cache_reused"],
                 "product_bytes": caps["transferred_bytes"],
-                "acquisition_elapsed_seconds": time.monotonic() - started,
+                "product_bytes_transferred_this_execution": caps["transferred_bytes_this_run"],
+                "acquisition_elapsed_seconds": time.monotonic() - caps["acquisition_started"],
             },
         }
     )
@@ -949,6 +1113,9 @@ def curate_benchmark(
         "selected_objects": len(unique_objects),
         "selected_windows": len(unique_windows),
         "strata": sorted(populated),
-        "truth_requests": truth_client.request_count,
+        "truth_requests_total_including_carryover": truth_client.request_count,
+        "truth_requests_this_execution": (
+            truth_client.request_count - carryover["truth_requests_consumed"]
+        ),
         "prepared_windows": prepared_count,
     }

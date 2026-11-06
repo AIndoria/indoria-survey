@@ -89,6 +89,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             root,
             config,
             args.census,
+            budget_carryover_path=_root_path(root, args.budget_carryover),
             offline=args.offline,
             archive_transport=archive_transport,
             truth_transport=truth_transport,
@@ -150,6 +151,9 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         output_path, output_freeze = _read_record(
             root, args.output_freeze, "candidate_output_freeze"
         )
+        attestation_path, attestation = _read_record(
+            root, args.commitment_attestation, "phase03_output_commitment_attestation"
+        )
         if args.truth.resolve() != root:
             raise ValueError(
                 "--truth must explicitly identify the workspace root containing the private vault"
@@ -171,6 +175,14 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
                 "sha256": sha256_file(output_path)[0],
                 "size_bytes": output_path.stat().st_size,
                 "kind": "candidate_output_freeze",
+                "media_type": "application/json",
+            },
+            output_commitment_attestation=attestation,
+            output_commitment_attestation_artifact={
+                "path": attestation_path.relative_to(root).as_posix(),
+                "sha256": sha256_file(attestation_path)[0],
+                "size_bytes": attestation_path.stat().st_size,
+                "kind": "phase03_output_commitment_attestation",
                 "media_type": "application/json",
             },
         )

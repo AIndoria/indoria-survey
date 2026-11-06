@@ -159,6 +159,11 @@ def replay_benchmark(
         output_freeze = validate_record(
             json.loads(output_path.read_text("utf-8")), "candidate_output_freeze"
         )
+        commitment_path = verify_artifact(root, record["output_commitment_attestation_artifact"])
+        commitment = validate_record(
+            json.loads(commitment_path.read_text("utf-8")),
+            "phase03_output_commitment_attestation",
+        )
         if (
             canonical_sha256(input_freeze) != record["input_freeze_sha256"]
             or canonical_sha256(output_freeze) != record["output_freeze_sha256"]
@@ -173,6 +178,8 @@ def replay_benchmark(
             root,
             input_freeze_artifact=record["input_freeze_artifact"],
             output_freeze_artifact=record["output_freeze_artifact"],
+            output_commitment_attestation=commitment,
+            output_commitment_attestation_artifact=record["output_commitment_attestation_artifact"],
         )
         projection = dict(record)
         replay_projection = dict(replayed)

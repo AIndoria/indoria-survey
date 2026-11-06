@@ -26,6 +26,35 @@ def _artifact(root: Path, path: Path, kind: str, media_type: str) -> dict:
     }
 
 
+def _attestation(
+    root: Path, input_freeze: dict, output_freeze: dict, output_path: Path
+) -> tuple[dict, Path]:
+    proof_path = root / "runs/phase03/commitments/coordinator-verified.json"
+    proof_path.parent.mkdir(parents=True, exist_ok=True)
+    proof = seal_record(
+        {
+            "schema_name": "phase03_output_commitment_attestation",
+            "schema_version": 1,
+            "status": "coordinator_verified",
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "verified_by": "synthetic_coordinator_test_fixture",
+            "plan_id": input_freeze["plan_id"],
+            "plan_sha256": input_freeze["plan_sha256"],
+            "planning_ref": "refs/heads/main",
+            "planning_commit_sha": "d" * 40,
+            "planning_relative_path": "reports/evidence/phase03/candidate-output-freeze.json",
+            "planning_file_sha256": sha256_file(output_path)[0],
+            "input_freeze_record_sha256": canonical_sha256(input_freeze),
+            "output_freeze_record_sha256": canonical_sha256(output_freeze),
+            "output_freeze_file_sha256": sha256_file(output_path)[0],
+            "code_head": output_freeze["code_head"],
+            "case_order_sha256": canonical_sha256(output_freeze["case_order"]),
+        }
+    )
+    atomic_json(proof_path, proof)
+    return proof, proof_path
+
+
 @pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap unavailable")
 def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
     """Exercise the accepted Phase 02 CLI behind the real no-network sandbox."""
@@ -153,6 +182,52 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
     input_freeze_path = tmp_path / "input-freeze.json"
     atomic_json(input_freeze_path, input_freeze)
     assert sha256_file(output_freeze_path)[0]
+    proof, proof_path = _attestation(tmp_path, input_freeze, output_freeze, output_freeze_path)
+    proof_artifact = _artifact(
+        tmp_path, proof_path, "phase03_output_commitment_attestation", "application/json"
+    )
+
+    with pytest.raises(ValueError, match="coordinator-verified output commitment"):
+        score_benchmark(
+            tmp_path,
+            input_freeze,
+            output_freeze,
+            tmp_path,
+            input_freeze_artifact=_artifact(
+                tmp_path, input_freeze_path, "benchmark_freeze", "application/json"
+            ),
+            output_freeze_artifact=_artifact(
+                tmp_path, output_freeze_path, "candidate_output_freeze", "application/json"
+            ),
+        )
+
+    mismatched_proof = dict(proof)
+    mismatched_proof["output_freeze_record_sha256"] = "e" * 64
+    mismatched_proof = seal_record(
+        {key: value for key, value in mismatched_proof.items() if key != "record_id"}
+    )
+    mismatched_proof_path = tmp_path / "runs/phase03/commitments/mismatched.json"
+    atomic_json(mismatched_proof_path, mismatched_proof)
+    with pytest.raises(ValueError, match="does not attest"):
+        score_benchmark(
+            tmp_path,
+            input_freeze,
+            output_freeze,
+            tmp_path,
+            input_freeze_artifact=_artifact(
+                tmp_path, input_freeze_path, "benchmark_freeze", "application/json"
+            ),
+            output_freeze_artifact=_artifact(
+                tmp_path, output_freeze_path, "candidate_output_freeze", "application/json"
+            ),
+            output_commitment_attestation=mismatched_proof,
+            output_commitment_attestation_artifact=_artifact(
+                tmp_path,
+                mismatched_proof_path,
+                "phase03_output_commitment_attestation",
+                "application/json",
+            ),
+        )
 
     scores = score_benchmark(
         tmp_path,
@@ -171,6 +246,8 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
             "candidate_output_freeze",
             "application/json",
         ),
+        output_commitment_attestation=proof,
+        output_commitment_attestation_artifact=proof_artifact,
     )
     assert scores["denominators"]["frozen_cases"] == 1
     assert scores["denominators"]["executed_cases"] == 1
@@ -197,9 +274,12 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
             shutil.copyfile(source, target)
     relocated_freeze = relocated / "candidate-output-freeze.json"
     relocated_input = relocated / "input-freeze.json"
+    relocated_proof = relocated / proof_path.relative_to(tmp_path)
     relocated_freeze.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(output_freeze_path, relocated_freeze)
     shutil.copyfile(input_freeze_path, relocated_input)
+    relocated_proof.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(proof_path, relocated_proof)
     vault_sentinel.write_text('{"object_number":999999,"positions":[[90,-40]]}\n')
     assert sha256_file(vault_sentinel)[0] != before_blind_hash
 
@@ -242,6 +322,13 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
             relocated,
             relocated_freeze,
             "candidate_output_freeze",
+            "application/json",
+        ),
+        output_commitment_attestation=proof,
+        output_commitment_attestation_artifact=_artifact(
+            relocated,
+            relocated_proof,
+            "phase03_output_commitment_attestation",
             "application/json",
         ),
     )

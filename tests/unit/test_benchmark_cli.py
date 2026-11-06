@@ -21,6 +21,25 @@ def test_benchmark_argument_errors_are_structured(capsys):
     assert error["error"] == "configuration_error"
 
 
+def test_benchmark_score_requires_commitment_attestation(capsys):
+    code, error = _error_from_main(
+        capsys,
+        [
+            "benchmark",
+            "score",
+            "--input-freeze",
+            "runs/input.json",
+            "--output-freeze",
+            "runs/output.json",
+            "--truth",
+            ".",
+        ],
+    )
+    assert code == 2
+    assert error["status"] == "failed"
+    assert error["error"] == "configuration_error"
+
+
 @pytest.mark.parametrize(
     ("failure", "expected_code"),
     [
@@ -33,7 +52,17 @@ def test_benchmark_operational_errors_are_structured(monkeypatch, capsys, failur
     monkeypatch.setattr(
         benchmark, "run_benchmark", lambda *args, **kwargs: (_ for _ in ()).throw(failure)
     )
-    code, error = _error_from_main(capsys, ["benchmark", "curate", "--census", "runs/census.json"])
+    code, error = _error_from_main(
+        capsys,
+        [
+            "benchmark",
+            "curate",
+            "--census",
+            "runs/census.json",
+            "--budget-carryover",
+            "runs/carryover.json",
+        ],
+    )
     assert code == 1
     assert error["status"] == "failed"
     assert error["error"] == expected_code
@@ -46,6 +75,16 @@ def test_benchmark_interruption_has_stable_exit_and_json(monkeypatch, capsys):
         "run_benchmark",
         lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
     )
-    code, error = _error_from_main(capsys, ["benchmark", "curate", "--census", "runs/census.json"])
+    code, error = _error_from_main(
+        capsys,
+        [
+            "benchmark",
+            "curate",
+            "--census",
+            "runs/census.json",
+            "--budget-carryover",
+            "runs/carryover.json",
+        ],
+    )
     assert code == 130
     assert error == {"schema_version": 1, "status": "interrupted", "error": "interrupted"}

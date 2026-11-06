@@ -501,7 +501,15 @@ def score_benchmark(
     *,
     input_freeze_artifact: dict,
     output_freeze_artifact: dict,
+    output_commitment_attestation: dict | None = None,
+    output_commitment_attestation_artifact: dict | None = None,
 ) -> dict:
+    if output_commitment_attestation is None or output_commitment_attestation_artifact is None:
+        raise ValueError("scoring requires a coordinator-verified output commitment proof")
+    if not isinstance(output_commitment_attestation, dict) or not isinstance(
+        output_commitment_attestation_artifact, dict
+    ):
+        raise TypeError("output commitment proof and artifact must be objects")
     validate_record(input_freeze, "benchmark_freeze")
     validate_record(output_freeze, "candidate_output_freeze")
     if output_freeze["input_freeze_sha256"] != canonical_sha256(input_freeze):
@@ -523,6 +531,29 @@ def score_benchmark(
         != canonical_sha256(output_freeze)
     ):
         raise ValueError("score parent freeze artifacts differ from supplied records")
+    attestation_path = verify_artifact(workspace, output_commitment_attestation_artifact)
+    attestation_from_disk = validate_record(
+        json.loads(attestation_path.read_text("utf-8")), "phase03_output_commitment_attestation"
+    )
+    if canonical_sha256(attestation_from_disk) != canonical_sha256(output_commitment_attestation):
+        raise ValueError("output commitment attestation differs from its frozen artifact")
+    output_bytes_digest = hashlib.sha256(output_freeze_path.read_bytes()).hexdigest()
+    if (
+        output_commitment_attestation["status"] != "coordinator_verified"
+        or output_commitment_attestation["plan_id"] != input_freeze["plan_id"]
+        or output_commitment_attestation["plan_sha256"] != input_freeze["plan_sha256"]
+        or output_commitment_attestation["input_freeze_record_sha256"]
+        != canonical_sha256(input_freeze)
+        or output_commitment_attestation["output_freeze_record_sha256"]
+        != canonical_sha256(output_freeze)
+        or output_commitment_attestation["output_freeze_file_sha256"] != output_bytes_digest
+        or output_commitment_attestation["planning_file_sha256"] != output_bytes_digest
+        or output_commitment_attestation["code_head"] != output_freeze["code_head"]
+        or output_commitment_attestation["case_order_sha256"]
+        != canonical_sha256(output_freeze["case_order"])
+        or output_commitment_attestation["planning_ref"] != "refs/heads/main"
+    ):
+        raise ValueError("output commitment proof does not attest this frozen campaign")
     for artifact in output_freeze["outputs"]:
         verify_artifact(workspace, artifact)
     output_cases = {item["case_id"]: item for item in output_freeze["cases"]}
@@ -851,6 +882,7 @@ def score_benchmark(
             "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "input_freeze_artifact": input_freeze_artifact,
             "output_freeze_artifact": output_freeze_artifact,
+            "output_commitment_attestation_artifact": output_commitment_attestation_artifact,
             "input_freeze_sha256": canonical_sha256(input_freeze),
             "output_freeze_sha256": canonical_sha256(output_freeze),
             "denominators": denoms,

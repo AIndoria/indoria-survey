@@ -24,6 +24,7 @@ SCHEMAS = {
         "groups_examined",
         "windows",
         "truth_requests",
+        "budget_carryover",
         "exclusions",
         "resource_summary",
     },
@@ -89,6 +90,25 @@ SCHEMAS = {
         "outputs",
         "aggregate_sha256",
     },
+    "phase03_output_commitment_attestation": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "verified_by",
+        "plan_id",
+        "plan_sha256",
+        "planning_ref",
+        "planning_commit_sha",
+        "planning_relative_path",
+        "planning_file_sha256",
+        "input_freeze_record_sha256",
+        "output_freeze_record_sha256",
+        "output_freeze_file_sha256",
+        "code_head",
+        "case_order_sha256",
+    },
     "blind_case_result": {
         "schema_name",
         "schema_version",
@@ -111,6 +131,7 @@ SCHEMAS = {
         "created_at_utc",
         "input_freeze_artifact",
         "output_freeze_artifact",
+        "output_commitment_attestation_artifact",
         "input_freeze_sha256",
         "output_freeze_sha256",
         "denominators",
@@ -208,6 +229,45 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             value["resource_summary"], dict
         ):
             raise ValueError("inventory policy/resource provenance is required")
+        carryover = value["budget_carryover"]
+        if not isinstance(carryover, dict) or set(carryover) != {
+            "artifact",
+            "truth_requests_consumed",
+            "truth_elapsed_seconds_consumed",
+            "acquisition_elapsed_seconds_consumed",
+            "unique_product_pairs_consumed",
+            "product_bytes_consumed",
+            "product_pairs",
+            "truth_response_blobs",
+            "limitations",
+        }:
+            raise ValueError("inventory budget carryover evidence is incomplete")
+        _artifact(carryover["artifact"])
+        if carryover["artifact"]["kind"] != "phase03_budget_carryover":
+            raise ValueError("inventory budget carryover artifact kind is invalid")
+        for key in (
+            "truth_requests_consumed",
+            "unique_product_pairs_consumed",
+            "product_bytes_consumed",
+        ):
+            if type(carryover[key]) is not int or carryover[key] < 0:
+                raise ValueError("inventory budget carryover counter is invalid")
+        for key in (
+            "truth_elapsed_seconds_consumed",
+            "acquisition_elapsed_seconds_consumed",
+        ):
+            if (
+                type(carryover[key]) not in (int, float)
+                or not math.isfinite(carryover[key])
+                or carryover[key] < 0
+            ):
+                raise ValueError("inventory budget carryover time is invalid")
+        if (
+            not isinstance(carryover["product_pairs"], list)
+            or not isinstance(carryover["truth_response_blobs"], list)
+            or not isinstance(carryover["limitations"], list)
+        ):
+            raise ValueError("inventory budget carryover collections are invalid")
         if (
             not isinstance(value["windows"], list)
             or not isinstance(value["truth_requests"], list)
@@ -485,6 +545,50 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             {"cases": value["cases"], "outputs": value["outputs"]}
         ):
             raise ValueError("candidate output aggregate digest mismatch")
+    elif name == "phase03_output_commitment_attestation":
+        _utc(value["created_at_utc"])
+        if (
+            value["status"] != "coordinator_verified"
+            or value["plan_id"] != "phase-03"
+            or not isinstance(value["verified_by"], str)
+            or not value["verified_by"].strip()
+        ):
+            raise ValueError("output commitment attestation status/plan is invalid")
+        if value["planning_ref"] != "refs/heads/main":
+            raise ValueError("output commitment must identify private planning main")
+        if not HASH.fullmatch(value["plan_sha256"]):
+            raise ValueError("output commitment PlanDoc digest is invalid")
+        for key in (
+            "input_freeze_record_sha256",
+            "output_freeze_record_sha256",
+            "output_freeze_file_sha256",
+            "planning_file_sha256",
+            "case_order_sha256",
+        ):
+            if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
+                raise ValueError("output commitment digest is invalid")
+        if value["planning_file_sha256"] != value["output_freeze_file_sha256"]:
+            raise ValueError("committed planning file digest differs from output freeze")
+        if not isinstance(value["planning_commit_sha"], str) or not re.fullmatch(
+            r"[0-9a-f]{40,64}", value["planning_commit_sha"]
+        ):
+            raise ValueError("output commitment planning commit identity is invalid")
+        if not isinstance(value["code_head"], str) or not re.fullmatch(
+            r"[0-9a-f]{40,64}", value["code_head"]
+        ):
+            raise ValueError("output commitment code identity is invalid")
+        if (
+            not isinstance(value["planning_relative_path"], str)
+            or not value["planning_relative_path"]
+        ):
+            raise ValueError("output commitment planning path is invalid")
+        planning_path = Path(value["planning_relative_path"])
+        if (
+            planning_path.is_absolute()
+            or ".." in planning_path.parts
+            or "\\" in value["planning_relative_path"]
+        ):
+            raise ValueError("output commitment planning path is invalid")
     elif name == "blind_case_result":
         if (
             value["schema_version"] != 1
@@ -534,11 +638,14 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("scores must link both freezes")
         _artifact(value["input_freeze_artifact"])
         _artifact(value["output_freeze_artifact"])
+        _artifact(value["output_commitment_attestation_artifact"])
         if (
             value["input_freeze_artifact"]["kind"] != "benchmark_freeze"
             or value["output_freeze_artifact"]["kind"] != "candidate_output_freeze"
+            or value["output_commitment_attestation_artifact"]["kind"]
+            != "phase03_output_commitment_attestation"
         ):
-            raise ValueError("score freeze artifact kinds are invalid")
+            raise ValueError("score parent artifact kinds are invalid")
         if (
             not isinstance(value["denominators"], dict)
             or not isinstance(value["metrics"], dict)

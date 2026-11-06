@@ -33,6 +33,13 @@ def test_phase03_schema_rejects_missing_and_unknown_fields():
                 "kind": "candidate_output_freeze",
                 "media_type": "application/json",
             },
+            "output_commitment_attestation_artifact": {
+                "path": "commitment.json",
+                "sha256": "e" * 64,
+                "size_bytes": 1,
+                "kind": "phase03_output_commitment_attestation",
+                "media_type": "application/json",
+            },
             "input_freeze_sha256": "a" * 64,
             "output_freeze_sha256": "b" * 64,
             "denominators": {},

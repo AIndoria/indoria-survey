@@ -74,16 +74,30 @@ class TruthClient:
         max_bytes: int = 5 * 1024**2,
         max_requests: int = 300,
         attempts_per_request: int = 3,
+        initial_request_count: int = 0,
+        initial_elapsed_seconds: float = 0.0,
         transport=None,
     ):
         self.root = root.resolve()
-        self.deadline = time.monotonic() + deadline_seconds
-        self.started_at = time.monotonic()
+        if (
+            type(initial_request_count) is not int
+            or initial_request_count < 0
+            or not math.isfinite(initial_elapsed_seconds)
+            or initial_elapsed_seconds < 0
+            or initial_request_count > max_requests
+            or initial_elapsed_seconds >= deadline_seconds
+        ):
+            raise ValueError("truth budget carryover is invalid or exhausted")
+        now = time.monotonic()
+        self.deadline = now + (deadline_seconds - initial_elapsed_seconds)
+        self.started_at = now - initial_elapsed_seconds
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.max_requests = max_requests
         self.attempts_per_request = attempts_per_request
-        self.request_count = 0
+        self.request_count = initial_request_count
+        self.initial_request_count = initial_request_count
+        self.initial_elapsed_seconds = initial_elapsed_seconds
         self.started = []
         self.evidence = []
         self.client = httpx.Client(

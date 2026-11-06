@@ -24,7 +24,12 @@ candidate process only the read-only sanitized input bundle, read-only code and
 runtime, an empty home, no network, and a separate writable output mount. It
 does not mount the planning repository or truth vault. Commit the durable
 candidate-output freeze to the private planning repository before running the
-scorer. Do not reveal truth between cases.
+scorer. The coordinator must verify that remote planning ref and committed file
+bytes, then provide a coordinator-verified commitment attestation binding the
+planning commit/ref/path to the exact output-freeze digest. Scoring rejects a
+missing or mismatched attestation. The attestation contains no private URL and
+is retained as a local artifact for offline replay. Do not reveal truth between
+cases.
 
 ## Commands
 
@@ -34,7 +39,8 @@ explicit path within the workspace.
 ```sh
 uv run --locked indoria --workspace . benchmark curate \
   --config configs/phase03/benchmark.toml \
-  --census runs/phase02/acquisition/census.json
+  --census runs/phase02/acquisition/amended-census.json \
+  --budget-carryover runs/phase03/attempts/geometry-correction-budget-carryover.json
 uv run --locked indoria --workspace . benchmark run-all \
   --input-freeze runs/phase03/vault/freeze.json \
   --output runs/phase03/blind-results
@@ -45,6 +51,7 @@ uv run --locked indoria --workspace . benchmark freeze-outputs \
 uv run --locked indoria --workspace . benchmark score \
   --input-freeze runs/phase03/vault/freeze.json \
   --output-freeze runs/phase03/candidate-output-freeze.json \
+  --commitment-attestation runs/phase03/commitments/coordinator-verified.json \
   --truth .
 uv run --locked indoria --workspace . benchmark replay \
   --manifest runs/phase03/candidate-output-freeze.json --offline
