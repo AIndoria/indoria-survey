@@ -1,0 +1,47 @@
+[plan]
+id = "phase-03"
+sha256 = "b85d9d50363bab744efb7f3116acf74b3c83891afaec79179dd9bc9d2c23641a"
+
+[engine]
+base_code_sha = "906cd066d4828eb50e0363e11c56095d121510f6"
+config_path = "configs/phase02/detect-link.toml"
+config_sha256 = "0642a5e8911c2c1f9b9fe027f332056a9b764badc1eb8f1a2bfea9d96050c521"
+
+[selection]
+max_groups = 24
+windows_per_group = 3
+max_windows_prepared = 12
+max_cases = 12
+max_cases_per_window = 1
+max_cases_per_object = 2
+max_numbered_asteroids_per_window = 20
+minimum_cases = 8
+minimum_objects = 4
+minimum_windows = 4
+minimum_strata = 3
+minimum_brief_clean = 1
+skybot_radius_deg = 2.0
+minimum_speed_arcsec_min = 0.3
+maximum_speed_arcsec_min = 30.0
+central_roi_margin_px = 20
+crowding_mesh_px = 64
+crowding_sigma = 5.0
+
+[network]
+max_requests = 300
+attempts_per_request = 3
+request_interval_seconds = 1.0
+request_timeout_seconds = 60
+max_response_bytes = 5242880
+active_seconds = 7200
+
+[acquisition]
+max_unique_pairs = 72
+max_bytes = 19327352832
+active_seconds = 43200
+
+[scoring]
+match_radius_arcsec = 2.0
+minimum_tracklet_members = 4
+minimum_purity = 0.8
+minimum_span_minutes = 20

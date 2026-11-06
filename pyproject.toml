@@ -30,7 +30,7 @@ packages = ["src/indoria"]
 addopts = "-m 'not integration and not baseline_model and not baseline_download' --disable-socket --allow-unix-socket"
 testpaths = ["tests"]
 markers = [
-  "integration: public IRSA integration tests",
+  "integration: explicitly enabled public archive or truth-source integration tests",
   "baseline_model: executes a pinned heavyweight baseline model",
   "baseline_download: explicitly downloads pinned upstream assets",
 ]

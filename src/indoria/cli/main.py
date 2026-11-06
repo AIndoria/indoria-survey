@@ -66,6 +66,37 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--run-manifest", type=Path, required=True)
     motion_replay = motion_sub.add_parser("replay")
     motion_replay.add_argument("--manifest", type=Path, required=True)
+    benchmark = sub.add_parser("benchmark")
+    benchmark_sub = benchmark.add_subparsers(
+        dest="benchmark_command", required=True, parser_class=_Parser
+    )
+    curate = benchmark_sub.add_parser("curate")
+    curate.add_argument("--config", type=Path, default=Path("configs/phase03/benchmark.toml"))
+    curate.add_argument("--census", type=Path, required=True)
+    curate.add_argument("--offline", action="store_true")
+    export = benchmark_sub.add_parser("export")
+    export.add_argument("--freeze", type=Path, required=True)
+    export.add_argument("--case-id", required=True)
+    export.add_argument("--output", type=Path, required=True)
+    run = benchmark_sub.add_parser("run")
+    run.add_argument("--bundle", type=Path, required=True)
+    run.add_argument("--output", type=Path, required=True)
+    run.add_argument("--timeout", type=int, default=900)
+    run_all = benchmark_sub.add_parser("run-all")
+    run_all.add_argument("--input-freeze", type=Path, required=True)
+    run_all.add_argument("--output", type=Path, required=True)
+    run_all.add_argument("--timeout", type=int, default=900)
+    freeze = benchmark_sub.add_parser("freeze-outputs")
+    freeze.add_argument("--input-freeze", type=Path, required=True)
+    freeze.add_argument("--outputs", type=Path, required=True)
+    freeze.add_argument("--output", type=Path, required=True)
+    score = benchmark_sub.add_parser("score")
+    score.add_argument("--input-freeze", type=Path, required=True)
+    score.add_argument("--output-freeze", type=Path, required=True)
+    score.add_argument("--truth", type=Path, required=True)
+    benchmark_replay = benchmark_sub.add_parser("replay")
+    benchmark_replay.add_argument("--manifest", type=Path, required=True)
+    benchmark_replay.add_argument("--offline", action="store_true")
     return parser
 
 
@@ -372,6 +403,46 @@ def main(argv: list[str] | None = None, *, transport=None) -> None:
                 file=sys.stderr,
             )
             raise SystemExit(exit_code)
+    if args.command == "benchmark":
+        try:
+            from indoria.cli.benchmark import run_benchmark
+
+            result = run_benchmark(root, args, archive_transport=transport)
+            print(
+                json.dumps(
+                    {"schema_version": 1, "status": "success", "result": result},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+            return
+        except KeyboardInterrupt:
+            print(
+                json.dumps({"schema_version": 1, "status": "interrupted", "error": "interrupted"}),
+                file=sys.stderr,
+            )
+            raise SystemExit(130)
+        except Exception as error:  # noqa: BLE001 - stable benchmark CLI error boundary.
+            from indoria.benchmark.sandbox import SandboxError
+            from indoria.benchmark.truth_client import TruthRequestError
+
+            code = getattr(error, "code", None)
+            if code is None:
+                code = (
+                    "truth_request_error"
+                    if isinstance(error, TruthRequestError)
+                    else "sandbox_isolation_failure"
+                    if isinstance(error, SandboxError)
+                    else "phase03_error"
+                )
+            print(
+                json.dumps(
+                    {"schema_version": 1, "status": "failed", "error": code, "message": str(error)},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(getattr(error, "exit_code", 1))
     try:
         config_path = (root / args.config).resolve()
         config_path.relative_to(root)

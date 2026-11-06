@@ -1,0 +1,195 @@
+"""Command routing for the isolated Phase 03 truth-blind benchmark."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+from indoria.benchmark.config import load_config
+from indoria.benchmark.curate import curate_benchmark
+from indoria.benchmark.freeze import freeze_campaign_outputs
+from indoria.benchmark.runner import run_campaign, run_case
+from indoria.benchmark.schemas import canonical_sha256, validate_record, verify_artifact
+from indoria.benchmark.score import score_benchmark
+from indoria.experiments.provenance import source_identity
+from indoria.provenance.hashing import sha256_file
+from indoria.provenance.storage import atomic_json
+
+
+def _root_path(root: Path, value: Path) -> Path:
+    candidate = value if value.is_absolute() else root / value
+    candidate = candidate.resolve()
+    candidate.relative_to(root.resolve())
+    return candidate
+
+
+def _read_record(root: Path, path: Path, family: str) -> tuple[Path, dict]:
+    record_path = _root_path(root, path)
+    record = validate_record(json.loads(record_path.read_text("utf-8")), family)
+    return record_path, record
+
+
+def _export_existing(root: Path, freeze_path: Path, case_id: str, destination: Path) -> dict:
+    _freeze_path, freeze = _read_record(root, freeze_path, "benchmark_freeze")
+    if not freeze["minimums_met"]:
+        raise ValueError("cannot export an incomplete benchmark freeze")
+    case = next((x for x in freeze["cases"] if x["case_id"] == case_id), None)
+    if case is None:
+        raise ValueError("case is absent from the frozen input inventory")
+    bundle_path = verify_artifact(root, case["bundle"])
+    bundle_record = validate_record(json.loads(bundle_path.read_text("utf-8")), "blind_bundle")
+    source_dir = bundle_path.parent
+    destination = _root_path(root, destination)
+    if destination.exists():
+        if any(destination.iterdir()):
+            raise ValueError("export destination must be empty")
+    else:
+        destination.mkdir(parents=True)
+    for artifact in bundle_record["inputs"]:
+        source = verify_artifact(source_dir, artifact)
+        target = destination / artifact["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    copied_observation = destination / bundle_record["observation_set"]
+    copied_observation.parent.mkdir(parents=True, exist_ok=True)
+    # The observation record is part of the explicit input inventory.
+    source_obs = verify_artifact(
+        source_dir,
+        next(x for x in bundle_record["inputs"] if x["path"] == bundle_record["observation_set"]),
+    )
+    if not copied_observation.exists():
+        shutil.copyfile(source_obs, copied_observation)
+    (destination / "runs").mkdir(exist_ok=True)
+    for artifact in bundle_record["inputs"]:
+        copied = verify_artifact(destination, artifact)
+        if copied.stat().st_size != artifact["size_bytes"]:
+            raise ValueError("export copy size mismatch")
+    bundle_output = destination / "bundle.json"
+    atomic_json(bundle_output, bundle_record)
+    digest, size = sha256_file(bundle_output)
+    return {
+        "case_id": case_id,
+        "bundle": {
+            "path": bundle_output.relative_to(root).as_posix(),
+            "sha256": digest,
+            "size_bytes": size,
+        },
+        "input_freeze_sha256": canonical_sha256(freeze),
+    }
+
+
+def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=None) -> dict:
+    root = root.resolve()
+    source = root
+    python = str(source / ".venv/bin/python")
+    if args.benchmark_command == "curate":
+        config = load_config(_root_path(root, args.config), root)
+        return curate_benchmark(
+            root,
+            config,
+            args.census,
+            offline=args.offline,
+            archive_transport=archive_transport,
+            truth_transport=truth_transport,
+        )
+    if args.benchmark_command == "export":
+        return _export_existing(root, args.freeze, args.case_id, args.output)
+    if args.benchmark_command == "run":
+        bundle_path = _root_path(root, args.bundle)
+        bundle_record = validate_record(json.loads(bundle_path.read_text("utf-8")), "blind_bundle")
+        if bundle_path.name != "bundle.json":
+            raise ValueError("--bundle must point to the committed bundle.json record")
+        bundle_descriptor = {
+            "path": bundle_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(bundle_path)[0],
+            "size_bytes": bundle_path.stat().st_size,
+            "kind": "blind_bundle",
+            "media_type": "application/json",
+        }
+        result_dir = _root_path(root, args.output)
+        result = run_case(
+            root,
+            {"case_id": bundle_record["case_id"], "bundle": bundle_descriptor},
+            source=source,
+            python=python,
+            timeout=args.timeout,
+            result_dir=result_dir,
+        )
+        result_path = root / result["result_path"]
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(result_path, result)
+        return result
+    if args.benchmark_command == "freeze-outputs":
+        identity = source_identity(root)
+        if identity["git_dirty"] is not False or identity["git_head"] is None:
+            raise ValueError("candidate output freeze requires a clean committed code revision")
+        return freeze_campaign_outputs(
+            root,
+            args.input_freeze,
+            outputs_dir=args.outputs,
+            output_path=args.output,
+            code_head=identity["git_head"],
+        )
+    if args.benchmark_command == "run-all":
+        _path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        identity = source_identity(root)
+        if identity["git_dirty"] is not False or identity["git_head"] != input_freeze["code_head"]:
+            raise ValueError("runner code differs from the clean frozen engine revision")
+        results = run_campaign(
+            root,
+            input_freeze,
+            source=source,
+            python=python,
+            timeout=args.timeout,
+            result_dir=args.output,
+        )
+        return {"case_count": len(results), "results": results}
+    if args.benchmark_command == "score":
+        input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        output_path, output_freeze = _read_record(
+            root, args.output_freeze, "candidate_output_freeze"
+        )
+        if args.truth.resolve() != root:
+            raise ValueError(
+                "--truth must explicitly identify the workspace root containing the private vault"
+            )
+        score = score_benchmark(
+            root,
+            input_freeze,
+            output_freeze,
+            args.truth,
+            input_freeze_artifact={
+                "path": input_path.relative_to(root).as_posix(),
+                "sha256": sha256_file(input_path)[0],
+                "size_bytes": input_path.stat().st_size,
+                "kind": "benchmark_freeze",
+                "media_type": "application/json",
+            },
+            output_freeze_artifact={
+                "path": output_path.relative_to(root).as_posix(),
+                "sha256": sha256_file(output_path)[0],
+                "size_bytes": output_path.stat().st_size,
+                "kind": "candidate_output_freeze",
+                "media_type": "application/json",
+            },
+        )
+        score_path = (
+            root / "runs/phase03/scores" / f"{score['record_id'].removeprefix('sha256:')}.json"
+        )
+        score_path.parent.mkdir(parents=True, exist_ok=True)
+        if score_path.exists():
+            raise ValueError("score record already exists; scores are immutable")
+        atomic_json(score_path, score)
+        return {"score": score, "score_path": score_path.relative_to(root).as_posix()}
+    if args.benchmark_command == "replay":
+        from indoria.benchmark.replay import replay_benchmark
+
+        return replay_benchmark(
+            root,
+            _root_path(root, args.manifest),
+            source=source,
+            python=python,
+            offline=args.offline,
+        )
+    raise ValueError("unsupported Phase 03 benchmark command")

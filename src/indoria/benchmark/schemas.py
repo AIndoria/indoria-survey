@@ -1,0 +1,616 @@
+"""Strict validators for versioned Phase 03 records."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMAS = {
+    "benchmark_inventory": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "plan_id",
+        "plan_sha256",
+        "created_at_utc",
+        "status",
+        "census",
+        "selection_policy",
+        "groups_examined",
+        "windows",
+        "truth_requests",
+        "exclusions",
+        "resource_summary",
+    },
+    "benchmark_truth": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "case_id",
+        "window_id",
+        "object_number",
+        "observer",
+        "observer_metadata",
+        "coordinate_frame",
+        "time_scale",
+        "exposures",
+        "sources",
+        "eligibility",
+        "strata",
+    },
+    "benchmark_freeze": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "plan_id",
+        "plan_sha256",
+        "code_head",
+        "code_dirty",
+        "source_inventory",
+        "environment",
+        "config_sha256",
+        "engine_config_sha256",
+        "cases",
+        "truth_sha256",
+        "input_sha256",
+        "minimums_met",
+        "selection_counts",
+    },
+    "blind_bundle": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "case_id",
+        "observation_set",
+        "config",
+        "inputs",
+        "engine_head",
+        "engine_plan_sha256",
+    },
+    "candidate_output_freeze": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "input_freeze_sha256",
+        "code_head",
+        "case_order",
+        "cases",
+        "outputs",
+        "aggregate_sha256",
+    },
+    "blind_case_result": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "case_id",
+        "status",
+        "failure_code",
+        "elapsed_seconds",
+        "bundle_path",
+        "scientific_outputs",
+        "engine_result",
+        "process",
+        "result_path",
+    },
+    "benchmark_scores": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "input_freeze_artifact",
+        "output_freeze_artifact",
+        "input_freeze_sha256",
+        "output_freeze_sha256",
+        "denominators",
+        "metrics",
+        "metrics_by_stratum",
+        "metrics_by_object",
+        "failures",
+        "case_scores",
+        "limitations",
+    },
+}
+HASH = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _artifact(value: Any) -> None:
+    if not isinstance(value, dict) or set(value) != {
+        "path",
+        "sha256",
+        "size_bytes",
+        "kind",
+        "media_type",
+    }:
+        raise ValueError("invalid benchmark artifact descriptor")
+    p = Path(value["path"])
+    if (
+        not isinstance(value["path"], str)
+        or not value["path"]
+        or "\\" in value["path"]
+        or p.is_absolute()
+        or ".." in p.parts
+        or not HASH.fullmatch(value["sha256"])
+        or type(value["size_bytes"]) is not int
+        or value["size_bytes"] < 0
+        or not all(isinstance(value[k], str) and value[k] for k in ("kind", "media_type"))
+    ):
+        raise ValueError("invalid benchmark artifact values")
+
+
+def _walk_artifacts(value: Any):
+    if isinstance(value, dict):
+        if set(value) == {"path", "sha256", "size_bytes", "kind", "media_type"}:
+            _artifact(value)
+        for child in value.values():
+            yield from _walk_artifacts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_artifacts(child)
+
+
+def canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
+
+
+def validate_record(value: Any, family: str | None = None) -> dict:
+    if not isinstance(value, dict):
+        raise TypeError("record must be an object")
+    name = value.get("schema_name")
+    required = SCHEMAS.get(name)
+    if required is None or (family is not None and name != family):
+        raise ValueError("unknown Phase 03 record schema")
+    if set(value) != required:
+        raise ValueError("missing or unknown schema fields")
+    if value.get("schema_version") != 1:
+        raise ValueError("unsupported schema version")
+    identity = value.get("record_id")
+    if not isinstance(identity, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity):
+        raise ValueError("invalid benchmark record identity")
+    identity_body = dict(value)
+    identity_body.pop("record_id")
+    if identity != "sha256:" + canonical_sha256(identity_body):
+        raise ValueError("benchmark record identity mismatch")
+    _walk_artifacts(value)
+    for k, v in value.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"nonfinite {k}")
+    if name in {
+        "benchmark_inventory",
+        "benchmark_freeze",
+        "candidate_output_freeze",
+        "benchmark_scores",
+    }:
+        for key in ("plan_sha256",) if name in {"benchmark_inventory", "benchmark_freeze"} else ():
+            if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
+                raise ValueError("invalid PlanDoc digest")
+    if name == "benchmark_inventory":
+        _utc(value["created_at_utc"])
+        if value["plan_id"] != "phase-03" or value["status"] not in {"success", "incomplete"}:
+            raise ValueError("invalid inventory identity/status")
+        if type(value["groups_examined"]) is not int or value["groups_examined"] < 0:
+            raise ValueError("invalid inventory group count")
+        _artifact(value["census"])
+        if not isinstance(value["selection_policy"], dict) or not isinstance(
+            value["resource_summary"], dict
+        ):
+            raise ValueError("inventory policy/resource provenance is required")
+        if (
+            not isinstance(value["windows"], list)
+            or not isinstance(value["truth_requests"], list)
+            or not isinstance(value["exclusions"], list)
+        ):
+            raise ValueError("invalid inventory collections")
+        if any(
+            not isinstance(item, dict)
+            for field in ("windows", "truth_requests", "exclusions")
+            for item in value[field]
+        ):
+            raise ValueError("inventory entries must be objects")
+    elif name == "benchmark_truth":
+        number = value["object_number"]
+        if (
+            type(number) is not int
+            or number <= 0
+            or value["observer"] != "I41"
+            or not isinstance(value["window_id"], str)
+            or not value["window_id"]
+            or not isinstance(value["case_id"], str)
+            or not value["case_id"]
+        ):
+            raise ValueError("invalid truth identity or observer")
+        if (
+            value["coordinate_frame"] != "ICRF"
+            or value["time_scale"] != "UTC"
+            or not isinstance(value["exposures"], list)
+            or len(value["exposures"]) < 4
+        ):
+            raise ValueError("invalid truth frame or exposure list")
+        if (
+            not isinstance(value["observer_metadata"], dict)
+            or not isinstance(value["eligibility"], dict)
+            or not isinstance(value["strata"], list)
+        ):
+            raise ValueError("truth observer or eligibility evidence is incomplete")
+        if not isinstance(value["sources"], list) or not value["sources"]:
+            raise ValueError("truth source provenance is required")
+        exposure_ids = []
+        allowed_exposure_keys = {
+            "exposure_id",
+            "start_utc",
+            "midpoint_utc",
+            "end_utc",
+            "start_prediction",
+            "midpoint_prediction",
+            "end_prediction",
+        }
+        prediction_keys = {
+            "ra_deg",
+            "dec_deg",
+            "predicted_v",
+            "ra_3sigma_arcsec",
+            "dec_3sigma_arcsec",
+            "ellipse_major_3sigma_arcsec",
+            "ellipse_minor_3sigma_arcsec",
+            "ellipse_theta_deg",
+            "ellipse_area_3sigma_arcsec2",
+            "uncertainty_semantics",
+            "coordinate_frame",
+            "angular_units",
+            "raw_row",
+        }
+        for exposure in value["exposures"]:
+            if (
+                not isinstance(exposure, dict)
+                or not set(exposure).issubset(allowed_exposure_keys)
+                or not {"exposure_id", "midpoint_prediction"}.issubset(exposure)
+                or not isinstance(exposure["exposure_id"], str)
+                or not exposure["exposure_id"]
+            ):
+                raise ValueError("invalid truth exposure record")
+            exposure_ids.append(exposure["exposure_id"])
+            for key in ("start_utc", "midpoint_utc", "end_utc"):
+                if key in exposure:
+                    _utc(exposure[key])
+            for key in ("start_prediction", "midpoint_prediction", "end_prediction"):
+                if key not in exposure:
+                    continue
+                prediction = exposure[key]
+                if (
+                    not isinstance(prediction, dict)
+                    or not {"ra_deg", "dec_deg"}.issubset(prediction)
+                    or not set(prediction).issubset(prediction_keys)
+                ):
+                    raise ValueError("invalid Horizons prediction fields")
+                ra, dec = prediction["ra_deg"], prediction["dec_deg"]
+                if (
+                    type(ra) not in (int, float)
+                    or type(dec) not in (int, float)
+                    or not math.isfinite(float(ra))
+                    or not math.isfinite(float(dec))
+                    or not 0 <= float(ra) < 360
+                    or not -90 <= float(dec) <= 90
+                ):
+                    raise ValueError("invalid Horizons coordinate")
+                for field in (
+                    "predicted_v",
+                    "ra_3sigma_arcsec",
+                    "dec_3sigma_arcsec",
+                    "ellipse_major_3sigma_arcsec",
+                    "ellipse_minor_3sigma_arcsec",
+                    "ellipse_theta_deg",
+                    "ellipse_area_3sigma_arcsec2",
+                ):
+                    scalar = prediction.get(field)
+                    if scalar is not None and (
+                        type(scalar) not in (int, float) or not math.isfinite(float(scalar))
+                    ):
+                        raise ValueError("invalid Horizons uncertainty/magnitude value")
+            if exposure["midpoint_prediction"].get("coordinate_frame", "ICRF") != "ICRF":
+                raise ValueError("truth prediction coordinate frame differs from ICRF")
+        if len(exposure_ids) != len(set(exposure_ids)):
+            raise ValueError("duplicate truth exposure identity")
+    elif name == "benchmark_freeze":
+        _utc(value["created_at_utc"])
+        if (
+            value["status"] != "success"
+            or value["plan_id"] != "phase-03"
+            or value["code_dirty"] is not False
+            or not isinstance(value["cases"], list)
+        ):
+            raise ValueError("benchmark freeze must use clean code and list cases")
+        if not isinstance(value["code_head"], str) or not re.fullmatch(
+            r"[0-9a-f]{40,64}", value["code_head"]
+        ):
+            raise ValueError("benchmark freeze code identity invalid")
+        for key in ("config_sha256", "engine_config_sha256", "truth_sha256", "input_sha256"):
+            if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
+                raise ValueError("benchmark freeze hash identity invalid")
+        if (
+            not isinstance(value["source_inventory"], dict)
+            or not isinstance(value["environment"], dict)
+            or not isinstance(value["selection_counts"], dict)
+            or type(value["minimums_met"]) is not bool
+        ):
+            raise ValueError("benchmark freeze provenance is incomplete")
+        case_ids = []
+        for case in value["cases"]:
+            if not isinstance(case, dict) or set(case) != {
+                "case_id",
+                "window_id",
+                "bundle",
+                "truth",
+                "object_number",
+                "strata",
+            }:
+                raise ValueError("invalid frozen benchmark case")
+            if (
+                not isinstance(case["case_id"], str)
+                or not case["case_id"]
+                or not isinstance(case["window_id"], str)
+                or type(case["object_number"]) is not int
+                or case["object_number"] <= 0
+                or not isinstance(case["strata"], list)
+                or any(not isinstance(tag, str) for tag in case["strata"])
+            ):
+                raise ValueError("invalid frozen case identity/strata")
+            case_ids.append(case["case_id"])
+            _artifact(case["bundle"])
+            _artifact(case["truth"])
+            if (
+                case["bundle"]["kind"] != "blind_bundle"
+                or case["truth"]["kind"] != "benchmark_truth"
+            ):
+                raise ValueError("frozen case artifact kinds are invalid")
+        if len(case_ids) != len(set(case_ids)):
+            raise ValueError("duplicate case ID in benchmark freeze")
+    elif name == "blind_bundle":
+        forbidden = {
+            "object_number",
+            "object_name",
+            "designation",
+            "predicted_position",
+            "ephemeris",
+            "truth_path",
+            "difficulty_stratum",
+        }
+
+        def keys(node):
+            if isinstance(node, dict):
+                for key, child in node.items():
+                    yield str(key).lower()
+                    yield from keys(child)
+            elif isinstance(node, list):
+                for child in node:
+                    yield from keys(child)
+
+        if forbidden.intersection(keys(value)):
+            raise ValueError("truth-bearing key in blind record")
+        _utc(value["created_at_utc"])
+        if (
+            value["status"] != "success"
+            or not isinstance(value["inputs"], list)
+            or not value["inputs"]
+        ):
+            raise ValueError("blind bundle has no input inventory")
+        if not isinstance(value["engine_head"], str) or not isinstance(
+            value["engine_plan_sha256"], str
+        ):
+            raise ValueError("blind bundle engine identity invalid")
+        for key in ("config", "observation_set"):
+            path = Path(value[key])
+            if (
+                not isinstance(value[key], str)
+                or not value[key]
+                or path.is_absolute()
+                or ".." in path.parts
+                or "\\" in value[key]
+            ):
+                raise ValueError("blind bundle relative path is invalid")
+        if not isinstance(value["inputs"], list) or any(
+            not isinstance(item, dict) for item in value["inputs"]
+        ):
+            raise ValueError("blind bundle input inventory is invalid")
+        input_paths = []
+        for item in value["inputs"]:
+            _artifact(item)
+            input_paths.append(item["path"])
+        if len(input_paths) != len(set(input_paths)) or value["observation_set"] not in input_paths:
+            raise ValueError("blind bundle input paths are duplicate or incomplete")
+    elif name == "candidate_output_freeze":
+        _utc(value["created_at_utc"])
+        if value["status"] != "success" or not isinstance(value["case_order"], list):
+            raise ValueError("output freeze status/order is invalid")
+        if not HASH.fullmatch(value["input_freeze_sha256"]) or not HASH.fullmatch(
+            value["aggregate_sha256"]
+        ):
+            raise ValueError("invalid output freeze digest")
+        if not isinstance(value["outputs"], list) or not isinstance(value["cases"], list):
+            raise ValueError("output freeze files must be a list")
+        case_ids = [item.get("case_id") for item in value["cases"] if isinstance(item, dict)]
+        if len(case_ids) != len(value["cases"]) or len(set(case_ids)) != len(case_ids):
+            raise ValueError("output freeze case identities are invalid or duplicated")
+        if case_ids != value["case_order"] or any(not isinstance(x, str) for x in case_ids):
+            raise ValueError("output freeze order does not match case records")
+        expected_case_fields = {
+            "case_id",
+            "status",
+            "failure_code",
+            "elapsed_seconds",
+            "bundle",
+            "result",
+            "scientific_outputs",
+        }
+        for case in value["cases"]:
+            if set(case) != expected_case_fields or case["status"] not in {"success", "failed"}:
+                raise ValueError("malformed output freeze case record")
+            if not isinstance(case["case_id"], str) or not case["case_id"]:
+                raise ValueError("invalid output freeze case ID")
+            if case["failure_code"] is not None and not isinstance(case["failure_code"], str):
+                raise ValueError("invalid output freeze failure code")
+            if (
+                type(case["elapsed_seconds"]) not in (int, float)
+                or not math.isfinite(case["elapsed_seconds"])
+                or case["elapsed_seconds"] < 0
+            ):
+                raise ValueError("invalid output freeze case runtime")
+            _artifact(case["bundle"])
+            _artifact(case["result"])
+            if not isinstance(case["scientific_outputs"], list):
+                raise TypeError("invalid scientific output list")
+            for artifact in case["scientific_outputs"]:
+                _artifact(artifact)
+            if case["status"] == "success" and (
+                case["failure_code"] is not None or not case["scientific_outputs"]
+            ):
+                raise ValueError("successful output case lacks scientific artifacts")
+            if case["status"] == "failed" and case["failure_code"] is None:
+                raise ValueError("failed output case requires a failure code")
+        for artifact in value["outputs"]:
+            _artifact(artifact)
+        if value["aggregate_sha256"] != canonical_sha256(
+            {"cases": value["cases"], "outputs": value["outputs"]}
+        ):
+            raise ValueError("candidate output aggregate digest mismatch")
+    elif name == "blind_case_result":
+        if (
+            value["schema_version"] != 1
+            or not isinstance(value["case_id"], str)
+            or not value["case_id"]
+        ):
+            raise ValueError("blind case result identity is invalid")
+        if value["status"] not in {"success", "failed"}:
+            raise ValueError("blind case result status is invalid")
+        if (value["status"] == "success") != (value["failure_code"] is None):
+            raise ValueError("blind case result failure/status mismatch")
+        if (
+            type(value["elapsed_seconds"]) not in (int, float)
+            or not math.isfinite(value["elapsed_seconds"])
+            or value["elapsed_seconds"] < 0
+        ):
+            raise ValueError("blind case result runtime is invalid")
+        for key in ("bundle_path", "result_path"):
+            path = Path(value[key])
+            if not isinstance(value[key], str) or path.is_absolute() or ".." in path.parts:
+                raise ValueError("blind case result path is invalid")
+        if not isinstance(value["scientific_outputs"], list) or any(
+            not isinstance(x, dict)
+            or set(x) != {"path", "kind", "media_type", "size_bytes", "sha256"}
+            or type(x.get("size_bytes")) is not int
+            or x["size_bytes"] < 0
+            or not isinstance(x.get("sha256"), str)
+            or not HASH.fullmatch(x["sha256"])
+            for x in value["scientific_outputs"]
+        ):
+            raise ValueError("blind case scientific output inventory is invalid")
+        if value["status"] == "success" and not isinstance(value["engine_result"], dict):
+            raise ValueError("successful blind case lacks engine result")
+        if (
+            not isinstance(value["process"], dict)
+            or value["process"].get("vault_mount") is not False
+            or value["process"].get("network_namespace") != "unshared"
+        ):
+            raise ValueError("blind case isolation evidence is incomplete")
+    elif name == "benchmark_scores":
+        _utc(value["created_at_utc"])
+        if value["status"] not in {"success", "incomplete"}:
+            raise ValueError("score status is invalid")
+        if not HASH.fullmatch(value["input_freeze_sha256"]) or not HASH.fullmatch(
+            value["output_freeze_sha256"]
+        ):
+            raise ValueError("scores must link both freezes")
+        _artifact(value["input_freeze_artifact"])
+        _artifact(value["output_freeze_artifact"])
+        if (
+            value["input_freeze_artifact"]["kind"] != "benchmark_freeze"
+            or value["output_freeze_artifact"]["kind"] != "candidate_output_freeze"
+        ):
+            raise ValueError("score freeze artifact kinds are invalid")
+        if (
+            not isinstance(value["denominators"], dict)
+            or not isinstance(value["metrics"], dict)
+            or not isinstance(value["metrics_by_stratum"], dict)
+            or not isinstance(value["metrics_by_object"], dict)
+            or not isinstance(value["failures"], list)
+            or not isinstance(value["case_scores"], list)
+            or not isinstance(value["limitations"], list)
+        ):
+            raise ValueError("invalid score collections")
+        if any(type(v) is not int or v < 0 for v in value["denominators"].values()):
+            raise ValueError("score denominators must be nonnegative integers")
+        if any(
+            v is not None and (type(v) not in (int, float) or not math.isfinite(float(v)))
+            for v in value["metrics"].values()
+        ):
+            raise ValueError("score metrics must be finite or unavailable")
+        for collection in (value["metrics_by_stratum"], value["metrics_by_object"]):
+            if any(
+                not isinstance(key, str) or not isinstance(item, dict)
+                for key, item in collection.items()
+            ):
+                raise ValueError("invalid stratified score summary")
+            for item in collection.values():
+                if any(
+                    type(v) is not int or v < 0
+                    for k, v in item.items()
+                    if k
+                    in {
+                        "object_windows",
+                        "recovered_object_windows",
+                        "truth_appearances",
+                        "geometrically_usable_appearances",
+                        "raw_detected_appearances",
+                        "post_stationarity_detected_appearances",
+                    }
+                ):
+                    raise ValueError("stratified score counts must be nonnegative integers")
+                if any(
+                    v is not None and (type(v) not in (int, float) or not math.isfinite(float(v)))
+                    for k, v in item.items()
+                    if k.endswith(("recovery", "completeness", "arcsec"))
+                ):
+                    raise ValueError("stratified score metrics must be finite or unavailable")
+    return value
+
+
+def _utc(value: Any) -> None:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("record timestamp must be explicit UTC")
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
+        raise ValueError("record timestamp must be UTC")
+
+
+def seal_record(value: dict) -> dict:
+    record = dict(value)
+    record.pop("record_id", None)
+    record["record_id"] = "sha256:" + canonical_sha256(record)
+    return validate_record(record)
+
+
+def verify_artifact(root: Path, record: dict) -> Path:
+    _artifact(record)
+    p = Path(record["path"])
+    if p.is_absolute() or ".." in p.parts or not record["path"]:
+        raise ValueError("artifact path must be contained and relative")
+    q = (root / p).resolve()
+    q.relative_to(root.resolve())
+    if q.is_symlink() or not q.is_file():
+        raise ValueError("artifact unavailable or symlinked")
+    h = hashlib.sha256(q.read_bytes()).hexdigest()
+    if q.stat().st_size != record["size_bytes"] or h != record["sha256"]:
+        raise ValueError("artifact integrity failure")
+    return q

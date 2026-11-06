@@ -1,0 +1,51 @@
+import json
+
+import pytest
+
+from indoria.benchmark.sandbox import SandboxError
+from indoria.benchmark.truth_client import TruthRequestError
+from indoria.cli import benchmark
+from indoria.cli.main import main
+
+
+def _error_from_main(capsys, argv):
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    return exc.value.code, json.loads(capsys.readouterr().err)
+
+
+def test_benchmark_argument_errors_are_structured(capsys):
+    code, error = _error_from_main(capsys, ["benchmark", "run"])
+    assert code == 2
+    assert error["status"] == "failed"
+    assert error["error"] == "configuration_error"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_code"),
+    [
+        (TruthRequestError("truth_timeout"), "truth_request_error"),
+        (SandboxError("bwrap unavailable"), "sandbox_isolation_failure"),
+        (RuntimeError("unexpected"), "phase03_error"),
+    ],
+)
+def test_benchmark_operational_errors_are_structured(monkeypatch, capsys, failure, expected_code):
+    monkeypatch.setattr(
+        benchmark, "run_benchmark", lambda *args, **kwargs: (_ for _ in ()).throw(failure)
+    )
+    code, error = _error_from_main(capsys, ["benchmark", "curate", "--census", "runs/census.json"])
+    assert code == 1
+    assert error["status"] == "failed"
+    assert error["error"] == expected_code
+    assert error["message"]
+
+
+def test_benchmark_interruption_has_stable_exit_and_json(monkeypatch, capsys):
+    monkeypatch.setattr(
+        benchmark,
+        "run_benchmark",
+        lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    code, error = _error_from_main(capsys, ["benchmark", "curate", "--census", "runs/census.json"])
+    assert code == 130
+    assert error == {"schema_version": 1, "status": "interrupted", "error": "interrupted"}
