@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,15 +10,18 @@ from astropy.time import Time
 from astropy.wcs import WCS
 
 from indoria.benchmark.retained_diagnostic import (
+    DIAGNOSTIC_DIRECTORY,
     MAX_MOTION_ARCSEC_PER_MIN,
     MAX_UNIQUE_SCIENCE_PRODUCTS,
     MIN_REQUEST_INTERVAL_SECONDS,
+    PREFLIGHT_CORRECTION_DIRECTORY,
     ROI_MARGIN_PIXELS,
     ROI_PIXELS,
     DiagnosticResourceError,
     ScienceGeometry,
     _DiagnosticRun,
     _roi_geometry,
+    _select_diagnostic_run_directory,
     assess_horizons_geometry,
     diagnostic_disposition,
     first_twenty_prospects,
@@ -175,8 +179,28 @@ def test_horizons_geometry_uses_fixed_roi_member_span_speed_and_uncertainty_gate
     failed_uncertainty = assess_horizons_geometry(no_uncertainty, geometries, anchor_center)
     assert failed_uncertainty["verified_retained_domain_opportunity"] is False
     assert (
-        "truth_uncertainty_missing_or_above_one_arcsec" in failed_uncertainty["eligibility_reasons"]
+        "fewer_than_four_roi_frames_with_required_truth_uncertainty_or_span"
+        in failed_uncertainty["eligibility_reasons"]
     )
+
+    # Uncertainty on off-ROI frames cannot substitute for uncertain positions
+    # on the four or more frames that establish an opportunity.
+    outside_ra, outside_dec = crop.pixel_to_world_values(1500.0, 500.0)
+    missing_inside_uncertainty = []
+    for index, row in enumerate(truth):
+        value = dict(row)
+        if index in (2, 3):
+            value.update(ra_deg=float(outside_ra), dec_deg=float(outside_dec))
+        if index not in (2, 3):
+            value["ellipse_major_3sigma_arcsec"] = None
+        missing_inside_uncertainty.append(value)
+    insufficient_qualified_frames = assess_horizons_geometry(
+        missing_inside_uncertainty, geometries, anchor_center
+    )
+    assert insufficient_qualified_frames["geometrically_inside_frames"] == 4
+    assert insufficient_qualified_frames["central_roi_truth_span_minutes"] >= 20
+    assert insufficient_qualified_frames["truth_uncertainty_qualified_roi_frames"] == 0
+    assert insufficient_qualified_frames["verified_retained_domain_opportunity"] is False
 
 
 def test_diagnostic_resource_caps_are_fixed_and_exclude_mask_or_detector_paths():
@@ -258,3 +282,107 @@ def test_resource_guards_stop_without_network_or_expanding_caps(tmp_path):
         assert str(error) == "archive_time_or_byte_cap_exhausted"
     else:
         raise AssertionError("archive byte cap was not enforced")
+
+
+def test_only_exact_zero_resource_preflight_failure_allows_one_correction_run(tmp_path):
+    primary = tmp_path / DIAGNOSTIC_DIRECTORY
+    primary.mkdir(parents=True)
+    prior = {
+        "schema_name": "phase03_retained_domain_diagnostic",
+        "schema_version": 1,
+        "plan_sha256": "1da52f3c9d27a988face36817ee20c1e8d270082a6b36773b0d7f4599ee65123",
+        "plan_containing_commit": "5d332b2a7415742b02969c872784aceacd8f5f69",
+        "accepted_code_base": "4351ee96557b9425eeaf9e98a8ff5dda2d04d4e5",
+        "status": "D3",
+        "disposition": "D3",
+        "disposition_reason": "'central_roi_margin_px'",
+        "source_census": None,
+        "selected_groups": [],
+        "stage_a": [],
+        "ordered_prospects": [],
+        "stage_b": [],
+        "products": [],
+        "truth_requests": [],
+        "no_detector_or_linker_executed": True,
+        "masks_or_difference_products_used": False,
+        "blind_benchmark_or_scoring_performed": False,
+        "failures": [
+            {
+                "stage": "diagnostic",
+                "error_code": "KeyError",
+                "message": "'central_roi_margin_px'",
+            }
+        ],
+        "resources": {
+            "logical_skybot_requests": 0,
+            "logical_horizons_requests": 0,
+            "unique_science_products": 0,
+            "new_archive_bytes": 0,
+            "truth_transport_attempts": 0,
+            "new_archive_bytes_exact": True,
+        },
+    }
+    (primary / "diagnostic.json").write_text(json.dumps(prior), "utf-8")
+    (primary / "events.jsonl").write_text(
+        json.dumps({"event": "diagnostic_finished", "disposition": "D3"}) + "\n",
+        "utf-8",
+    )
+    run_dir, linked_prior = _select_diagnostic_run_directory(tmp_path)
+    assert run_dir == tmp_path / PREFLIGHT_CORRECTION_DIRECTORY
+    assert linked_prior["zero_requests_products_and_bytes_verified"] is True
+    assert linked_prior["path"] == DIAGNOSTIC_DIRECTORY.joinpath("diagnostic.json").as_posix()
+
+    run_dir.mkdir()
+    try:
+        _select_diagnostic_run_directory(tmp_path)
+    except FileExistsError as error:
+        assert "correction_already_exists" in str(error)
+    else:
+        raise AssertionError("a second diagnostic correction was allowed")
+
+
+def test_preflight_retry_is_denied_after_any_resource_was_used(tmp_path):
+    primary = tmp_path / DIAGNOSTIC_DIRECTORY
+    primary.mkdir(parents=True)
+    prior = {
+        "schema_name": "phase03_retained_domain_diagnostic",
+        "schema_version": 1,
+        "plan_sha256": "1da52f3c9d27a988face36817ee20c1e8d270082a6b36773b0d7f4599ee65123",
+        "plan_containing_commit": "5d332b2a7415742b02969c872784aceacd8f5f69",
+        "accepted_code_base": "4351ee96557b9425eeaf9e98a8ff5dda2d04d4e5",
+        "status": "D3",
+        "disposition": "D3",
+        "disposition_reason": "'central_roi_margin_px'",
+        "source_census": None,
+        "selected_groups": [],
+        "stage_a": [],
+        "ordered_prospects": [],
+        "stage_b": [],
+        "products": [],
+        "truth_requests": [],
+        "no_detector_or_linker_executed": True,
+        "masks_or_difference_products_used": False,
+        "blind_benchmark_or_scoring_performed": False,
+        "failures": [
+            {
+                "stage": "diagnostic",
+                "error_code": "KeyError",
+                "message": "'central_roi_margin_px'",
+            }
+        ],
+        "resources": {
+            "logical_skybot_requests": 1,
+            "logical_horizons_requests": 0,
+            "unique_science_products": 0,
+            "new_archive_bytes": 0,
+            "truth_transport_attempts": 1,
+            "new_archive_bytes_exact": True,
+        },
+    }
+    (primary / "diagnostic.json").write_text(json.dumps(prior), "utf-8")
+    try:
+        _select_diagnostic_run_directory(tmp_path)
+    except FileExistsError as error:
+        assert "resources_or_nonpreflight_failure" in str(error)
+    else:
+        raise AssertionError("resource-consuming prior run was allowed to repeat")

@@ -28,6 +28,7 @@ from astropy.wcs import WCS
 from indoria.archive.http import ArchiveClient
 from indoria.archive.irsa import ScienceExposure
 from indoria.archive.observation_sets import _night, iter_ordered_windows, observation_identity
+from indoria.benchmark.config import load_config as load_benchmark_config
 from indoria.benchmark.truth import (
     HORIZONS_URL,
     SKYBOT_URL,
@@ -53,6 +54,9 @@ ACCEPTED_CODE_BASE = "4351ee96557b9425eeaf9e98a8ff5dda2d04d4e5"
 CENSUS_SHA256 = "24e528655e6742eb72c5c3a0bdc56c2c43eb8f38198c6d0e5a4d225f47744978"
 CENSUS_PLAN_SHA256 = "1ac5a2dbeed7f6b2fdd169b186c943fa1bb7d4679cad216c187e806e2aa0028a"
 DIAGNOSTIC_DIRECTORY = Path("runs/phase03/retained-domain-diagnostic")
+PREFLIGHT_CORRECTION_DIRECTORY = Path(
+    "runs/phase03/retained-domain-diagnostic-preflight-correction-01"
+)
 
 EXPECTED_GROUPS = (
     (25, (685, 10, 2, "zr", "2018-08-15")),
@@ -87,6 +91,87 @@ MAX_TRUTH_3SIGMA_ARCSEC = 1.0
 
 class DiagnosticResourceError(RuntimeError):
     """A fixed diagnostic request/product/time bound has been reached."""
+
+
+def _select_diagnostic_run_directory(root: Path) -> tuple[Path, dict | None]:
+    """Permit one new run only after the known zero-resource config-key bug.
+
+    The first attempt is immutable evidence. Any request, product, selected
+    group, or unrelated failure makes the diagnostic non-repeatable here.
+    """
+    primary = root / DIAGNOSTIC_DIRECTORY
+    if not primary.exists():
+        return primary, None
+    if primary.is_symlink():
+        raise ValueError("retained_domain_diagnostic_path_is_symlink")
+    record_path = primary / "diagnostic.json"
+    if not record_path.is_file():
+        raise FileExistsError("retained_domain_diagnostic_already_started_without_record")
+    try:
+        prior = json.loads(record_path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("retained_domain_diagnostic_prior_record_invalid") from error
+    resources = prior.get("resources", {})
+    expected_zero_fields = (
+        resources.get("logical_skybot_requests") == 0
+        and resources.get("logical_horizons_requests") == 0
+        and resources.get("unique_science_products") == 0
+        and resources.get("new_archive_bytes") == 0
+        and resources.get("truth_transport_attempts") == 0
+        and resources.get("new_archive_bytes_exact") is True
+    )
+    exact_preflight_failure = (
+        prior.get("schema_name") == "phase03_retained_domain_diagnostic"
+        and prior.get("schema_version") == 1
+        and prior.get("plan_sha256") == PLAN_SHA256
+        and prior.get("plan_containing_commit") == PLAN_COMMIT
+        and prior.get("accepted_code_base") == ACCEPTED_CODE_BASE
+        and prior.get("status") == "D3"
+        and prior.get("disposition") == "D3"
+        and prior.get("disposition_reason") == "'central_roi_margin_px'"
+        and prior.get("source_census") is None
+        and prior.get("selected_groups") == []
+        and prior.get("stage_a") == []
+        and prior.get("ordered_prospects") == []
+        and prior.get("stage_b") == []
+        and prior.get("products") == []
+        and prior.get("truth_requests") == []
+        and prior.get("no_detector_or_linker_executed") is True
+        and prior.get("masks_or_difference_products_used") is False
+        and prior.get("blind_benchmark_or_scoring_performed") is False
+        and prior.get("failures")
+        == [
+            {
+                "stage": "diagnostic",
+                "error_code": "KeyError",
+                "message": "'central_roi_margin_px'",
+            }
+        ]
+        and expected_zero_fields
+    )
+    events_path = primary / "events.jsonl"
+    if events_path.exists():
+        try:
+            events = [json.loads(line) for line in events_path.read_text("utf-8").splitlines()]
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError("retained_domain_diagnostic_prior_events_invalid") from error
+        exact_preflight_failure = exact_preflight_failure and all(
+            event.get("event") == "diagnostic_finished" and event.get("disposition") == "D3"
+            for event in events
+        )
+    correction = root / PREFLIGHT_CORRECTION_DIRECTORY
+    if not exact_preflight_failure:
+        raise FileExistsError("retained_domain_diagnostic_resources_or_nonpreflight_failure_exist")
+    if correction.exists() or correction.is_symlink():
+        raise FileExistsError("retained_domain_diagnostic_preflight_correction_already_exists")
+    prior_digest, prior_size = sha256_file(record_path)
+    return correction, {
+        "path": DIAGNOSTIC_DIRECTORY.joinpath("diagnostic.json").as_posix(),
+        "sha256": prior_digest,
+        "size_bytes": prior_size,
+        "zero_requests_products_and_bytes_verified": True,
+        "reason": "known_preflight_config_key_error_before_census_or_external_io",
+    }
 
 
 @dataclass(frozen=True)
@@ -412,13 +497,35 @@ def assess_horizons_geometry(
         if indices
         else 0.0
     )
-    ellipses = [
-        truth.get("ellipse_major_3sigma_arcsec")
-        for truth in truth_rows
-        if truth.get("ellipse_major_3sigma_arcsec") is not None
+    ellipses = [truth.get("ellipse_major_3sigma_arcsec") for truth in truth_rows]
+    valid_ellipses = []
+    for value in ellipses:
+        try:
+            parsed = float(value)
+            valid_ellipses.append(parsed if math.isfinite(parsed) and parsed >= 0 else None)
+        except (TypeError, ValueError):
+            valid_ellipses.append(None)
+    max_ellipse = max((value for value in valid_ellipses if value is not None), default=None)
+    uncertainty_qualified = [
+        inside and ellipse is not None and ellipse <= MAX_TRUTH_3SIGMA_ARCSEC
+        for inside, ellipse in zip(geometrically_inside, valid_ellipses, strict=True)
     ]
-    max_ellipse = max(ellipses, default=None)
-    uncertainty_ok = len(ellipses) >= MIN_MEMBERS and max_ellipse <= MAX_TRUTH_3SIGMA_ARCSEC
+    uncertainty_indices = [
+        index for index, qualified in enumerate(uncertainty_qualified) if qualified
+    ]
+    uncertainty_span_minutes = (
+        float(
+            (
+                science[max(uncertainty_indices)].midpoint_tai
+                - science[min(uncertainty_indices)].midpoint_tai
+            ).to_value(u.min)
+        )
+        if uncertainty_indices
+        else 0.0
+    )
+    uncertainty_ok = (
+        len(uncertainty_indices) >= MIN_MEMBERS and uncertainty_span_minutes >= MIN_SPAN_MINUTES
+    )
     reasons = []
     if sum(geometrically_inside) < MIN_MEMBERS:
         reasons.append("fewer_than_four_central_roi_frames")
@@ -427,7 +534,7 @@ def assess_horizons_geometry(
     if not MIN_SPEED_ARCSEC_PER_MIN <= speed <= MAX_SPEED_ARCSEC_PER_MIN:
         reasons.append("truth_speed_outside_frozen_range")
     if not uncertainty_ok:
-        reasons.append("truth_uncertainty_missing_or_above_one_arcsec")
+        reasons.append("fewer_than_four_roi_frames_with_required_truth_uncertainty_or_span")
     return {
         "geometrically_inside_frames": int(sum(geometrically_inside)),
         "geometrically_inside_by_exposure": geometrically_inside,
@@ -436,6 +543,9 @@ def assess_horizons_geometry(
         "truth_speed_arcsec_min": speed,
         "truth_uncertainty_3sigma_count": len(ellipses),
         "truth_uncertainty_3sigma_major_max_arcsec": max_ellipse,
+        "truth_uncertainty_qualified_roi_frames": len(uncertainty_indices),
+        "truth_uncertainty_qualified_roi_span_minutes": uncertainty_span_minutes,
+        "truth_uncertainty_qualified_by_exposure": uncertainty_qualified,
         "truth_uncertainty_criterion_pass": bool(uncertainty_ok),
         "eligibility_reasons": reasons,
         "verified_retained_domain_opportunity": not reasons,
@@ -487,6 +597,7 @@ class _DiagnosticRun:
         *,
         archive_transport=None,
         truth_transport=None,
+        prior_preflight_attempt: dict | None = None,
     ):
         self.root = root.resolve()
         self.run_dir = run_dir
@@ -515,6 +626,7 @@ class _DiagnosticRun:
             "started_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "finished_at_utc": None,
             "source_census": None,
+            "prior_zero_resource_preflight_attempt": prior_preflight_attempt,
             "selected_groups": [],
             "stage_a": [],
             "ordered_prospects": [],
@@ -835,7 +947,7 @@ def run_retained_domain_diagnostic(
     """Run the single authorized eight-group diagnostic and persist every stage."""
     root = root.resolve()
     census_path = census_path.resolve(strict=True)
-    run_dir = root / DIAGNOSTIC_DIRECTORY
+    run_dir, prior_preflight = _select_diagnostic_run_directory(root)
     run_dir.mkdir(parents=True, exist_ok=False)
     run = _DiagnosticRun(
         root,
@@ -843,6 +955,7 @@ def run_retained_domain_diagnostic(
         census_path,
         archive_transport=archive_transport,
         truth_transport=truth_transport,
+        prior_preflight_attempt=prior_preflight,
     )
     record = run.record
     try:
@@ -882,9 +995,12 @@ def run_retained_domain_diagnostic(
         rows = census["rows"]
         phase00 = load_phase00_config(root / "configs/phase00.toml", root)
         phase02 = load_phase02_config(root / "configs/phase02/detect-link.toml", root)
+        phase03 = load_benchmark_config(root / "configs/phase03/benchmark.toml", root)
         if (
-            int(phase02.values["preparation"]["roi_pixels"]) != ROI_PIXELS
-            or int(phase02.values["preparation"]["central_roi_margin_px"]) != ROI_MARGIN_PIXELS
+            sha256_file(root / phase03.raw["engine"]["config_path"])[0]
+            != phase03.raw["engine"]["config_sha256"]
+            or int(phase02.values["preparation"]["roi_pixels"]) != ROI_PIXELS
+            or int(phase03.raw["selection"]["central_roi_margin_px"]) != ROI_MARGIN_PIXELS
             or int(phase02.values["linking"]["min_members"]) != MIN_MEMBERS
             or float(phase02.values["linking"]["min_span_minutes"]) != MIN_SPAN_MINUTES
             or float(phase02.values["linking"]["min_speed_arcsec_min"]) != MIN_SPEED_ARCSEC_PER_MIN
@@ -911,6 +1027,7 @@ def run_retained_domain_diagnostic(
                 "environment": environment,
                 "phase00_config_sha256": sha256_file(root / "configs/phase00.toml")[0],
                 "phase02_engine_config_sha256": phase02.normalized_sha256,
+                "phase03_benchmark_config_sha256": phase03.sha256,
                 "selection_policy": {
                     "group_order": "frozen retained-census ascending rank, exact group tuple",
                     "per_group_windows": 1,
