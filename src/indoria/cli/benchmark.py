@@ -103,6 +103,15 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             archive_transport=archive_transport,
             truth_transport=truth_transport,
         )
+    if args.benchmark_command == "retained-diagnostic-retry":
+        from indoria.benchmark.retained_diagnostic import run_skybot_204_retry
+
+        return run_skybot_204_retry(
+            root,
+            _root_path(root, args.census) if not args.census.is_absolute() else args.census,
+            archive_transport=archive_transport,
+            truth_transport=truth_transport,
+        )
     if args.benchmark_command == "export":
         return _export_existing(root, args.freeze, args.case_id, args.output)
     if args.benchmark_command == "run":

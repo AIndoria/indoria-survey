@@ -117,7 +117,7 @@ class TruthClient:
     def close(self):
         self.client.close()
 
-    def get(self, url: str, params: list[tuple[str, str]]) -> tuple[Path, dict]:
+    def get(self, url: str, params: list[tuple[str, str]]) -> tuple[Path | None, dict]:
         parsed = urlparse(url)
         if (
             parsed.scheme != "https"
@@ -140,38 +140,86 @@ class TruthClient:
                     cache_path.resolve(strict=True).relative_to(self.root)
                     saved = json.loads(cache_path.read_text("utf-8"))
                     request_params_json = [list(pair) for pair in params]
+                    common = {
+                        "schema_name",
+                        "schema_version",
+                        "request_key",
+                        "request_url",
+                        "request_params",
+                        "response_path",
+                        "response_sha256",
+                        "response_size_bytes",
+                        "evidence",
+                    }
+                    empty_204_fields = {"response_semantics", "response_status"}
                     if (
                         not isinstance(saved, dict)
+                        or saved.get("schema_name") != "phase03_truth_request_cache"
+                        or saved.get("schema_version") not in (1, 2)
                         or set(saved)
-                        != {
-                            "schema_name",
-                            "schema_version",
-                            "request_key",
-                            "request_url",
-                            "request_params",
-                            "response_path",
-                            "response_sha256",
-                            "response_size_bytes",
-                            "evidence",
-                        }
-                        or saved["schema_name"] != "phase03_truth_request_cache"
-                        or saved["schema_version"] != 1
+                        != (
+                            common
+                            if saved.get("schema_version") == 1
+                            else common | empty_204_fields
+                        )
                         or saved["request_key"] != request_key
                         or saved["request_url"] != url
                         or saved["request_params"] != request_params_json
                     ):
                         raise ValueError
-                    unresolved_response_path = self.root / saved["response_path"]
-                    if unresolved_response_path.is_symlink():
-                        raise ValueError
-                    response_path = unresolved_response_path.resolve(strict=True)
-                    response_path.relative_to(self.root)
-                    if sha256_file(response_path) != (
-                        saved["response_sha256"],
-                        saved["response_size_bytes"],
+                    if (
+                        saved["schema_version"] == 2
+                        and saved["response_semantics"] == "complete_empty_http_204"
                     ):
-                        raise ValueError
-                    cached = (response_path, saved["evidence"])
+                        empty_evidence = saved["evidence"]
+                        attempts = (
+                            empty_evidence.get("attempts", [])
+                            if isinstance(empty_evidence, dict)
+                            else []
+                        )
+                        if (
+                            url != "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
+                            or saved["response_status"] != 204
+                            or saved["response_path"] is not None
+                            or saved["response_sha256"] is not None
+                            or saved["response_size_bytes"] != 0
+                            or not isinstance(empty_evidence, dict)
+                            or empty_evidence.get("response_semantics") != "complete_empty_http_204"
+                            or empty_evidence.get("status") != "complete_empty_http_204"
+                            or empty_evidence.get("http_status") != 204
+                            or empty_evidence.get("response_size_bytes") != 0
+                            or empty_evidence.get("response_body_present") is not False
+                            or empty_evidence.get("response_path") is not None
+                            or empty_evidence.get("response_sha256") is not None
+                            or empty_evidence.get("request_key") != request_key
+                            or empty_evidence.get("request_url") != url
+                            or empty_evidence.get("request_params") != request_params_json
+                            or not isinstance(empty_evidence.get("response_headers"), dict)
+                            or len(attempts) != 1
+                            or not isinstance(attempts[0], dict)
+                            or attempts[0].get("status") != 204
+                            or attempts[0].get("bytes") != 0
+                            or attempts[0].get("headers") != empty_evidence.get("response_headers")
+                        ):
+                            raise ValueError
+                        cached = (None, saved["evidence"])
+                    else:
+                        if (
+                            saved["schema_version"] == 2
+                            and saved["response_semantics"] != "complete_nonempty"
+                        ):
+                            raise ValueError
+                        unresolved_response_path = self.root / saved["response_path"]
+                        if unresolved_response_path.is_symlink():
+                            raise ValueError
+                        response_path = unresolved_response_path.resolve(strict=True)
+                        response_path.relative_to(self.root)
+                        if sha256_file(response_path) != (
+                            saved["response_sha256"],
+                            saved["response_size_bytes"],
+                        ):
+                            raise ValueError
+                        cached = (response_path, saved["evidence"])
                 except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
                     raise TruthRequestError("truth_request_cache_integrity_failure") from error
             if cached is not None:
@@ -181,11 +229,12 @@ class TruthClient:
             rec = {**original, "cache_hit": True, "request_key": request_key}
             self.evidence.append(
                 {
+                    **rec,
                     "request_url": url,
                     "request_params": params,
                     "request_key": request_key,
-                    "response_sha256": rec["sha256"],
-                    "status": "request_cache_hit",
+                    "attempts": [],
+                    "status": rec.get("response_semantics", "complete_nonempty"),
                 }
             )
             return path, rec
@@ -229,9 +278,7 @@ class TruthClient:
                             "elapsed_seconds": time.monotonic() - t0,
                             "url": str(response.url),
                             "headers": {
-                                "content-type": response.headers.get("content-type"),
-                                "date": response.headers.get("date"),
-                                "retry-after": response.headers.get("retry-after"),
+                                str(key).lower(): value for key, value in response.headers.items()
                             },
                         }
                     )
@@ -245,6 +292,74 @@ class TruthClient:
                             }
                         )
                         raise TruthRequestError("truth_truncated_response")
+                    if status == 204:
+                        if url != "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php":
+                            self.evidence.append(
+                                {
+                                    "request_url": url,
+                                    "request_params": params,
+                                    "attempts": attempts,
+                                    "status": "http_204",
+                                }
+                            )
+                            raise TruthRequestError("truth_http_204")
+                        if data:
+                            self.evidence.append(
+                                {
+                                    "request_url": url,
+                                    "request_params": params,
+                                    "attempts": attempts,
+                                    "status": "invalid_skybot_204_body",
+                                }
+                            )
+                            raise TruthRequestError("truth_skybot_204_nonempty_body")
+                        headers = attempts[-1]["headers"]
+                        rec = {
+                            "response_semantics": "complete_empty_http_204",
+                            "status": "complete_empty_http_204",
+                            "http_status": 204,
+                            "response_headers": headers,
+                            "response_body_present": False,
+                            "response_size_bytes": 0,
+                            "response_path": None,
+                            "response_sha256": None,
+                            "retrieved_at_utc": datetime.now(UTC)
+                            .isoformat()
+                            .replace("+00:00", "Z"),
+                            "request_url": url,
+                            "request_params": params,
+                            "request_key": request_key,
+                            "attempts": attempts,
+                            "logical_request_index": self.request_count,
+                            "client_elapsed_seconds": time.monotonic() - self.started_at,
+                            "cache_hit": False,
+                            "interpretation": "SkyBoT 204 means zero objects resolved/found in the requested FoV and epoch",
+                            "interpretation_source": "https://ssp.imcce.fr/webservices/skybot/release_notes/",
+                        }
+                        cache_path = (
+                            self.root
+                            / "data/derived/phase03/truth/requests"
+                            / f"{request_key}.json"
+                        )
+                        atomic_json(
+                            cache_path,
+                            {
+                                "schema_name": "phase03_truth_request_cache",
+                                "schema_version": 2,
+                                "request_key": request_key,
+                                "request_url": url,
+                                "request_params": params,
+                                "response_path": None,
+                                "response_sha256": None,
+                                "response_size_bytes": 0,
+                                "response_semantics": "complete_empty_http_204",
+                                "response_status": 204,
+                                "evidence": rec,
+                            },
+                        )
+                        self.request_cache[request_key] = (None, rec)
+                        self.evidence.append(rec)
+                        return None, rec
                     if status in _RETRY_STATUS:
                         if n == self.attempts_per_request:
                             self.evidence.append(
@@ -300,6 +415,10 @@ class TruthClient:
                         temp, self.root / "data/derived/phase03/truth", digest, "response"
                     )
                     rec = {
+                        "response_semantics": "complete_nonempty",
+                        "http_status": 200,
+                        "response_headers": attempts[-1]["headers"],
+                        "response_body_present": True,
                         "sha256": digest,
                         "size_bytes": len(body),
                         "path": path.relative_to(self.root).as_posix(),
@@ -319,13 +438,15 @@ class TruthClient:
                         cache_path,
                         {
                             "schema_name": "phase03_truth_request_cache",
-                            "schema_version": 1,
+                            "schema_version": 2,
                             "request_key": request_key,
                             "request_url": url,
                             "request_params": params,
                             "response_path": rec["path"],
                             "response_sha256": digest,
                             "response_size_bytes": len(body),
+                            "response_semantics": "complete_nonempty",
+                            "response_status": 200,
                             "evidence": rec,
                         },
                     )

@@ -77,6 +77,8 @@ def _parser() -> argparse.ArgumentParser:
     curate.add_argument("--offline", action="store_true")
     retained_diagnostic = benchmark_sub.add_parser("retained-diagnostic")
     retained_diagnostic.add_argument("--census", type=Path, required=True)
+    retained_retry = benchmark_sub.add_parser("retained-diagnostic-retry")
+    retained_retry.add_argument("--census", type=Path, required=True)
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)

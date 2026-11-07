@@ -19,6 +19,12 @@ from indoria.benchmark.retained_diagnostic import (
     MAX_UNIQUE_SCIENCE_PRODUCTS,
     MIN_REQUEST_INTERVAL_SECONDS,
     PREFLIGHT_CORRECTION_DIRECTORY,
+    RETRY_GROUPS,
+    RETRY_MAX_ACTIVE_SECONDS,
+    RETRY_MAX_ARCHIVE_BYTES,
+    RETRY_MAX_HORIZONS_REQUESTS,
+    RETRY_MAX_NEW_PRODUCTS,
+    RETRY_MAX_SKYBOT_REQUESTS,
     ROI_MARGIN_PIXELS,
     ROI_PIXELS,
     DiagnosticResourceError,
@@ -219,6 +225,25 @@ def test_diagnostic_resource_caps_are_fixed_and_exclude_mask_or_detector_paths()
     source = Path(retained_diagnostic.__file__).read_text("utf-8")
     assert 'product_url_for("mask")' not in source
     assert "run_detect_link" not in source
+
+
+def test_skybot_204_retry_scope_and_fresh_resource_bounds_are_exact(tmp_path):
+    assert RETRY_GROUPS == (
+        (25, (685, 10, 2, "zr", "2018-08-15")),
+        (45, (729, 10, 2, "zr", "2018-11-15")),
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    retry = _DiagnosticRun(tmp_path, run_dir, tmp_path / "census.json", mode="retry")
+    assert retry.max_skybot_requests == RETRY_MAX_SKYBOT_REQUESTS == 2
+    assert retry.max_horizons_requests == RETRY_MAX_HORIZONS_REQUESTS == 20
+    assert retry.max_transfer_bytes == RETRY_MAX_ARCHIVE_BYTES == 128 * 1024**2
+    assert retry.max_active_seconds == RETRY_MAX_ACTIVE_SECONDS == 20 * 60
+    assert (
+        retry.record["resources"]["limits"]["newly_transferred_science_products"]
+        == RETRY_MAX_NEW_PRODUCTS
+        == 2
+    )
 
 
 def test_ordered_prospect_cap_and_disposition_rules_are_explicit():

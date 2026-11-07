@@ -1139,7 +1139,14 @@ def curate_benchmark(
                     SKYBOT_URL,
                     skybot_params(median_epoch, float(center_ra), float(center_dec), cone_radius),
                 )
-                sky_rows = parse_skybot(path.read_bytes())
+                if sky_evidence.get("response_semantics") == "complete_empty_http_204":
+                    # SkyBoT documents 204 as an authoritative empty FoV result.
+                    # No response file exists for this zero-byte status.
+                    sky_rows = []
+                else:
+                    if path is None:
+                        raise ValueError("skybot_nonempty_response_artifact_missing")
+                    sky_rows = parse_skybot(path.read_bytes())
                 sky_objects = sky_rows[
                     : config.raw["selection"]["max_numbered_asteroids_per_window"]
                 ]
@@ -1152,6 +1159,7 @@ def curate_benchmark(
                 }
                 record["skybot"] = {
                     "request": sky_evidence,
+                    "response_semantics": sky_evidence.get("response_semantics"),
                     "numbered_asteroid_count": len(sky_rows),
                     "considered_numbers": [x["number"] for x in sky_objects],
                 }

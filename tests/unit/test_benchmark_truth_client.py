@@ -1,6 +1,10 @@
-import httpx
+import json
 
-from indoria.benchmark.truth_client import TruthClient
+import httpx
+import pytest
+
+from indoria.benchmark.truth import SKYBOT_URL, parse_skybot
+from indoria.benchmark.truth_client import TruthClient, TruthRequestError
 
 URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 
@@ -51,4 +55,111 @@ def test_truth_client_request_cache_key_includes_all_parameters(tmp_path):
     assert first_path != second_path
     assert client.request_count == 2
     assert len(sent) == 2
+    client.close()
+
+
+def test_skybot_http_204_is_persisted_authoritative_empty_and_replays_without_artifact(tmp_path):
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(204, headers={"x-skybot-state": "empty"}, request=request)
+
+    params = [("TIME", "2018-08-15T04:33:27.065Z"), ("RA", "123.0")]
+    first = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
+    path, evidence = first.get(SKYBOT_URL, params)
+    assert path is None
+    assert evidence["response_semantics"] == "complete_empty_http_204"
+    assert evidence["http_status"] == 204
+    assert evidence["response_size_bytes"] == 0
+    assert evidence["response_body_present"] is False
+    assert evidence["response_headers"]["x-skybot-state"] == "empty"
+    assert "sha256" not in evidence and "path" not in evidence
+    from indoria.benchmark.retained_diagnostic import _truth_source_record
+
+    response_record = _truth_source_record(path, evidence, tmp_path, "skybot")
+    assert response_record["artifact_created"] is False
+    assert "sha256" not in response_record and "path" not in response_record
+    cache_path = (
+        tmp_path / "data/derived/phase03/truth/requests" / f"{evidence['request_key']}.json"
+    )
+    cache = json.loads(cache_path.read_text("utf-8"))
+    assert cache["response_path"] is None
+    assert cache["response_sha256"] is None
+    assert cache["response_size_bytes"] == 0
+    assert not list((tmp_path / "data/derived/phase03/truth").glob("*.response"))
+    first.close()
+
+    def forbidden(_request):
+        raise AssertionError("persisted 204 replay attempted network access")
+
+    replay = TruthClient(tmp_path, transport=httpx.MockTransport(forbidden))
+    replay_path, replay_evidence = replay.get(SKYBOT_URL, params)
+    assert replay_path is None
+    assert replay_evidence["cache_hit"] is True
+    assert replay_evidence["response_semantics"] == "complete_empty_http_204"
+    assert replay.evidence[-1]["status"] == "complete_empty_http_204"
+    assert len(sent) == 1
+    replay.close()
+
+
+def test_skybot_http_200_json_is_a_parseable_nonempty_response(tmp_path):
+    body = json.dumps(
+        [
+            {
+                "Num": "123",
+                "Name": "Example",
+                "RA (deg)": "12.5",
+                "DEC (deg)": "-4.0",
+                "Class": "MBA",
+                "Err (arcsec)": "0.1",
+            }
+        ]
+    ).encode()
+
+    def handler(request):
+        return httpx.Response(
+            200, content=body, headers={"x-skybot-state": "populated"}, request=request
+        )
+
+    client = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
+    path, evidence = client.get(SKYBOT_URL, [("RESPONSEFORMAT", "json")])
+    assert path is not None
+    assert evidence["response_semantics"] == "complete_nonempty"
+    assert parse_skybot(path.read_bytes())[0]["number"] == 123
+    assert evidence["response_headers"]["x-skybot-state"] == "populated"
+    client.close()
+
+
+def test_retryable_server_status_retries_under_existing_policy(tmp_path):
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx.Response(503, content=b"busy", request=request)
+        return httpx.Response(200, content=b'{"result":"ok"}', request=request)
+
+    client = TruthClient(
+        tmp_path,
+        attempts_per_request=3,
+        transport=httpx.MockTransport(handler),
+    )
+    path, evidence = client.get(URL, [("COMMAND", "12345")])
+    assert path is not None
+    assert len(sent) == 2
+    assert [attempt["status"] for attempt in evidence["attempts"]] == [503, 200]
+    client.close()
+
+
+def test_horizons_http_204_remains_non_success(tmp_path):
+    def handler(request):
+        return httpx.Response(204, request=request)
+
+    client = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
+    with pytest.raises(TruthRequestError, match="truth_http_204"):
+        client.get(URL, [("COMMAND", "12345")])
+    assert client.evidence[-1]["status"] == "http_204"
+    assert client.evidence[-1]["attempts"][0]["bytes"] == 0
+    assert not list((tmp_path / "data/derived/phase03/truth").glob("*.response"))
     client.close()
