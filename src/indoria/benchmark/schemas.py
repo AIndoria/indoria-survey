@@ -359,7 +359,10 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         ):
             raise ValueError("truth observer or eligibility evidence is incomplete")
         if value["observer_metadata"].get("synthetic") is not True:
-            from indoria.benchmark.truth import MPC_OBSCODES_URL
+            from indoria.benchmark.truth import (
+                MPC_OBSCODES_DOCUMENTATION_URL,
+                MPC_OBSCODES_URL,
+            )
 
             observer = value["observer_metadata"]
             source = observer.get("authoritative_source")
@@ -370,9 +373,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 or not isinstance(sidecar, dict)
                 or not isinstance(artifact, dict)
                 or sidecar.get("source_uri") != MPC_OBSCODES_URL
+                or sidecar.get("source_documentation_uri") != MPC_OBSCODES_DOCUMENTATION_URL
+                or sidecar.get("request_method") != "GET"
+                or sidecar.get("request_body") != {"obscode": "I41"}
+                or sidecar.get("response_status") != 200
                 or sidecar.get("response_url") != MPC_OBSCODES_URL
+                or sidecar.get("media_type") != "application/json"
                 or sidecar.get("sha256") != source.get("source_sha256")
                 or sidecar.get("size_bytes") != source.get("source_size_bytes")
+                or not isinstance(sidecar.get("response_headers"), dict)
                 or artifact.get("sha256") != source.get("source_sha256")
                 or artifact.get("size_bytes") != source.get("source_size_bytes")
                 or artifact.get("kind") != "i41_observatory_code_source"

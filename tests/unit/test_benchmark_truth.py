@@ -4,7 +4,47 @@ from datetime import UTC, datetime
 
 import pytest
 
-from indoria.benchmark.truth import parse_skybot, skybot_params
+from indoria.benchmark.truth import (
+    MPC_OBSCODES_DOCUMENTATION_URL,
+    MPC_OBSCODES_URL,
+    parse_skybot,
+    skybot_params,
+)
+
+
+def _i41_source_fixture() -> tuple[bytes, dict]:
+    source_bytes = json.dumps(
+        {
+            "obscode": "I41",
+            "longitude": "243.14022",
+            "rhocosphi": "0.836322",
+            "rhosinphi": "0.546875",
+            "name": "Palomar Mountain--ZTF",
+            "updated_at": "Thu, 29 Oct 2026 17:20:08 GMT",
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    evidence = {
+        "schema_name": "phase03_authoritative_observatory_source",
+        "schema_version": 1,
+        "source_uri": MPC_OBSCODES_URL,
+        "source_documentation_uri": MPC_OBSCODES_DOCUMENTATION_URL,
+        "request_method": "GET",
+        "request_body": {"obscode": "I41"},
+        "request_started_at_utc": "2026-11-06T00:00:00Z",
+        "retrieved_at_utc": "2026-11-06T00:00:01Z",
+        "response_url": MPC_OBSCODES_URL,
+        "response_status": 200,
+        "response_headers": {
+            "content-type": "application/json",
+            "content-length": str(len(source_bytes)),
+        },
+        "media_type": "application/json",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "size_bytes": len(source_bytes),
+    }
+    return source_bytes, evidence
 
 
 def test_skybot_standard_utc_scs_and_i41_parameters():
@@ -73,19 +113,9 @@ def test_horizons_requests_exact_utc_instants_and_i41_site():
 
 
 def test_horizons_site_echo_must_match_i41_coordinates():
-    from indoria.benchmark.truth import MPC_OBSCODES_URL, verify_horizons_observer
+    from indoria.benchmark.truth import verify_horizons_observer
 
-    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
-    source_evidence = {
-        "schema_name": "phase03_authoritative_observatory_source",
-        "schema_version": 1,
-        "source_uri": MPC_OBSCODES_URL,
-        "retrieved_at_utc": "2026-11-06T00:00:00Z",
-        "response_url": MPC_OBSCODES_URL,
-        "media_type": "text/plain",
-        "sha256": hashlib.sha256(source_bytes).hexdigest(),
-        "size_bytes": len(source_bytes),
-    }
+    source_bytes, source_evidence = _i41_source_fixture()
 
     body = json.dumps(
         {
@@ -114,24 +144,14 @@ def test_horizons_site_echo_must_match_i41_coordinates():
 
 
 def test_horizons_site_verification_requires_hash_checked_source_bytes():
-    from indoria.benchmark.truth import MPC_OBSCODES_URL, verify_horizons_observer
+    from indoria.benchmark.truth import verify_horizons_observer
 
     body = json.dumps(
         {
             "result": "Center-site name: Palomar Mountain--ZTF\nCenter geodetic : 243.1402, 33.3572755, 1.66552 {E-lon(deg),Lat(deg),Alt(km)}"
         }
     ).encode()
-    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
-    evidence = {
-        "schema_name": "phase03_authoritative_observatory_source",
-        "schema_version": 1,
-        "source_uri": MPC_OBSCODES_URL,
-        "retrieved_at_utc": "2026-11-06T00:00:00Z",
-        "response_url": MPC_OBSCODES_URL,
-        "media_type": "text/plain",
-        "sha256": hashlib.sha256(source_bytes).hexdigest(),
-        "size_bytes": len(source_bytes),
-    }
+    source_bytes, evidence = _i41_source_fixture()
     with pytest.raises(TypeError):
         verify_horizons_observer(body)
     tampered = {**evidence, "sha256": "0" * 64}
@@ -143,22 +163,11 @@ def test_persisted_i41_provenance_rechecks_source_and_horizons_bytes(tmp_path):
     from indoria.benchmark.truth import (
         HORIZONS_URL,
         MPC_OBSCODES_PATH,
-        MPC_OBSCODES_URL,
         verify_horizons_observer,
         verify_i41_truth_provenance,
     )
 
-    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
-    evidence = {
-        "schema_name": "phase03_authoritative_observatory_source",
-        "schema_version": 1,
-        "source_uri": MPC_OBSCODES_URL,
-        "retrieved_at_utc": "2026-11-06T00:00:00Z",
-        "response_url": MPC_OBSCODES_URL,
-        "media_type": "text/plain",
-        "sha256": hashlib.sha256(source_bytes).hexdigest(),
-        "size_bytes": len(source_bytes),
-    }
+    source_bytes, evidence = _i41_source_fixture()
     source_path = tmp_path / MPC_OBSCODES_PATH
     source_path.parent.mkdir(parents=True)
     source_path.write_bytes(source_bytes)
@@ -288,24 +297,28 @@ def test_horizons_tlist_and_parser_preserve_leap_second_instants():
 
 
 def test_i41_source_snapshot_requires_exact_record_and_identity():
-    import hashlib
+    from indoria.benchmark.truth import parse_i41_observatory_source
 
-    from indoria.benchmark.truth import MPC_OBSCODES_URL, parse_i41_observatory_source
-
-    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
-    evidence = {
-        "schema_name": "phase03_authoritative_observatory_source",
-        "schema_version": 1,
-        "source_uri": MPC_OBSCODES_URL,
-        "retrieved_at_utc": "2026-11-06T00:00:00Z",
-        "response_url": MPC_OBSCODES_URL,
-        "media_type": "text/plain",
-        "sha256": hashlib.sha256(source_bytes).hexdigest(),
-        "size_bytes": len(source_bytes),
-    }
+    source_bytes, evidence = _i41_source_fixture()
     record = parse_i41_observatory_source(source_bytes, evidence)
     assert record["record"]["longitude_east_deg"] == 243.14022
     assert record["record"]["rho_cos_phi"] == 0.836322
+    assert record["source_evidence"]["source_sha256"] == hashlib.sha256(source_bytes).hexdigest()
+    bad_request = {**evidence, "request_body": {"obscode": "000"}}
+    with pytest.raises(ValueError, match="source identity"):
+        parse_i41_observatory_source(source_bytes, bad_request)
+    bad_source = source_bytes.replace(b'"obscode":"I41"', b'"obscode":"000"')
+    bad_source_evidence = {
+        **evidence,
+        "sha256": hashlib.sha256(bad_source).hexdigest(),
+        "size_bytes": len(bad_source),
+        "response_headers": {
+            **evidence["response_headers"],
+            "content-length": str(len(bad_source)),
+        },
+    }
+    with pytest.raises(ValueError, match="source record"):
+        parse_i41_observatory_source(bad_source, bad_source_evidence)
     with pytest.raises(ValueError, match="source evidence is missing"):
         parse_i41_observatory_source(source_bytes, None)
 

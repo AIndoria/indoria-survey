@@ -16,8 +16,9 @@ from astropy.time import Time
 
 SKYBOT_URL = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 HORIZONS_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
-MPC_OBSCODES_URL = "https://vo.imcce.fr/webservices/data/displayIAUObsCodes.php"
-MPC_OBSCODES_PATH = Path("data/reference/mpc-observatory-codes.txt")
+MPC_OBSCODES_URL = "https://data.minorplanetcenter.net/api/obscodes"
+MPC_OBSCODES_DOCUMENTATION_URL = "https://docs.minorplanetcenter.net/mpc-ops-docs/apis/obscodes/"
+MPC_OBSCODES_PATH = Path("data/reference/mpc-observatory-codes.json")
 MPC_OBSCODES_EVIDENCE_PATH = Path("data/reference/mpc-observatory-codes.evidence.json")
 I41_ORIGINAL_CONSTANTS = {
     "longitude_east_deg": 243.14022,
@@ -314,60 +315,84 @@ def verify_horizons_observer(
 
 
 def parse_i41_observatory_source(source_bytes: bytes, source_evidence: dict) -> dict:
-    """Validate byte-identified MPC ObsCodes evidence and extract the I41 row."""
+    """Validate byte-identified MPC API evidence and extract the I41 record."""
     required = {
         "schema_name",
         "schema_version",
         "source_uri",
+        "source_documentation_uri",
+        "request_method",
+        "request_body",
+        "request_started_at_utc",
         "retrieved_at_utc",
         "response_url",
+        "response_status",
+        "response_headers",
         "media_type",
         "sha256",
         "size_bytes",
     }
     if not isinstance(source_evidence, dict) or set(source_evidence) != required:
         raise ValueError("authoritative I41 source evidence is missing or malformed")
+    response_headers = source_evidence["response_headers"]
+    content_type = (
+        response_headers.get("content-type") if isinstance(response_headers, dict) else None
+    )
     if (
         source_evidence["schema_name"] != "phase03_authoritative_observatory_source"
         or source_evidence["schema_version"] != 1
         or source_evidence["source_uri"] != MPC_OBSCODES_URL
+        or source_evidence["source_documentation_uri"] != MPC_OBSCODES_DOCUMENTATION_URL
+        or source_evidence["request_method"] != "GET"
+        or source_evidence["request_body"] != {"obscode": "I41"}
+        or type(source_evidence["response_status"]) is not int
+        or source_evidence["response_status"] != 200
         or source_evidence["response_url"] != MPC_OBSCODES_URL
-        or source_evidence["media_type"] not in {"text/plain", "text/html"}
+        or source_evidence["media_type"] != "application/json"
+        or not isinstance(content_type, str)
+        or content_type.split(";", 1)[0].strip().lower() != "application/json"
         or type(source_evidence["size_bytes"]) is not int
         or source_evidence["size_bytes"] != len(source_bytes)
         or source_evidence["sha256"] != hashlib.sha256(source_bytes).hexdigest()
     ):
         raise ValueError("authoritative I41 source identity or digest mismatch")
-    retrieved_at = source_evidence["retrieved_at_utc"]
-    if not isinstance(retrieved_at, str) or not retrieved_at.endswith("Z"):
-        raise ValueError("authoritative I41 source retrieval timestamp is invalid")
+    content_length = response_headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) != len(source_bytes):
+                raise ValueError("authoritative I41 source response length mismatch")
+        except (TypeError, ValueError) as error:
+            raise ValueError("authoritative I41 source response length mismatch") from error
     try:
-        retrieved_time = datetime.fromisoformat(retrieved_at)
-    except ValueError as error:
-        raise ValueError("authoritative I41 source retrieval timestamp is invalid") from error
-    if retrieved_time.utcoffset() is None or retrieved_time.utcoffset().total_seconds() != 0:
-        raise ValueError("authoritative I41 source retrieval timestamp is not UTC")
-    try:
-        text = source_bytes.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("authoritative I41 source is not UTF-8") from error
-    matching = []
-    for line in text.splitlines():
-        fields = line.split()
-        if fields and fields[0] == "I41":
-            matching.append(fields)
-    if len(matching) != 1 or len(matching[0]) < 7:
+        timestamps = []
+        for key in ("request_started_at_utc", "retrieved_at_utc"):
+            value = source_evidence[key]
+            if not isinstance(value, str) or not value.endswith("Z"):
+                raise ValueError
+            parsed = datetime.fromisoformat(value)
+            if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
+                raise ValueError
+            timestamps.append(parsed)
+        if timestamps[0] > timestamps[1]:
+            raise ValueError
+        source_record = json.loads(source_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("authoritative I41 source evidence or JSON is invalid") from error
+    if not isinstance(source_record, dict) or source_record.get("obscode") != "I41":
         raise ValueError("authoritative I41 source record is missing or ambiguous")
-    fields = matching[0]
     try:
-        lon_deg, lon_min, lon_sec = int(fields[1]), int(fields[2]), float(fields[3])
-        rho_cos, rho_sin = float(fields[4]), float(fields[5])
-    except (TypeError, ValueError) as error:
+        longitude = float(source_record["longitude"])
+        rho_cos = float(source_record["rhocosphi"])
+        rho_sin = float(source_record["rhosinphi"])
+        name = source_record["name"]
+    except (KeyError, TypeError, ValueError) as error:
         raise ValueError("authoritative I41 source record is malformed") from error
-    if not (0 <= lon_deg < 360 and 0 <= lon_min < 60 and 0 <= lon_sec < 60):
+    if (
+        not all(math.isfinite(value) for value in (longitude, rho_cos, rho_sin))
+        or not 0 <= longitude < 360
+        or not isinstance(name, str)
+    ):
         raise ValueError("authoritative I41 longitude is invalid")
-    longitude = lon_deg + lon_min / 60 + lon_sec / 3600
-    name = " ".join(fields[6:])
     if name != "Palomar Mountain--ZTF":
         raise ValueError("authoritative I41 source site name mismatch")
     if (
@@ -376,6 +401,9 @@ def parse_i41_observatory_source(source_bytes: bytes, source_evidence: dict) -> 
         or abs(rho_sin - I41_ORIGINAL_CONSTANTS["rho_sin_phi"]) > 5e-7
     ):
         raise ValueError("authoritative I41 source differs from frozen source constants")
+    longitude_degrees = int(longitude)
+    longitude_minutes = int((longitude - longitude_degrees) * 60)
+    longitude_seconds = (longitude - longitude_degrees) * 3600 - longitude_minutes * 60
     return {
         "name": name,
         "longitude_east_deg": longitude,
@@ -383,11 +411,13 @@ def parse_i41_observatory_source(source_bytes: bytes, source_evidence: dict) -> 
         "rho_sin_phi": rho_sin,
         "record": {
             "code": "I41",
-            "longitude_dms": [lon_deg, lon_min, lon_sec],
+            "longitude_dms": [longitude_degrees, longitude_minutes, longitude_seconds],
             "longitude_east_deg": longitude,
+            "longitude_source_degrees_east": source_record["longitude"],
             "rho_cos_phi": rho_cos,
             "rho_sin_phi": rho_sin,
             "name": name,
+            "updated_at": source_record.get("updated_at"),
         },
         "source_evidence": {
             **source_evidence,

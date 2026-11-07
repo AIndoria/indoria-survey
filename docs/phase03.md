@@ -14,14 +14,16 @@ acquires bounded public ZTF calibrated science and matching-mask products, and
 uses SkyBoT only to enumerate numbered asteroid identities. Horizons resolves
 topocentric ICRF predictions from the exact I41 observer at the selected
 exposure times. Before any archive or truth request, the curator requires a
-locally saved IAU observatory-code text snapshot at
-`data/reference/mpc-observatory-codes.txt` and its evidence sidecar at
-`data/reference/mpc-observatory-codes.evidence.json`. It checks the source URL,
-response URL, retrieval timestamp, media type, SHA-256 and byte count; parses
-the exact I41 MPC row; derives WGS84 coordinates from the original longitude
-and `rho` constants; and compares those coordinates with Horizons' exact site
-echo and recorded tolerances. Missing evidence blocks curation. The snapshot
-and sidecar are ignored local evidence, not committed source files. Curated
+locally saved MPC Observatory Codes API JSON response at
+`data/reference/mpc-observatory-codes.json` and its evidence sidecar at
+`data/reference/mpc-observatory-codes.evidence.json`. The bounded source lookup
+uses the MPC-documented single-code API request and retains its method, body,
+source documentation URI, response URL/status/headers, retrieval time, SHA-256
+and byte count. It validates the I41 record; derives WGS84 coordinates from
+the published longitude and `rho` constants; and compares those coordinates
+with Horizons' exact site echo and recorded tolerances. Missing evidence blocks
+curation. The response snapshot and sidecar are ignored local evidence, not
+committed source files. Curated
 identity/ephemeris records stay under the ignored
 `runs/phase03/vault/` tree. No external ephemerides or FITS products are checked
 into the code repository.
