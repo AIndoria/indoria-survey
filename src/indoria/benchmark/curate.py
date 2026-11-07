@@ -54,8 +54,11 @@ def _utc(value: datetime | None = None) -> str:
 
 
 def _descriptor(record: dict, *, kind: str, media_type: str) -> dict:
+    path = record.get("relative_path", record.get("path"))
+    if not isinstance(path, str) or not path:
+        raise ValueError("artifact path is missing")
     return {
-        "path": record["relative_path"],
+        "path": path,
         "sha256": record["sha256"],
         "size_bytes": record["size_bytes"],
         "kind": kind,

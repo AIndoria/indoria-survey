@@ -2,10 +2,21 @@ import copy
 import json
 from pathlib import Path
 
-from indoria.benchmark.curate import _phase02_product_record
+from indoria.benchmark.curate import _descriptor, _phase02_product_record
 from indoria.experiments.schemas import seal_record, validate_record
 
 PROJECT = Path(__file__).resolve().parents[2]
+
+
+def test_truth_response_descriptor_accepts_cached_path_evidence():
+    descriptor = _descriptor(
+        {"path": "data/derived/phase03/truth/response", "sha256": "a" * 64, "size_bytes": 4},
+        kind="skybot_response",
+        media_type="application/json",
+    )
+
+    assert descriptor["path"] == "data/derived/phase03/truth/response"
+    assert descriptor["sha256"] == "a" * 64
 
 
 def test_live_product_artifact_adapter_matches_phase02_observation_schema():

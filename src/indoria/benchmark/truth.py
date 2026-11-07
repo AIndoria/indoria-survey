@@ -10,6 +10,19 @@ from typing import Any
 
 SKYBOT_URL = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 HORIZONS_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
+_HORIZONS_ROW_MARKERS = {
+    "*",
+    "C",
+    "N",
+    "A",
+    "m",
+    "i",
+    "r",
+    "e",
+    "t",
+    "s",
+    *(sun + marker for sun in ("*", "C", "N", "A") for marker in ("m", "i", "r", "e", "t", "s")),
+}
 
 
 def skybot_params(
@@ -232,7 +245,7 @@ def parse_horizons_ephemeris(
             stamp = datetime.strptime(parts[0] + " " + parts[1], "%Y-%b-%d %H:%M:%S.%f").replace(
                 tzinfo=UTC
             )
-            offset = 3 if len(parts) > 2 and parts[2].lower() in {"m", "e", "*", ""} else 2
+            offset = 3 if len(parts) > 2 and parts[2] in _HORIZONS_ROW_MARKERS else 2
             ra = float(parts[offset])
             dec = float(parts[offset + 1])
 

@@ -152,3 +152,24 @@ def test_horizons_timestamp_mismatch_is_rejected():
             expected_number=12345,
             requested_utc=[datetime(2018, 8, 3, 7, 37, 25, tzinfo=UTC)],
         )
+
+
+@pytest.mark.parametrize("marker", ["r", "e", "t", "s", "*m", "Ct"])
+def test_horizons_ephemeris_accepts_documented_observer_markers(marker):
+    from indoria.benchmark.truth import parse_horizons_ephemeris
+
+    stamp = datetime(2018, 8, 3, 7, 37, 25, tzinfo=UTC)
+    body = json.dumps(
+        {
+            "result": (
+                "Target body name: 12345 (test)\n$$SOE\n"
+                f"2018-Aug-03 07:37:25.000 {marker} 293.4 14.6 19.0 0.3 "
+                "0.3 0.3 0.4 0.3 20 0.3\n$$EOE"
+            )
+        }
+    ).encode()
+
+    row = parse_horizons_ephemeris(body, expected_number=12345, requested_utc=[stamp])[0]
+
+    assert row["ra_deg"] == 293.4
+    assert row["dec_deg"] == 14.6
