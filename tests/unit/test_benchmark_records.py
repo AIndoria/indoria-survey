@@ -58,6 +58,66 @@ def test_phase03_schema_rejects_missing_and_unknown_fields():
         validate_record({k: v for k, v in base.items() if k != "failures"})
 
 
+def test_inventory_schema_preserves_uncertain_budget_carryover_accounting():
+    artifact = {
+        "path": "carryover.json",
+        "sha256": "a" * 64,
+        "size_bytes": 1,
+        "kind": "phase03_budget_carryover",
+        "media_type": "application/json",
+    }
+    record = seal_record(
+        {
+            "schema_name": "benchmark_inventory",
+            "schema_version": 1,
+            "plan_id": "phase-03",
+            "plan_sha256": "b" * 64,
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "status": "incomplete",
+            "census": {**artifact, "kind": "phase02_census"},
+            "selection_policy": {},
+            "groups_examined": 0,
+            "windows": [],
+            "truth_requests": [],
+            "budget_carryover": {
+                "artifact": artifact,
+                "truth_requests_consumed": 3,
+                "truth_requests_lower_bound": 2,
+                "truth_requests_exact": False,
+                "truth_request_accounting": {
+                    "prepared_windows": 1,
+                    "skybot_calls_lower_bound": 1,
+                    "horizons_error_responses_lower_bound": 1,
+                    "interrupted_horizons_call_possible": True,
+                    "additional_logical_requests_upper_bound": 3,
+                    "method": "test accounting",
+                },
+                "truth_elapsed_seconds_consumed": 4.0,
+                "elapsed_charge_is_upper_bound": True,
+                "acquisition_elapsed_seconds_consumed": 4.0,
+                "unique_product_pairs_consumed": 0,
+                "product_bytes_consumed": 0,
+                "product_pairs": [],
+                "previous_cache_reused_products": [],
+                "truth_response_blobs": [],
+                "limitations": ["synthetic test evidence"],
+            },
+            "exclusions": [],
+            "resource_summary": {},
+        }
+    )
+
+    assert validate_record(record)["budget_carryover"]["truth_requests_lower_bound"] == 2
+
+    invalid = {**record, "budget_carryover": {**record["budget_carryover"]}}
+    invalid["budget_carryover"]["truth_request_accounting"] = {
+        **invalid["budget_carryover"]["truth_request_accounting"],
+        "additional_logical_requests_upper_bound": 4,
+    }
+    with pytest.raises(ValueError, match="request accounting"):
+        seal_record(invalid)
+
+
 def test_artifact_hash_size_and_containment(tmp_path):
     p = tmp_path / "x.json"
     p.write_text("{}")

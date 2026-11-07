@@ -233,7 +233,11 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         if not isinstance(carryover, dict) or set(carryover) != {
             "artifact",
             "truth_requests_consumed",
+            "truth_requests_lower_bound",
+            "truth_requests_exact",
+            "truth_request_accounting",
             "truth_elapsed_seconds_consumed",
+            "elapsed_charge_is_upper_bound",
             "acquisition_elapsed_seconds_consumed",
             "unique_product_pairs_consumed",
             "product_bytes_consumed",
@@ -253,6 +257,49 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         ):
             if type(carryover[key]) is not int or carryover[key] < 0:
                 raise ValueError("inventory budget carryover counter is invalid")
+        lower_bound = carryover["truth_requests_lower_bound"]
+        if lower_bound is not None and (
+            type(lower_bound) is not int or not 0 <= lower_bound <= carryover["truth_requests_consumed"]
+        ):
+            raise ValueError("inventory budget carryover request lower bound is invalid")
+        if type(carryover["truth_requests_exact"]) is not bool:
+            raise ValueError("inventory budget carryover request exactness is invalid")
+        if (
+            carryover["truth_requests_exact"]
+            and lower_bound is not None
+            and lower_bound != carryover["truth_requests_consumed"]
+        ):
+            raise ValueError("exact inventory request count conflicts with its lower bound")
+        accounting = carryover["truth_request_accounting"]
+        if accounting is not None and (
+            not isinstance(accounting, dict)
+            or set(accounting)
+            != {
+                "prepared_windows",
+                "skybot_calls_lower_bound",
+                "horizons_error_responses_lower_bound",
+                "interrupted_horizons_call_possible",
+                "additional_logical_requests_upper_bound",
+                "method",
+            }
+            or any(
+                type(accounting[key]) is not int or accounting[key] < 0
+                for key in (
+                    "prepared_windows",
+                    "skybot_calls_lower_bound",
+                    "horizons_error_responses_lower_bound",
+                    "additional_logical_requests_upper_bound",
+                )
+            )
+            or accounting["additional_logical_requests_upper_bound"]
+            > carryover["truth_requests_consumed"]
+            or type(accounting["interrupted_horizons_call_possible"]) is not bool
+            or not isinstance(accounting["method"], str)
+            or not accounting["method"]
+        ):
+            raise ValueError("inventory budget carryover request accounting is invalid")
+        if type(carryover["elapsed_charge_is_upper_bound"]) is not bool:
+            raise ValueError("inventory budget carryover elapsed bound flag is invalid")
         for key in (
             "truth_elapsed_seconds_consumed",
             "acquisition_elapsed_seconds_consumed",
