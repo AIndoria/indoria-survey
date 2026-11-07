@@ -148,10 +148,12 @@ def horizons_params(object_number: int, utc_times: list[datetime]) -> list[tuple
         for t in utc_times
     ):
         raise ValueError("Horizons times must be explicit UTC")
-    stamps = [
-        t.astimezone(UTC).isoformat(sep=" ", timespec="milliseconds").replace("+00:00", "")
-        for t in utc_times
-    ]
+    stamps = []
+    for value in utc_times:
+        timestamp = value.astimezone(UTC)
+        stamps.append(
+            timestamp.strftime("%Y-%b-%d %H:%M:%S") + f".{timestamp.microsecond // 1000:03d}"
+        )
     return [
         ("format", "json"),
         ("COMMAND", f"'{object_number};'"),
@@ -163,7 +165,9 @@ def horizons_params(object_number: int, utc_times: list[datetime]) -> list[tuple
         ("ANG_FORMAT", "DEG"),
         ("EXTRA_PREC", "YES"),
         ("TIME_TYPE", "UT"),
-        ("TLIST", "'" + "\n".join(stamps) + "'"),
+        # Horizons requires each calendar instant in TLIST to be quote-wrapped.
+        # The API URL encoder handles the spaces and single quotes on transport.
+        ("TLIST", " ".join(f"'{stamp}'" for stamp in stamps)),
         ("QUANTITIES", "'1,9,36,37'"),
     ]
 

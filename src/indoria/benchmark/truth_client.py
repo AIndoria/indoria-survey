@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import hashlib
+import json
 import math
 import ssl
 import time
@@ -13,7 +14,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from indoria.provenance.storage import publish
+from indoria.provenance.hashing import sha256_file
+from indoria.provenance.storage import atomic_json, publish
 
 _ALLOWED = {
     "ssp.imcce.fr": "/webservices/skybot/api/conesearch.php",
@@ -100,6 +102,7 @@ class TruthClient:
         self.initial_elapsed_seconds = initial_elapsed_seconds
         self.started = []
         self.evidence = []
+        self.request_cache = {}
         self.client = httpx.Client(
             trust_env=False,
             follow_redirects=False,
@@ -124,6 +127,68 @@ class TruthClient:
             or parsed.password
         ):
             raise TruthRequestError("truth_url_not_allowlisted")
+        request_key = hashlib.sha256(
+            json.dumps([url, params], separators=(",", ":"), ensure_ascii=False).encode()
+        ).hexdigest()
+        cached = self.request_cache.get(request_key)
+        if cached is None:
+            cache_path = self.root / "data/derived/phase03/truth/requests" / f"{request_key}.json"
+            if cache_path.exists():
+                try:
+                    if cache_path.is_symlink():
+                        raise ValueError
+                    cache_path.resolve(strict=True).relative_to(self.root)
+                    saved = json.loads(cache_path.read_text("utf-8"))
+                    request_params_json = [list(pair) for pair in params]
+                    if (
+                        not isinstance(saved, dict)
+                        or set(saved)
+                        != {
+                            "schema_name",
+                            "schema_version",
+                            "request_key",
+                            "request_url",
+                            "request_params",
+                            "response_path",
+                            "response_sha256",
+                            "response_size_bytes",
+                            "evidence",
+                        }
+                        or saved["schema_name"] != "phase03_truth_request_cache"
+                        or saved["schema_version"] != 1
+                        or saved["request_key"] != request_key
+                        or saved["request_url"] != url
+                        or saved["request_params"] != request_params_json
+                    ):
+                        raise ValueError
+                    unresolved_response_path = self.root / saved["response_path"]
+                    if unresolved_response_path.is_symlink():
+                        raise ValueError
+                    response_path = unresolved_response_path.resolve(strict=True)
+                    response_path.relative_to(self.root)
+                    if sha256_file(response_path) != (
+                        saved["response_sha256"],
+                        saved["response_size_bytes"],
+                    ):
+                        raise ValueError
+                    cached = (response_path, saved["evidence"])
+                except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+                    raise TruthRequestError("truth_request_cache_integrity_failure") from error
+            if cached is not None:
+                self.request_cache[request_key] = cached
+        if cached is not None:
+            path, original = cached
+            rec = {**original, "cache_hit": True, "request_key": request_key}
+            self.evidence.append(
+                {
+                    "request_url": url,
+                    "request_params": params,
+                    "request_key": request_key,
+                    "response_sha256": rec["sha256"],
+                    "status": "request_cache_hit",
+                }
+            )
+            return path, rec
         self.request_count += 1
         if self.request_count > self.max_requests:
             raise TruthRequestError("truth_request_cap_exceeded")
@@ -241,10 +306,30 @@ class TruthClient:
                         "retrieved_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                         "request_url": url,
                         "request_params": params,
+                        "request_key": request_key,
                         "attempts": attempts,
                         "logical_request_index": self.request_count,
                         "client_elapsed_seconds": time.monotonic() - self.started_at,
+                        "cache_hit": False,
                     }
+                    cache_path = (
+                        self.root / "data/derived/phase03/truth/requests" / f"{request_key}.json"
+                    )
+                    atomic_json(
+                        cache_path,
+                        {
+                            "schema_name": "phase03_truth_request_cache",
+                            "schema_version": 1,
+                            "request_key": request_key,
+                            "request_url": url,
+                            "request_params": params,
+                            "response_path": rec["path"],
+                            "response_sha256": digest,
+                            "response_size_bytes": len(body),
+                            "evidence": rec,
+                        },
+                    )
+                    self.request_cache[request_key] = (path, rec)
                     self.evidence.append(rec)
                     return path, rec
             except httpx.HTTPStatusError as e:

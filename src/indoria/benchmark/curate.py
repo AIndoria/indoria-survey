@@ -78,7 +78,7 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
     source = source.resolve(strict=True)
     source.relative_to(root)
     value = json.loads(source.read_text("utf-8"))
-    expected = {
+    expected_v1 = {
         "schema_name",
         "schema_version",
         "status",
@@ -94,9 +94,20 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
         "truth_response_blobs",
         "limitations",
     }
-    if not isinstance(value, dict) or set(value) != expected:
+    if not isinstance(value, dict):
+        raise TypeError("phase03_budget_carryover_schema_invalid")
+    version = value.get("schema_version")
+    expected = expected_v1
+    if version == 2:
+        expected = expected_v1 | {
+            "truth_requests_lower_bound",
+            "truth_requests_exact",
+            "truth_request_accounting",
+            "elapsed_charge_is_upper_bound",
+        }
+    if set(value) != expected:
         raise ValueError("phase03_budget_carryover_schema_invalid")
-    if value["schema_name"] != "phase03_budget_carryover" or value["schema_version"] != 1:
+    if value["schema_name"] != "phase03_budget_carryover" or version not in (1, 2):
         raise ValueError("phase03_budget_carryover_version_invalid")
     if value["status"] != "conservative":
         raise ValueError("phase03_budget_carryover_status_invalid")
@@ -128,11 +139,41 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
         not isinstance(pairs, list)
         or len(pairs) != value["unique_product_pairs_consumed"]
         or not isinstance(responses, list)
-        or len(responses) != value["truth_requests_consumed"]
+        or len(responses) > value["truth_requests_consumed"]
         or not isinstance(cache_reuse, list)
         or not isinstance(value["limitations"], list)
     ):
         raise ValueError("phase03_budget_carryover_counts_mismatch")
+    if version == 1 and len(responses) != value["truth_requests_consumed"]:
+        raise ValueError("phase03_budget_carryover_counts_mismatch")
+    if version == 2:
+        accounting = value["truth_request_accounting"]
+        if (
+            type(value["truth_requests_lower_bound"]) is not int
+            or not 0 <= value["truth_requests_lower_bound"] <= value["truth_requests_consumed"]
+            or type(value["truth_requests_exact"]) is not bool
+            or value["truth_requests_exact"]
+            or type(value["elapsed_charge_is_upper_bound"]) is not bool
+            or not value["elapsed_charge_is_upper_bound"]
+            or not isinstance(accounting, dict)
+            or set(accounting)
+            != {
+                "prepared_windows",
+                "skybot_calls_lower_bound",
+                "horizons_error_responses_lower_bound",
+                "interrupted_horizons_call_possible",
+                "additional_logical_requests_upper_bound",
+                "method",
+            }
+            or type(accounting["prepared_windows"]) is not int
+            or type(accounting["skybot_calls_lower_bound"]) is not int
+            or type(accounting["horizons_error_responses_lower_bound"]) is not int
+            or type(accounting["interrupted_horizons_call_possible"]) is not bool
+            or type(accounting["additional_logical_requests_upper_bound"]) is not int
+            or not isinstance(accounting["method"], str)
+            or not accounting["method"]
+        ):
+            raise ValueError("phase03_budget_carryover_uncertainty_invalid")
     pair_identities = set()
     for pair in pairs:
         if set(pair) != {"row_identity", "science", "mask", "attribution"}:
@@ -1068,7 +1109,13 @@ def curate_benchmark(
             "budget_carryover": {
                 "artifact": carryover_artifact,
                 "truth_requests_consumed": carryover["truth_requests_consumed"],
+                "truth_requests_lower_bound": carryover.get("truth_requests_lower_bound"),
+                "truth_requests_exact": carryover.get("truth_requests_exact", True),
+                "truth_request_accounting": carryover.get("truth_request_accounting"),
                 "truth_elapsed_seconds_consumed": carryover["truth_elapsed_seconds_consumed"],
+                "elapsed_charge_is_upper_bound": carryover.get(
+                    "elapsed_charge_is_upper_bound", False
+                ),
                 "acquisition_elapsed_seconds_consumed": carryover[
                     "acquisition_elapsed_seconds_consumed"
                 ],
@@ -1088,16 +1135,18 @@ def curate_benchmark(
             "resource_summary": {
                 "candidate_windows_seen": len(windows_evidence),
                 "prepared_windows": prepared_count,
-                "truth_logical_requests_total_including_carryover": truth_client.request_count,
-                "truth_logical_requests_this_execution": (
+                "truth_requests_cap_charged_upper_bound": truth_client.request_count,
+                "truth_network_requests_this_execution": (
                     truth_client.request_count - carryover["truth_requests_consumed"]
                 ),
-                "truth_elapsed_seconds": time.monotonic() - truth_client.started_at,
+                "truth_elapsed_seconds_cap_charged_upper_bound": time.monotonic()
+                - truth_client.started_at,
                 "product_pairs": len(caps["pair_identities"]),
                 "product_cache_reused": caps["product_cache_reused"],
                 "product_bytes": caps["transferred_bytes"],
                 "product_bytes_transferred_this_execution": caps["transferred_bytes_this_run"],
-                "acquisition_elapsed_seconds": time.monotonic() - caps["acquisition_started"],
+                "acquisition_elapsed_seconds_cap_charged_upper_bound": time.monotonic()
+                - caps["acquisition_started"],
             },
         }
     )
@@ -1137,8 +1186,8 @@ def curate_benchmark(
         "selected_objects": len(unique_objects),
         "selected_windows": len(unique_windows),
         "strata": sorted(populated),
-        "truth_requests_total_including_carryover": truth_client.request_count,
-        "truth_requests_this_execution": (
+        "truth_requests_cap_charged_upper_bound": truth_client.request_count,
+        "truth_network_requests_this_execution": (
             truth_client.request_count - carryover["truth_requests_consumed"]
         ),
         "prepared_windows": prepared_count,

@@ -17,6 +17,13 @@ exposure times. Curated identity/ephemeris records stay under the ignored
 `runs/phase03/vault/` tree. No external ephemerides or FITS products are checked
 into the code repository.
 
+Truth requests are cached by the exact allowlisted endpoint and ordered query
+parameters. The cache sidecar binds that request key to the response path and
+content hash. Horizons `TLIST` values quote each UTC calendar instant
+individually. An interrupted attempt with missing request logs carries a
+conservative request and elapsed-time upper bound into the next curation run;
+its inventory keeps the measured minimum and the reason for the bound.
+
 The input freeze records the candidate inventory and sanitized bundles. Commit
 that input freeze in the private planning repository before running any blind
 case. Execute cases in frozen neutral-ID order. The bubblewrap runner gives the
@@ -40,7 +47,7 @@ explicit path within the workspace.
 uv run --locked indoria --workspace . benchmark curate \
   --config configs/phase03/benchmark.toml \
   --census runs/phase02/acquisition/amended-census.json \
-  --budget-carryover runs/phase03/attempts/product-record-serialization-failure/budget-carryover.json
+  --budget-carryover runs/phase03/attempts/interrupted-third-pass-budget-carryover.json
 uv run --locked indoria --workspace . benchmark run-all \
   --input-freeze runs/phase03/vault/freeze.json \
   --output runs/phase03/blind-results

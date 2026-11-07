@@ -56,10 +56,19 @@ def test_skybot_accepts_degree_field_and_orbital_subclass():
 def test_horizons_requests_exact_utc_instants_and_i41_site():
     from indoria.benchmark.truth import horizons_params
 
-    params = dict(horizons_params(12345, [datetime(2018, 8, 11, 6, 4, 1, tzinfo=UTC)]))
+    params = dict(
+        horizons_params(
+            12345,
+            [
+                datetime(2018, 8, 11, 6, 4, 1, tzinfo=UTC),
+                datetime(2018, 8, 11, 6, 4, 3, tzinfo=UTC),
+            ],
+        )
+    )
     assert params["CENTER"] == "I41@399"
     assert params["QUANTITIES"] == "'1,9,36,37'"
-    assert "2018-08-11 06:04:01.000" in params["TLIST"]
+    assert params["TLIST"] == ("'2018-Aug-11 06:04:01.000' '2018-Aug-11 06:04:03.000'")
+    assert "\n" not in params["TLIST"]
 
 
 def test_horizons_site_echo_must_match_i41_coordinates():

@@ -59,6 +59,67 @@ def test_budget_carryover_is_hash_linked_and_preserves_prior_consumption(tmp_pat
     assert artifact["sha256"] == sha256_file(path)[0]
 
 
+def test_interrupted_budget_carryover_accepts_explicit_request_upper_bound(tmp_path):
+    document = _document(tmp_path)
+    document.update(
+        {
+            "schema_version": 2,
+            "truth_requests_consumed": 8,
+            "truth_requests_lower_bound": 5,
+            "truth_requests_exact": False,
+            "truth_request_accounting": {
+                "prepared_windows": 3,
+                "skybot_calls_lower_bound": 3,
+                "horizons_error_responses_lower_bound": 2,
+                "interrupted_horizons_call_possible": True,
+                "additional_logical_requests_upper_bound": 6,
+                "method": "charged the per-window maximum after interruption",
+            },
+            "elapsed_charge_is_upper_bound": True,
+            "truth_response_blobs": document["truth_response_blobs"][:1],
+        }
+    )
+    path = tmp_path / "runs/phase03/carryover-v2.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(document) + "\n")
+    config = load_config(PROJECT / "configs/phase03/benchmark.toml", PROJECT)
+
+    value, _ = _load_budget_carryover(tmp_path, path, config)
+
+    assert value["truth_requests_consumed"] == 8
+    assert value["truth_requests_lower_bound"] == 5
+    assert value["truth_requests_exact"] is False
+
+
+def test_interrupted_budget_carryover_rejects_invalid_request_bounds(tmp_path):
+    document = _document(tmp_path)
+    document.update(
+        {
+            "schema_version": 2,
+            "truth_requests_consumed": 4,
+            "truth_requests_lower_bound": 5,
+            "truth_requests_exact": False,
+            "truth_request_accounting": {
+                "prepared_windows": 3,
+                "skybot_calls_lower_bound": 3,
+                "horizons_error_responses_lower_bound": 2,
+                "interrupted_horizons_call_possible": True,
+                "additional_logical_requests_upper_bound": 6,
+                "method": "charged the per-window maximum after interruption",
+            },
+            "elapsed_charge_is_upper_bound": True,
+            "truth_response_blobs": document["truth_response_blobs"][:1],
+        }
+    )
+    path = tmp_path / "runs/phase03/carryover-v2-invalid.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(document) + "\n")
+    config = load_config(PROJECT / "configs/phase03/benchmark.toml", PROJECT)
+
+    with pytest.raises(ValueError, match="uncertainty_invalid"):
+        _load_budget_carryover(tmp_path, path, config)
+
+
 @pytest.mark.parametrize(
     ("field", "replacement", "error"),
     [
