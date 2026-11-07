@@ -75,6 +75,177 @@ def test_size_limit(tmp_path):
     asyncio.run(go())
 
 
+def test_remaining_phase03_budget_is_checked_before_body_transfer(tmp_path):
+    from types import SimpleNamespace
+
+    from indoria.archive.observation_sets import observation_identity
+    from indoria.benchmark.curate import _prepare_window
+
+    class CountingStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.reads = 0
+
+        async def __aiter__(self):
+            self.reads += 1
+            yield b"SIMPLE  ="
+
+        async def aclose(self):
+            return None
+
+    stream = CountingStream()
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-length": "9"},
+            stream=stream,
+            request=request,
+        )
+
+    row = {
+        "filefracday": "20180101000000",
+        "field": "1",
+        "ccdid": "1",
+        "qid": "1",
+        "filtercode": "zr",
+        "imgtypecode": "o",
+    }
+    identity = observation_identity(row)
+    parent = {"sha256": "a" * 64, "relative_path": "metadata.csv"}
+    phase00 = SimpleNamespace(
+        raw=tmp_path / "raw",
+        cache=tmp_path / "cache",
+        network={
+            "attempts": 1,
+            "interval_seconds": 0,
+            "product_timeout_seconds": 5,
+            "max_product_bytes": 1024,
+        },
+    )
+    phase02 = SimpleNamespace(values={"preparation": {"roi_pixels": 100}})
+    caps = {
+        "row_parent": {identity: parent},
+        "pair_identities": set(),
+        "max_unique_pairs": 72,
+        "transferred_bytes": 15,
+        "transferred_bytes_this_run": 0,
+        "product_transfer_failures": [],
+        "product_cache": {},
+        "product_cache_reused": [],
+        "max_bytes": 20,
+        "acquisition_started": 0,
+        "active_seconds": 10**9,
+        "candidate_index": 1,
+        "all_rows": [row],
+        "census_path": "census.json",
+        "census_sha256": "b" * 64,
+    }
+
+    for _ in range(2):
+        with pytest.raises(IntegrityError, match="content_length_over_limit"):
+            _prepare_window(
+                tmp_path,
+                [row],
+                {},
+                phase00,
+                phase02,
+                offline=False,
+                transport=httpx.MockTransport(handler),
+                caps=caps,
+            )
+
+    assert stream.reads == 0
+    assert caps["transferred_bytes"] == 15
+    assert caps["transferred_bytes_this_run"] == 0
+    assert [failure["bytes_received"] for failure in caps["product_transfer_failures"]] == [0, 0]
+    assert len(caps["pair_identities"]) == 1
+    assert not list((tmp_path / "raw").glob(".*.part"))
+
+
+def test_valid_product_cache_hit_is_allowed_with_zero_remaining_budget(tmp_path):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, content=b"SIMPLE  =", request=request)
+
+    async def go():
+        c = client(tmp_path, handler, max_bytes=1024)
+        url = "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/example.fits"
+        first = await c.get(url, kind="science_full", media_type="application/fits")
+        same = await c.get(
+            url,
+            kind="science_full",
+            media_type="application/fits",
+            max_bytes=0,
+        )
+        assert first == same
+        assert c.last_evidence["cache_hit"] is True
+        assert c.last_evidence["bytes_received"] == 0
+
+    asyncio.run(go())
+    assert len(calls) == 1
+
+
+def test_unknown_length_stream_stops_at_byte_allowance_and_cleans_partial(tmp_path):
+    class CountingStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.reads = 0
+
+        async def __aiter__(self):
+            self.reads += 1
+            yield b"SIMPLE  ="
+            self.reads += 1
+            yield b"secret bytes beyond limit"
+
+        async def aclose(self):
+            return None
+
+    stream = CountingStream()
+
+    async def go():
+        c = client(
+            tmp_path,
+            lambda request: httpx.Response(200, stream=stream, request=request),
+            max_bytes=9,
+        )
+        with pytest.raises(IntegrityError, match="response_reaches_unknown_byte_limit"):
+            await c.get(
+                "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/example.fits",
+                kind="science_full",
+                media_type="application/fits",
+                max_bytes=9,
+            )
+        assert c.last_evidence["bytes_received"] == 9
+        assert stream.reads == 1
+
+    asyncio.run(go())
+    assert not list((tmp_path / "raw").glob(".*.part"))
+
+
+def test_transfer_bytes_are_not_double_charged_when_publish_fails(tmp_path, monkeypatch):
+    import indoria.archive.http as archive_http
+
+    def fail_publish(*args, **kwargs):
+        raise OSError("synthetic publish failure")
+
+    monkeypatch.setattr(archive_http, "publish", fail_publish)
+
+    async def go():
+        c = client(
+            tmp_path,
+            lambda request: httpx.Response(200, content=b"pid,ok\n", request=request),
+        )
+        with pytest.raises(OSError, match="synthetic publish failure"):
+            await c.get(
+                "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci",
+                kind="metadata_csv",
+            )
+        assert c.last_evidence["bytes_received"] == len(b"pid,ok\n")
+
+    asyncio.run(go())
+
+
 def test_retry_after_and_nonretryable_404(tmp_path):
     calls = []
 
@@ -113,6 +284,7 @@ def test_404_is_not_retried(tmp_path):
                 "attempt": 1,
                 "error": "HTTPStatusError",
                 "status": 404,
+                "bytes": 0,
                 "response_headers": {},
             }
         ]

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 
 STRATA = ("bright_clean", "slow", "fast", "faint", "crowded", "incomplete")
+PHASE03_PRIORITY = ("slow", "fast", "faint", "crowded", "incomplete", "bright_clean")
 
 
 def numeric_asteroids(rows: list[dict], limit: int = 20) -> list[dict]:
@@ -25,22 +27,24 @@ def neutral_case_id(product_identities: list[str]) -> str:
 
 
 def assign_strata(case: dict) -> tuple[str, ...]:
+    magnitude = case.get("predicted_v")
+    if type(magnitude) not in (int, float) or not math.isfinite(magnitude) or magnitude > 21.5:
+        # The PlanDoc excludes missing and too-faint predictions from every
+        # stratification category, including speed and crowding categories.
+        return ()
     tags = []
-    if case.get("speed_arcsec_min", 0) < 0.6:
+    speed = case.get("speed_arcsec_min")
+    if type(speed) in (int, float) and math.isfinite(speed) and speed < 0.6:
         tags.append("slow")
-    if case.get("speed_arcsec_min", 0) >= 10:
+    if type(speed) in (int, float) and math.isfinite(speed) and speed >= 10:
         tags.append("fast")
-    if case.get("predicted_v") is not None and case["predicted_v"] >= 19:
+    if 19 <= magnitude <= 21.5:
         tags.append("faint")
     if case.get("crowded"):
         tags.append("crowded")
     if case.get("usable_frames") in (4, 5) or case.get("missed_frames", 0) > 0:
         tags.append("incomplete")
-    if (
-        case.get("predicted_v") is not None
-        and case["predicted_v"] <= 18.5
-        and not case.get("crowded")
-    ):
+    if magnitude <= 18.5 and not case.get("crowded"):
         tags.append("bright_clean")
     return tuple(tags)
 
@@ -88,19 +92,28 @@ def ordered_phase03_windows(
 
 def select_stratified(cases: list[dict], *, target_cases: int = 12) -> dict:
     """Select by the frozen labels/order only; callers provide already truth-curated cases."""
-    priority = ("slow", "fast", "faint", "crowded", "incomplete", "bright_clean")
     selected = []
-    counts = {s: 0 for s in priority}
+    counts = {s: 0 for s in PHASE03_PRIORITY}
     objects = {}
     windows = set()
     ordered = sorted(cases, key=lambda c: (c["window_start_utc"], int(c["object_number"])))
-    for stratum in priority:
+    primary = {
+        id(case): next((stratum for stratum in PHASE03_PRIORITY if stratum in case["strata"]), None)
+        for case in ordered
+    }
+    selected_identities = set()
+    for stratum in PHASE03_PRIORITY:
         for case in ordered:
-            if stratum not in case["strata"] or counts[stratum] >= 2 or case in selected:
+            if (
+                primary[id(case)] != stratum
+                or counts[stratum] >= 2
+                or id(case) in selected_identities
+            ):
                 continue
             if case["window_id"] in windows or objects.get(case["object_number"], 0) >= 2:
                 continue
             selected.append(case)
+            selected_identities.add(id(case))
             counts[stratum] += 1
             windows.add(case["window_id"])
             objects[case["object_number"]] = objects.get(case["object_number"], 0) + 1

@@ -1,8 +1,11 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import astropy.units as u
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.wcs import WCS
 
 from indoria.benchmark.curate import _speed_and_geometry
@@ -66,3 +69,55 @@ def test_multiexposure_geometry_uses_the_same_rounded_crop_and_pixel_frame():
     assert result["geometrically_usable"] == [True] * 6
     assert abs(result["speed_arcsec_min"] - 0.3) < 0.01
     assert all(transform["width"] == 100 for transform in transforms)
+
+
+def test_speed_fit_and_usable_span_use_tai_across_leap_second():
+    from astropy.time import Time
+
+    from indoria.benchmark.curate import _truth_times
+
+    utc_times = [
+        Time(value, format="isot", scale="utc")
+        for value in (
+            "2016-12-31T23:59:50",
+            "2016-12-31T23:59:55",
+            "2016-12-31T23:59:60",
+            "2017-01-01T00:00:05",
+            "2017-01-01T00:00:10",
+            "2017-01-01T00:00:15",
+        )
+    ]
+    exposures = [
+        replace(
+            _prepared(i),
+            start_tai_mjd=float(value.tai.mjd),
+            midpoint_tai_mjd=float(value.tai.mjd),
+        )
+        for i, value in enumerate(utc_times)
+    ]
+    _starts, mids, _ends = _truth_times(exposures)
+    assert mids[2].isot.startswith("2016-12-31T23:59:60")
+
+    cropped, _ = _crop_set(exposures, 100)
+    tai_offsets_seconds = [(value.tai - utc_times[0].tai).to_value("sec") for value in utc_times]
+    ra0, dec0 = cropped[0].wcs.pixel_to_world_values(50, 50)
+    origin = SkyCoord(ra=ra0 * u.deg, dec=dec0 * u.deg, frame="icrs")
+    rows = []
+    for seconds in tai_offsets_seconds:
+        point = origin.spherical_offsets_by(10 * seconds / 60 * u.arcsec, 0 * u.arcsec)
+        rows.append({"ra_deg": float(point.ra.deg), "dec_deg": float(point.dec.deg)})
+    config = SimpleNamespace(
+        raw={
+            "selection": {
+                "central_roi_margin_px": 20,
+                "minimum_speed_arcsec_min": 0.3,
+                "maximum_speed_arcsec_min": 30.0,
+            }
+        }
+    )
+
+    result = _speed_and_geometry(exposures, rows, mids, config, roi_pixels=100)
+
+    assert abs(result["speed_arcsec_min"] - 10.0) < 0.1
+    assert result["usable_frames"] == 6
+    assert abs(result["usable_span_minutes"] - 26 / 60) < 1e-8

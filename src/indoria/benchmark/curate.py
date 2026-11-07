@@ -8,7 +8,7 @@ import itertools
 import json
 import math
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 import astropy.units as u
@@ -21,7 +21,7 @@ from indoria.archive.irsa import ScienceExposure, parse_csv
 from indoria.archive.observation_sets import observation_identity
 from indoria.benchmark.bundle import export_bundle
 from indoria.benchmark.config import BenchmarkConfig
-from indoria.benchmark.schemas import canonical_sha256, seal_record
+from indoria.benchmark.schemas import canonical_sha256, seal_record, validate_record
 from indoria.benchmark.selection import (
     assign_strata,
     neutral_case_id,
@@ -31,10 +31,13 @@ from indoria.benchmark.selection import (
 from indoria.benchmark.truth import (
     HORIZONS_URL,
     SKYBOT_URL,
+    _time_key,
     horizons_params,
+    load_i41_observatory_source,
     parse_horizons_ephemeris,
     parse_skybot,
     skybot_params,
+    utc_time_stamp,
     verify_horizons_observer,
 )
 from indoria.benchmark.truth_client import TruthClient
@@ -50,6 +53,8 @@ from indoria.provenance.storage import atomic_json
 
 
 def _utc(value: datetime | None = None) -> str:
+    if isinstance(value, Time):
+        return utc_time_stamp(value, milliseconds=True) + "Z"
     return (value or datetime.now(UTC)).astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -76,10 +81,32 @@ def _window_id(window: list[dict]) -> str:
     ).hexdigest()[:24]
 
 
+def _resolve_workspace_file(root: Path, path: Path | str) -> Path:
+    """Resolve an in-workspace file without allowing symlinked path components."""
+    root = root.resolve()
+    candidate = Path(path)
+    candidate = candidate if candidate.is_absolute() else root / candidate
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError as error:
+        raise ValueError("phase03_artifact_path_outside_workspace") from error
+    if any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("phase03_artifact_path_invalid")
+    current = root
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise ValueError("phase03_artifact_symlink_rejected")
+    resolved = current.resolve(strict=True)
+    resolved.relative_to(root)
+    if not resolved.is_file():
+        raise ValueError("phase03_artifact_not_a_file")
+    return resolved
+
+
 def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> tuple[dict, dict]:
-    source = path if path.is_absolute() else root / path
-    source = source.resolve(strict=True)
-    source.relative_to(root)
+    root = root.resolve()
+    source = _resolve_workspace_file(root, path)
     value = json.loads(source.read_text("utf-8"))
     expected_v1 = {
         "schema_name",
@@ -114,8 +141,7 @@ def _load_budget_carryover(root: Path, path: Path, config: BenchmarkConfig) -> t
         raise ValueError("phase03_budget_carryover_version_invalid")
     if value["status"] != "conservative":
         raise ValueError("phase03_budget_carryover_status_invalid")
-    prior_attempt = (root / value["source_attempt_path"]).resolve(strict=True)
-    prior_attempt.relative_to(root)
+    prior_attempt = _resolve_workspace_file(root, value["source_attempt_path"])
     if sha256_file(prior_attempt)[0] != value["source_attempt_sha256"]:
         raise ValueError("phase03_budget_carryover_source_attempt_digest_mismatch")
     for key, cap in (
@@ -269,8 +295,7 @@ def load_retained_census(
     for query in value.get("queries", []):
         art = query.get("artifact") or {}
         evidence = query.get("evidence") or {}
-        csv_path = (root / art.get("path", "")).resolve(strict=True)
-        csv_path.relative_to(root)
+        csv_path = _resolve_workspace_file(root, art.get("path", ""))
         if sha256_file(csv_path) != (art.get("sha256"), art.get("size_bytes")):
             raise ValueError("retained metadata CSV integrity failure")
         request_evidence = {
@@ -471,20 +496,41 @@ def _prepare_window(
             if cache_key not in caps["product_cache"]:
                 if time.monotonic() - caps["acquisition_started"] >= caps["active_seconds"]:
                     raise ValueError("phase03_acquisition_deadline")
-                path, digest, size = asyncio.run(
-                    client.get(
-                        url,
-                        offline=offline,
-                        media_type="application/fits",
-                        kind="science_full" if product_kind == "science" else "mask_full",
+                remaining_bytes = caps["max_bytes"] - caps["transferred_bytes"]
+                per_product_limit = min(client.max_bytes, max(0, remaining_bytes))
+                try:
+                    path, digest, size = asyncio.run(
+                        client.get(
+                            url,
+                            offline=offline,
+                            media_type="application/fits",
+                            kind="science_full" if product_kind == "science" else "mask_full",
+                            max_bytes=per_product_limit,
+                        )
                     )
-                )
-                transferred = 0 if client.last_evidence.get("cache_hit") else size
+                except Exception:
+                    transferred = client.last_evidence.get("bytes_received", 0)
+                    if type(transferred) is int and transferred > 0:
+                        caps["transferred_bytes"] += transferred
+                        caps["transferred_bytes_this_run"] += transferred
+                    caps.setdefault("product_transfer_failures", []).append(
+                        {
+                            "row_identity": _row_identity(row),
+                            "product_kind": product_kind,
+                            "bytes_received": transferred,
+                            "error": client.last_evidence.get("error"),
+                            "attempts": client.last_evidence.get("attempts", []),
+                        }
+                    )
+                    raise
+                transferred = client.last_evidence.get("bytes_received", 0)
+                if type(transferred) is not int or transferred < 0:
+                    raise ValueError("archive transfer accounting evidence is invalid")
                 caps["product_cache"][cache_key] = (path, digest, size, client.last_evidence.copy())
-                if caps["transferred_bytes"] + transferred > caps["max_bytes"]:
-                    raise ValueError("phase03_product_byte_cap")
                 caps["transferred_bytes"] += transferred
                 caps["transferred_bytes_this_run"] += transferred
+                if caps["transferred_bytes"] > caps["max_bytes"]:
+                    raise ValueError("phase03_product_byte_cap")
                 if client.last_evidence.get("cache_hit"):
                     caps["product_cache_reused"].append(
                         {
@@ -570,22 +616,22 @@ def _prepare_window(
     return record, prepared, quality
 
 
-def _truth_times(prepared: list) -> tuple[list[datetime], list[datetime], list[datetime]]:
+def _truth_times(prepared: list) -> tuple[list[Time], list[Time], list[Time]]:
     starts, mids, ends = [], [], []
     for item in prepared:
-        start = datetime.fromisoformat(item.start_utc).astimezone(UTC)
-        end = start + timedelta(seconds=item.exposure_seconds)
-        mid = Time(item.midpoint_tai_mjd, format="mjd", scale="tai").utc.to_datetime(timezone=UTC)
-        starts.append(start)
-        mids.append(mid)
-        ends.append(end)
+        start_tai = Time(item.start_tai_mjd, format="mjd", scale="tai")
+        mid_tai = Time(item.midpoint_tai_mjd, format="mjd", scale="tai")
+        end_tai = start_tai + float(item.exposure_seconds) * u.s
+        starts.append(start_tai.utc)
+        mids.append(mid_tai.utc)
+        ends.append(end_tai.utc)
     return starts, mids, ends
 
 
 def _speed_and_geometry(
     prepared: list,
     rows: list[dict],
-    times: list[datetime],
+    times: list[datetime | Time],
     config: BenchmarkConfig,
     roi_pixels: int = 1024,
 ) -> dict:
@@ -597,7 +643,9 @@ def _speed_and_geometry(
     origin = SkyCoord(ra=coords.ra[0], dec=coords.dec[0], frame="icrs")
     offsets = coords.transform_to(SkyOffsetFrame(origin=origin))
     xy = np.column_stack((offsets.lon.to_value(u.arcsec), offsets.lat.to_value(u.arcsec)))
-    minutes = np.array([(t - times[0]).total_seconds() / 60 for t in times])
+    tai_times = [Time(value).tai for value in times]
+    seconds = np.array([(value - tai_times[0]).to_value(u.s) for value in tai_times])
+    minutes = seconds / 60
     design = np.column_stack((minutes, np.ones(len(minutes))))
     fit, *_ = np.linalg.lstsq(design, xy, rcond=None)
     speed = float(np.hypot(fit[0, 0], fit[0, 1]))
@@ -628,14 +676,11 @@ def _speed_and_geometry(
                 usable.append(True)
                 continue
         usable.append(False)
+    usable_indices = [index for index, ok in enumerate(usable) if ok]
     span = (
-        (
-            max(t for t, ok in zip(times, usable, strict=True) if ok)
-            - min(t for t, ok in zip(times, usable, strict=True) if ok)
-        ).total_seconds()
-        / 60
-        if any(usable)
-        else 0
+        (tai_times[max(usable_indices)] - tai_times[min(usable_indices)]).to_value(u.s) / 60
+        if usable_indices
+        else 0.0
     )
     selection = config.raw["selection"]
     reasons = []
@@ -658,27 +703,301 @@ def _speed_and_geometry(
 
 
 def _crowding(
-    prepared: list, truth_rows: list[dict], config: BenchmarkConfig
-) -> tuple[bool, float]:
+    prepared: list, trajectories_by_exposure: list[list[dict]], config: BenchmarkConfig
+) -> dict:
+    """Measure fixed-mesh crowding, excluding all supplied truth trajectories."""
     import sep
 
-    fractions = []
-    for item, truth in zip(prepared, truth_rows, strict=True):
+    exposure_details = []
+    total_denominator = 0
+    total_above_threshold = 0
+    if len(trajectories_by_exposure) != len(prepared):
+        raise ValueError("crowding trajectory list does not match prepared exposure count")
+    for item, trajectories in zip(prepared, trajectories_by_exposure, strict=True):
         image = np.ascontiguousarray(item.image, dtype=np.float64)
         mask = np.ascontiguousarray(item.mask, dtype=np.bool_)
         bg = sep.Background(image, mask=mask, bw=64, bh=64)
         residual = image - bg.back()
         rms = bg.rms()
         yy, xx = np.indices(image.shape)
-        x0, y0 = item.wcs.world_to_pixel_values(truth["ra_deg"], truth["dec_deg"])
-        available = ~mask & (np.hypot(xx - x0, yy - y0) > 10)
+        excluded = np.zeros(image.shape, dtype=bool)
+        valid_trajectories = 0
+        for truth in trajectories:
+            try:
+                x0, y0 = item.wcs.world_to_pixel_values(truth["ra_deg"], truth["dec_deg"])
+                if not (math.isfinite(float(x0)) and math.isfinite(float(y0))):
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            excluded |= np.hypot(xx - x0, yy - y0) <= 10
+            valid_trajectories += 1
+        available = ~mask & ~excluded
         denominator = int(available.sum())
-        fractions.append(
-            float(((residual > 5 * rms) & available).sum() / denominator) if denominator else 0.0
+        above_threshold = int(((residual > 5 * rms) & available).sum())
+        fraction = float(above_threshold / denominator) if denominator else 0.0
+        total_denominator += denominator
+        total_above_threshold += above_threshold
+        exposure_details.append(
+            {
+                "background_mesh_pixels": [64, 64],
+                "unmasked_pixels": int((~mask).sum()),
+                "trajectory_count": valid_trajectories,
+                "excluded_trajectory_pixels": int((excluded & ~mask).sum()),
+                "denominator_unmasked_nontrajectory_pixels": denominator,
+                "pixels_above_local_background_plus_5_rms": above_threshold,
+                "fraction": fraction,
+            }
         )
-    fraction = float(np.mean(fractions)) if fractions else 0.0
-    # The quartile boundary is computed over the bounded prepared inventory by the caller.
-    return False, fraction
+    return {
+        "fraction": (
+            float(total_above_threshold / total_denominator) if total_denominator else 0.0
+        ),
+        "denominator_unmasked_nontrajectory_pixels": total_denominator,
+        "pixels_above_local_background_plus_5_rms": total_above_threshold,
+        "exposures": exposure_details,
+        "background_mesh_pixels": [64, 64],
+        "threshold": "residual > 5 * local_background_rms",
+        "trajectory_exclusion_radius_pixels": 10,
+        "no_truth_trajectory_behavior": (
+            "exclude no pixels beyond the mask; use every unmasked pixel in each exposure"
+        ),
+    }
+
+
+def _inventory_crowding_cut(
+    windows: list[dict],
+) -> tuple[dict[str, float], float | None, bool, int]:
+    prepared = [record for record in windows if "quality" in record]
+    values: dict[str, float] = {}
+    complete = True
+    for record in prepared:
+        stat = record.get("crowding")
+        value = stat.get("fraction") if isinstance(stat, dict) else None
+        if type(value) not in (int, float) or not math.isfinite(value):
+            complete = False
+            continue
+        values[record["window_id"]] = float(value)
+    ordered = [values[record["window_id"]] for record in prepared if record["window_id"] in values]
+    cut = float(np.quantile(ordered, 0.75)) if complete and ordered else None
+    return values, cut, complete, len(prepared)
+
+
+def _curate_truth_object(
+    root: Path,
+    window: list[dict],
+    window_id: str,
+    prepared: list,
+    starts: list[Time],
+    mids: list[Time],
+    ends: list[Time],
+    asteroid: dict,
+    truth_client: TruthClient,
+    config: BenchmarkConfig,
+    phase02,
+    truth_dir: Path,
+    observation_set: dict,
+    sky_evidence: dict,
+    observer_source_bytes: bytes,
+    observer_source_evidence: dict,
+) -> tuple[dict, dict, dict, dict]:
+    truth_times = [value for triple in zip(starts, mids, ends, strict=True) for value in triple]
+    unique_times_by_key = {_time_key(value): value for value in truth_times}
+    unique_times = sorted(
+        unique_times_by_key.values(), key=lambda value: float(value.tai.jd1 + value.tai.jd2)
+    )
+    hp = horizons_params(asteroid["number"], unique_times)
+    hpath, hevidence = truth_client.get(HORIZONS_URL, hp)
+    hbody = hpath.read_bytes()
+    observer = verify_horizons_observer(
+        hbody, source_bytes=observer_source_bytes, source_evidence=observer_source_evidence
+    )
+    hrows = parse_horizons_ephemeris(
+        hbody,
+        expected_number=asteroid["number"],
+        requested_utc=unique_times,
+    )
+    by_time = dict(zip((_time_key(value) for value in unique_times), hrows, strict=True))
+    mids_truth = [by_time[_time_key(value)] for value in mids]
+    eligibility = _speed_and_geometry(
+        prepared,
+        mids_truth,
+        mids,
+        config,
+        int(phase02.values["preparation"]["roi_pixels"]),
+    )
+    reasons = list(eligibility["eligibility_reasons"])
+    max_ellipse = [
+        row["ellipse_major_3sigma_arcsec"]
+        for row in mids_truth
+        if row["ellipse_major_3sigma_arcsec"] is not None
+    ]
+    if len(max_ellipse) < 4 or max(max_ellipse, default=float("inf")) > 1.0:
+        reasons.append("truth_uncertainty_missing_or_above_one_arcsec")
+    magnitudes = [row["predicted_v"] for row in mids_truth if row["predicted_v"] is not None]
+    predicted_v = float(np.median(magnitudes)) if magnitudes else None
+    case_crowding = _crowding(prepared, [[truth] for truth in mids_truth], config)
+    detail = {
+        **eligibility,
+        "reasons": sorted(set(reasons)),
+        "predicted_v": predicted_v,
+        "stratification_eligible": bool(
+            predicted_v is not None and math.isfinite(predicted_v) and predicted_v <= 21.5
+        ),
+        "uncertainty_3sigma_arcsec_major_max": max(max_ellipse) if max_ellipse else None,
+        "crowding_case_diagnostic": case_crowding,
+    }
+    candidate = {
+        "case_id": neutral_case_id(["|".join(_row_identity(row)) for row in window]),
+        "window_id": window_id,
+        "window_start_utc": _utc(starts[0]),
+        "object_number": asteroid["number"],
+        "predicted_v": predicted_v,
+        "speed_arcsec_min": eligibility["speed_arcsec_min"],
+        "usable_frames": eligibility["usable_frames"],
+        "missed_frames": eligibility["missed_frames"],
+        "crowded": False,
+        "crowding_fraction": case_crowding["fraction"],
+        "crowding_fraction_case_diagnostic": case_crowding["fraction"],
+        "strata": [],
+        "eligibility": detail,
+        "observation_set": observation_set,
+        "truth_artifact": None,
+        "truth_object": asteroid,
+        "truth_exposures": mids_truth,
+        "truth_sources": (sky_evidence, hevidence),
+        "observer_metadata": observer,
+    }
+    if not detail["reasons"]:
+        candidate["strata"] = list(assign_strata(candidate))
+    truth = seal_record(
+        {
+            "schema_name": "benchmark_truth",
+            "schema_version": 1,
+            "case_id": candidate["case_id"],
+            "window_id": window_id,
+            "object_number": asteroid["number"],
+            "observer": "I41",
+            "observer_metadata": observer,
+            "coordinate_frame": "ICRF",
+            "time_scale": "UTC",
+            "exposures": [
+                {
+                    "exposure_id": item.exposure_id,
+                    "start_utc": utc_time_stamp(starts[index], milliseconds=True) + "Z",
+                    "midpoint_utc": utc_time_stamp(mids[index], milliseconds=True) + "Z",
+                    "end_utc": utc_time_stamp(ends[index], milliseconds=True) + "Z",
+                    "start_prediction": by_time[_time_key(starts[index])],
+                    "midpoint_prediction": mids_truth[index],
+                    "end_prediction": by_time[_time_key(ends[index])],
+                }
+                for index, item in enumerate(prepared)
+            ],
+            "sources": [
+                {
+                    "artifact": _descriptor(
+                        sky_evidence,
+                        kind="skybot_response",
+                        media_type="application/json",
+                    ),
+                    "request_url": SKYBOT_URL,
+                    "request_params": sky_evidence["request_params"],
+                    "attempts": sky_evidence["attempts"],
+                },
+                {
+                    "artifact": _descriptor(
+                        hevidence,
+                        kind="horizons_response",
+                        media_type="application/json",
+                    ),
+                    "request_url": HORIZONS_URL,
+                    "request_params": hevidence["request_params"],
+                    "attempts": hevidence["attempts"],
+                },
+            ],
+            "eligibility": detail,
+            "strata": candidate["strata"],
+        }
+    )
+    candidate["truth_record"] = truth
+    truth_path = truth_dir / f"{candidate['case_id']}-{asteroid['number']}.json"
+    atomic_json(truth_path, truth)
+    truth_artifact = {
+        "path": truth_path.relative_to(root).as_posix(),
+        "sha256": sha256_file(truth_path)[0],
+        "size_bytes": truth_path.stat().st_size,
+        "kind": "benchmark_truth",
+        "media_type": "application/json",
+    }
+    candidate["truth_artifact"] = truth_artifact
+    window_case = {
+        "case_id": candidate["case_id"],
+        "object_number": asteroid["number"],
+        "eligibility": detail,
+        "strata": candidate["strata"],
+        "truth_artifact": truth_artifact,
+    }
+    return candidate, truth, truth_artifact, window_case
+
+
+def _truth_budget_stop_reason(error: Exception) -> str | None:
+    reason = str(error)
+    stopping_tokens = (
+        "truth_request_cap_exceeded",
+        "truth_deadline_exceeded",
+        "truth_retry_budget_exhausted",
+        "phase03_unique_product_pair_cap",
+        "phase03_product_byte_cap",
+        "phase03_acquisition_deadline",
+        "request_byte_budget_exhausted",
+        "content_length_over_limit",
+        "response_over_limit",
+        "response_reaches_unknown_byte_limit",
+    )
+    return next((token for token in stopping_tokens if token in reason), None)
+
+
+def _process_preordered_objects(
+    objects: list[dict], process
+) -> tuple[list[dict], list[dict], str | None]:
+    """Preserve every preordered identity while isolating ordinary object failures."""
+    completed = []
+    evidence = []
+    stop_reason = None
+    for index, obj in enumerate(objects):
+        number = obj["number"]
+        try:
+            result = process(obj)
+            completed.append(result)
+            evidence.append(
+                {
+                    "object_number": number,
+                    "status": "curated",
+                    "request_evidence": result.get("request_evidence", []),
+                    "case_id": result["candidate"]["case_id"],
+                    "truth_artifact": result["truth_artifact"],
+                }
+            )
+        except Exception as error:  # noqa: BLE001 - per-object failures are retained below.
+            evidence.append(
+                {
+                    "object_number": number,
+                    "status": "failed",
+                    "failure": {"type": type(error).__name__, "reason": str(error)[:500]},
+                    "request_evidence": getattr(error, "phase03_request_evidence", []),
+                }
+            )
+            stop_reason = _truth_budget_stop_reason(error)
+            if stop_reason is not None:
+                evidence.extend(
+                    {
+                        "object_number": pending["number"],
+                        "status": "not_processed",
+                        "failure": {"reason": stop_reason},
+                    }
+                    for pending in objects[index + 1 :]
+                )
+                break
+    return completed, evidence, stop_reason
 
 
 def curate_benchmark(
@@ -714,6 +1033,9 @@ def curate_benchmark(
     if source["git_dirty"] is not False or source["git_head"] is None:
         raise ValueError("curation freeze requires a clean committed code revision")
     env = environment_identity(root)
+    # This check is offline and precedes every archive/truth request. A URI and
+    # embedded constants alone do not establish authoritative I41 identity.
+    observer_source_bytes, observer_source_evidence = load_i41_observatory_source(root)
     truth_client = TruthClient(
         root,
         deadline_seconds=config.raw["network"]["active_seconds"],
@@ -740,6 +1062,7 @@ def curate_benchmark(
         "transferred_bytes": carryover["product_bytes_consumed"],
         "transferred_bytes_this_run": 0,
         "product_cache_reused": [],
+        "product_transfer_failures": [],
         "max_bytes": config.raw["acquisition"]["max_bytes"],
         "acquisition_started": started - carryover["acquisition_elapsed_seconds_consumed"],
         "active_seconds": config.raw["acquisition"]["active_seconds"],
@@ -753,12 +1076,14 @@ def curate_benchmark(
     case_inventory = []
     truth_records = []
     prepared_count = 0
+    stop_reason = None
     query_lookup = {digest: record for digest, record in metadata_records.items()}
     window_limit = min(len(windows), config.raw["selection"]["max_windows_prepared"])
     try:
         for candidate_index, window in enumerate(windows[:window_limit], start=1):
             caps["candidate_index"] = candidate_index
             window_started = time.monotonic()
+            prepared = None
             wid = _window_id(window)
             record = {
                 "window_id": wid,
@@ -767,6 +1092,7 @@ def curate_benchmark(
                 "product_identities": [[str(x) for x in observation_identity(r)] for r in window],
                 "status": "pending",
                 "cases": [],
+                "object_results": [],
             }
             try:
                 observation, prepared, quality = _prepare_window(
@@ -829,187 +1155,199 @@ def curate_benchmark(
                     "numbered_asteroid_count": len(sky_rows),
                     "considered_numbers": [x["number"] for x in sky_objects],
                 }
-                for asteroid in sky_objects:
-                    truth_times = []
-                    for start, mid, end in zip(starts, mids, ends, strict=True):
-                        truth_times.extend((start, mid, end))
-                    # Horizons accepts duplicate UTC instants only once; retain a stable time-index map.
-                    unique_times = sorted(set(truth_times))
-                    hp = horizons_params(asteroid["number"], unique_times)
-                    hpath, hevidence = truth_client.get(HORIZONS_URL, hp)
-                    if not truth_records:
-                        observer = verify_horizons_observer(hpath.read_bytes())
-                    else:
-                        observer = verify_horizons_observer(hpath.read_bytes())
-                    hrows = parse_horizons_ephemeris(
-                        hpath.read_bytes(),
-                        expected_number=asteroid["number"],
-                        requested_utc=unique_times,
-                    )
-                    by_time = dict(zip(unique_times, hrows, strict=True))
-                    mids_truth = [by_time[t] for t in mids]
-                    eligibility = _speed_and_geometry(
-                        prepared,
-                        mids_truth,
-                        mids,
-                        config,
-                        int(phase02.values["preparation"]["roi_pixels"]),
-                    )
-                    reasons = list(eligibility["eligibility_reasons"])
-                    max_ellipse = [
-                        r["ellipse_major_3sigma_arcsec"]
-                        for r in mids_truth
-                        if r["ellipse_major_3sigma_arcsec"] is not None
-                    ]
-                    if len(max_ellipse) < 4 or max(max_ellipse, default=float("inf")) > 1.0:
-                        reasons.append("truth_uncertainty_missing_or_above_one_arcsec")
-                    magnitudes = [
-                        r["predicted_v"] for r in mids_truth if r["predicted_v"] is not None
-                    ]
-                    predicted_v = float(np.median(magnitudes)) if magnitudes else None
-                    crowded, crowding_fraction = _crowding(prepared, mids_truth, config)
-                    detail = {
-                        **eligibility,
-                        "reasons": sorted(set(reasons)),
-                        "predicted_v": predicted_v,
-                        "uncertainty_3sigma_arcsec_major_max": max(max_ellipse)
-                        if max_ellipse
-                        else None,
+
+                def process_object(
+                    asteroid: dict,
+                    *,
+                    _window=window,
+                    _wid=wid,
+                    _prepared=prepared,
+                    _starts=starts,
+                    _mids=mids,
+                    _ends=ends,
+                    _observation_set=record["observation_set"],
+                    _sky_evidence=sky_evidence,
+                ) -> dict:
+                    request_evidence_start = len(truth_client.evidence)
+                    try:
+                        candidate, truth, truth_artifact, window_case = _curate_truth_object(
+                            root,
+                            _window,
+                            _wid,
+                            _prepared,
+                            _starts,
+                            _mids,
+                            _ends,
+                            asteroid,
+                            truth_client,
+                            config,
+                            phase02,
+                            truth_dir,
+                            _observation_set,
+                            _sky_evidence,
+                            observer_source_bytes,
+                            observer_source_evidence,
+                        )
+                    except Exception as error:
+                        error.phase03_request_evidence = truth_client.evidence[
+                            request_evidence_start:
+                        ]
+                        raise
+                    return {
+                        "candidate": candidate,
+                        "truth": truth,
+                        "truth_artifact": truth_artifact,
+                        "window_case": window_case,
+                        "request_evidence": truth_client.evidence[request_evidence_start:],
                     }
-                    candidate = {
-                        "case_id": neutral_case_id(["|".join(_row_identity(r)) for r in window]),
-                        "window_id": wid,
-                        "window_start_utc": _utc(starts[0]),
-                        "object_number": asteroid["number"],
-                        "predicted_v": predicted_v,
-                        "speed_arcsec_min": eligibility["speed_arcsec_min"],
-                        "usable_frames": eligibility["usable_frames"],
-                        "missed_frames": eligibility["missed_frames"],
-                        "crowded": crowded,
-                        "crowding_fraction": crowding_fraction,
-                        "strata": [],
-                        "eligibility": detail,
-                        "observation_set": record.get("observation_set"),
-                        "truth_artifact": None,
-                        "truth_object": asteroid,
-                        "truth_exposures": mids_truth,
-                        "truth_sources": (sky_evidence, hevidence),
-                        "observer_metadata": observer,
-                    }
-                    if not detail["reasons"]:
-                        candidate["strata"] = list(assign_strata(candidate))
-                    truth = seal_record(
-                        {
-                            "schema_name": "benchmark_truth",
-                            "schema_version": 1,
-                            "case_id": candidate["case_id"],
-                            "window_id": wid,
-                            "object_number": asteroid["number"],
-                            "observer": "I41",
-                            "observer_metadata": observer,
-                            "coordinate_frame": "ICRF",
-                            "time_scale": "UTC",
-                            "exposures": [
-                                {
-                                    "exposure_id": item.exposure_id,
-                                    "start_utc": starts[i].isoformat().replace("+00:00", "Z"),
-                                    "midpoint_utc": mids[i].isoformat().replace("+00:00", "Z"),
-                                    "end_utc": ends[i].isoformat().replace("+00:00", "Z"),
-                                    "start_prediction": by_time[starts[i]],
-                                    "midpoint_prediction": mids_truth[i],
-                                    "end_prediction": by_time[ends[i]],
-                                }
-                                for i, item in enumerate(prepared)
-                            ],
-                            "sources": [
-                                {
-                                    "artifact": _descriptor(
-                                        sky_evidence,
-                                        kind="skybot_response",
-                                        media_type="application/json",
-                                    ),
-                                    "request_url": SKYBOT_URL,
-                                    "request_params": sky_evidence["request_params"],
-                                    "attempts": sky_evidence["attempts"],
-                                },
-                                {
-                                    "artifact": _descriptor(
-                                        hevidence,
-                                        kind="horizons_response",
-                                        media_type="application/json",
-                                    ),
-                                    "request_url": HORIZONS_URL,
-                                    "request_params": hevidence["request_params"],
-                                    "attempts": hevidence["attempts"],
-                                },
-                            ],
-                            "eligibility": detail,
-                            "strata": candidate["strata"],
-                        }
+
+                curated_objects, object_results, object_stop_reason = _process_preordered_objects(
+                    sky_objects, process_object
+                )
+                record["object_results"].extend(object_results)
+                for item in curated_objects:
+                    truth_records.append(
+                        {"record": item["truth"], "artifact": item["truth_artifact"]}
                     )
-                    truth_path = truth_dir / f"{candidate['case_id']}-{asteroid['number']}.json"
-                    atomic_json(truth_path, truth)
-                    truth_artifact = {
-                        "path": truth_path.relative_to(root).as_posix(),
-                        "sha256": sha256_file(truth_path)[0],
-                        "size_bytes": truth_path.stat().st_size,
-                        "kind": "benchmark_truth",
-                        "media_type": "application/json",
-                    }
-                    candidate["truth_artifact"] = truth_artifact
-                    truth_records.append({"record": truth, "artifact": truth_artifact})
-                    record["cases"].append(
-                        {
-                            "case_id": candidate["case_id"],
-                            "object_number": asteroid["number"],
-                            "eligibility": detail,
-                            "strata": candidate["strata"],
-                            "truth_artifact": truth_artifact,
-                        }
-                    )
-                    case_inventory.append(candidate)
+                    record["cases"].append(item["window_case"])
+                    case_inventory.append(item["candidate"])
+                if object_stop_reason is not None:
+                    stop_reason = object_stop_reason
+                    record["status"] = "stopped_on_budget"
+                    record["stop_reason"] = stop_reason
+                if record["status"] == "prepared" and any(
+                    item["status"] == "failed" for item in record["object_results"]
+                ):
+                    record["status"] = "prepared_with_truth_object_failures"
             except Exception as error:  # noqa: BLE001 - curation failures are preserved per window.
                 record["status"] = (
                     "truth_failed_after_preparation" if record["status"] == "prepared" else "failed"
                 )
                 record["failure"] = {"type": type(error).__name__, "reason": str(error)[:500]}
+                stop_reason = _truth_budget_stop_reason(error)
+            if prepared is not None:
+                window_trajectories = [
+                    [
+                        candidate["truth_exposures"][index]
+                        for candidate in case_inventory
+                        if candidate["window_id"] == wid
+                    ]
+                    for index in range(len(prepared))
+                ]
+                try:
+                    record["crowding"] = _crowding(prepared, window_trajectories, config)
+                except Exception as error:  # noqa: BLE001 - preserve the prepared window and block its stratum.
+                    record["crowding_failure"] = {
+                        "type": type(error).__name__,
+                        "reason": str(error)[:500],
+                    }
             record["elapsed_seconds"] = time.monotonic() - window_started
             windows_evidence.append(record)
             if (
                 time.monotonic() - caps["acquisition_started"]
                 >= config.raw["acquisition"]["active_seconds"]
             ):
-                windows_evidence.append({"status": "stopped_active_time_cap"})
+                stop_reason = "phase03_acquisition_deadline"
+            if time.monotonic() >= truth_client.deadline:
+                stop_reason = "phase03_truth_deadline"
+            if stop_reason is not None:
+                for skipped_index, skipped_window in enumerate(
+                    windows[candidate_index:window_limit], start=candidate_index + 1
+                ):
+                    skipped_id = _window_id(skipped_window)
+                    windows_evidence.append(
+                        {
+                            "window_id": skipped_id,
+                            "candidate_index": skipped_index,
+                            "selected_identities": [_row_identity(row) for row in skipped_window],
+                            "product_identities": [
+                                [str(value) for value in observation_identity(row)]
+                                for row in skipped_window
+                            ],
+                            "status": "not_processed_budget_exhausted",
+                            "failure": {"reason": stop_reason},
+                        }
+                    )
                 break
     finally:
         truth_client.close()
 
-    # Crowding is a relative inventory stratum; freeze the upper-quartile boundary before selection.
-    window_crowding = {
-        window_id: float(
-            np.median(
-                [c["crowding_fraction"] for c in case_inventory if c["window_id"] == window_id]
-            )
-        )
-        for window_id in {c["window_id"] for c in case_inventory}
-    }
-    crowd_values = list(window_crowding.values())
-    crowd_cut = float(np.quantile(crowd_values, 0.75)) if crowd_values else None
+    # Every prepared window contributes once, including zero-object and
+    # truth-failed windows. A missing statistic leaves the cut unavailable.
+    window_crowding, crowd_cut, crowding_complete, prepared_window_count = _inventory_crowding_cut(
+        windows_evidence
+    )
+    prepared_windows = [record for record in windows_evidence if "quality" in record]
     for case in case_inventory:
+        window_fraction = window_crowding.get(case["window_id"])
         case["crowded"] = bool(
-            crowd_cut is not None and window_crowding.get(case["window_id"], 0) >= crowd_cut
+            crowd_cut is not None and window_fraction is not None and window_fraction >= crowd_cut
         )
+        case["crowding_fraction_window"] = window_fraction
+        case["eligibility"]["crowding_window_fraction"] = window_fraction
         case["strata"] = list(assign_strata(case)) if not case["eligibility"]["reasons"] else []
         case["eligibility"]["crowding_upper_quartile_cut"] = crowd_cut
+        case["eligibility"]["crowding_inventory_window_count"] = prepared_window_count
+        if not crowding_complete:
+            case["eligibility"]["stratification_eligible"] = False
+            case["strata"] = []
+            case["eligibility"]["stratification_unavailable_reason"] = (
+                "prepared_window_crowding_statistic_missing"
+            )
+
+        truth_record = case["truth_record"]
+        truth_record["eligibility"] = case["eligibility"]
+        truth_record["strata"] = case["strata"]
+        sealed_truth = seal_record(
+            {key: value for key, value in truth_record.items() if key != "record_id"}
+        )
+        case["truth_record"] = sealed_truth
+        truth_path = root / case["truth_artifact"]["path"]
+        atomic_json(truth_path, sealed_truth)
+        case["truth_artifact"]["sha256"] = sha256_file(truth_path)[0]
+        case["truth_artifact"]["size_bytes"] = truth_path.stat().st_size
+        for truth_entry in truth_records:
+            if (
+                truth_entry["record"]["case_id"] == case["case_id"]
+                and truth_entry["record"]["window_id"] == case["window_id"]
+                and truth_entry["record"]["object_number"] == case["object_number"]
+            ):
+                truth_entry["record"] = sealed_truth
+                truth_entry["artifact"] = case["truth_artifact"]
+        for window_record in windows_evidence:
+            if window_record.get("window_id") == case["window_id"]:
+                for window_case in window_record.get("cases", []):
+                    if (
+                        window_case.get("case_id") == case["case_id"]
+                        and window_case.get("object_number") == case["object_number"]
+                    ):
+                        window_case.update(
+                            {
+                                "eligibility": case["eligibility"],
+                                "strata": case["strata"],
+                                "truth_artifact": case["truth_artifact"],
+                            }
+                        )
 
     eligible_cases = [c for c in case_inventory if c["strata"]]
-    selected = select_stratified(eligible_cases, target_cases=config.raw["selection"]["max_cases"])
+    inventory_complete = (
+        stop_reason is None
+        and len(windows_evidence) == window_limit
+        and not any(
+            record.get("status") == "not_processed_budget_exhausted" for record in windows_evidence
+        )
+    )
+    selected = select_stratified(
+        eligible_cases if inventory_complete else [],
+        target_cases=config.raw["selection"]["max_cases"],
+    )
     unique_objects = {c["object_number"] for c in selected["cases"]}
     unique_windows = {c["window_id"] for c in selected["cases"]}
     populated = {s for c in selected["cases"] for s in c["strata"]}
     mins = config.raw["selection"]
     minimums_met = (
-        len(selected["cases"]) >= mins["minimum_cases"]
+        inventory_complete
+        and len(selected["cases"]) >= mins["minimum_cases"]
         and len(unique_objects) >= mins["minimum_objects"]
         and len(unique_windows) >= mins["minimum_windows"]
         and len(populated) >= mins["minimum_strata"]
@@ -1017,7 +1355,7 @@ def curate_benchmark(
     )
     bundle_root = root / "runs/phase03/blind-bundles"
     bundle_root.mkdir(parents=True, exist_ok=True)
-    for case in selected["cases"]:
+    for case in selected["cases"] if minimums_met else []:
         directory = bundle_root / case["case_id"]
         config_path = root / config.raw["engine"]["config_path"]
         bundle = export_bundle(
@@ -1101,6 +1439,13 @@ def curate_benchmark(
                 "numbered_asteroids_per_window": 20,
                 "selected_cases": [c["case_id"] for c in selected["cases"]],
                 "crowding_upper_quartile_cut": crowd_cut,
+                "crowding_statistic_window_ids": [
+                    record["window_id"] for record in prepared_windows
+                ],
+                "crowding_statistic_window_count": prepared_window_count,
+                "crowding_statistic_complete": crowding_complete,
+                "candidate_inventory_complete": inventory_complete,
+                "candidate_inventory_stop_reason": stop_reason,
                 "detection_results_consulted": False,
                 "known_object_predictions_used_for_candidate_formation": False,
             },
@@ -1146,6 +1491,9 @@ def curate_benchmark(
                 - truth_client.started_at,
                 "product_pairs": len(caps["pair_identities"]),
                 "product_cache_reused": caps["product_cache_reused"],
+                "product_transfer_failures": caps["product_transfer_failures"],
+                "candidate_inventory_complete": inventory_complete,
+                "candidate_inventory_stop_reason": stop_reason,
                 "product_bytes": caps["transferred_bytes"],
                 "product_bytes_transferred_this_execution": caps["transferred_bytes_this_run"],
                 "acquisition_elapsed_seconds_cap_charged_upper_bound": time.monotonic()
@@ -1153,6 +1501,7 @@ def curate_benchmark(
             },
         }
     )
+    validate_record(inventory, "benchmark_inventory")
     inventory_path = vault / "inventory.json"
     atomic_json(inventory_path, inventory)
     if freeze is not None:

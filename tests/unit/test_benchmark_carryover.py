@@ -59,6 +59,34 @@ def test_budget_carryover_is_hash_linked_and_preserves_prior_consumption(tmp_pat
     assert artifact["sha256"] == sha256_file(path)[0]
 
 
+def test_budget_carryover_rejects_symlinked_source_file(tmp_path):
+    document = _document(tmp_path)
+    actual_path = tmp_path / "runs/phase03/carryover-actual.json"
+    alias_path = tmp_path / "runs/phase03/carryover.json"
+    actual_path.parent.mkdir(parents=True)
+    actual_path.write_text(json.dumps(document) + "\n")
+    alias_path.symlink_to(actual_path.name)
+    config = load_config(PROJECT / "configs/phase03/benchmark.toml", PROJECT)
+
+    with pytest.raises(ValueError, match="symlink"):
+        _load_budget_carryover(tmp_path, alias_path, config)
+
+
+def test_budget_carryover_rejects_symlinked_prior_attempt(tmp_path):
+    document = _document(tmp_path)
+    attempt = tmp_path / document["source_attempt_path"]
+    actual_attempt = attempt.with_name("aborted-actual.json")
+    attempt.rename(actual_attempt)
+    attempt.symlink_to(actual_attempt.name)
+    path = tmp_path / "runs/phase03/carryover.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(document) + "\n")
+    config = load_config(PROJECT / "configs/phase03/benchmark.toml", PROJECT)
+
+    with pytest.raises(ValueError, match="symlink"):
+        _load_budget_carryover(tmp_path, path, config)
+
+
 def test_interrupted_budget_carryover_accepts_explicit_request_upper_bound(tmp_path):
     document = _document(tmp_path)
     document.update(

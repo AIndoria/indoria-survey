@@ -81,8 +81,16 @@ class ArchiveClient:
             raise OfflineError("offline_refresh_invalid")
         key = request_key(url, params)
         byte_limit = self.max_bytes if max_bytes is None else max_bytes
-        if type(byte_limit) is not int or not 0 < byte_limit <= self.max_bytes:
+        if type(byte_limit) is not int or not 0 <= byte_limit <= self.max_bytes:
             raise IntegrityError("invalid_request_byte_limit")
+        self.last_evidence = {
+            "request_url": url,
+            "canonical_params": params,
+            "request_key": key,
+            "cache_hit": False,
+            "bytes_received": 0,
+            "attempts": [],
+        }
         index = self.cache / f"{key}.json"
         if index.exists() and not refresh:
             rec = json.loads(index.read_text())
@@ -99,6 +107,7 @@ class ArchiveClient:
                     "canonical_params": params,
                     "request_key": key,
                     "cache_hit": True,
+                    "bytes_received": 0,
                     "source_service": rec.get("source_service", "irsa_ztf"),
                     "response_headers": rec.get(
                         "response_headers",
@@ -118,9 +127,21 @@ class ArchiveClient:
                 return p, h, n
         elif offline:
             raise OfflineError("offline_cache_miss")
+        if byte_limit == 0:
+            self.last_evidence = {
+                "request_url": url,
+                "canonical_params": params,
+                "request_key": key,
+                "cache_hit": False,
+                "bytes_received": 0,
+                "error": "request_byte_budget_exhausted",
+                "attempts": [],
+            }
+            raise IntegrityError("request_byte_budget_exhausted")
         deadline = time.monotonic() + self.timeout
         attempts = []
         last = None
+        bytes_received_total = 0
         client = httpx.AsyncClient(
             timeout=httpx.Timeout(20, connect=10),
             follow_redirects=False,
@@ -139,6 +160,8 @@ class ArchiveClient:
                     retry_after = None
                     temp = self.raw / f".{uuid.uuid4().hex}.part"
                     temp.parent.mkdir(parents=True, exist_ok=True)
+                    attempt_size = 0
+                    attempt_accounted = False
                     try:
                         target_url = url
                         for redirects in range(3):
@@ -166,18 +189,31 @@ class ArchiveClient:
                                     != "identity"
                                 ):
                                     raise ArchiveError("unexpected_content_encoding")
+                                attempt_limit = byte_limit - bytes_received_total
                                 declared = resp.headers.get("content-length")
-                                if declared and int(declared) > byte_limit:
+                                if declared and int(declared) > attempt_limit:
                                     raise IntegrityError("content_length_over_limit")
                                 h = hashlib.sha256()
                                 size = 0
                                 with temp.open("wb") as f:
-                                    async for block in resp.aiter_bytes():
+                                    chunk_size = min(64 * 1024, attempt_limit)
+                                    async for block in resp.aiter_bytes(chunk_size=chunk_size):
                                         size += len(block)
-                                        if size > byte_limit:
+                                        attempt_size = size
+                                        if bytes_received_total + size > byte_limit:
                                             raise IntegrityError("response_over_limit")
                                         f.write(block)
                                         h.update(block)
+                                        # Without Content-Length, stop at the exact
+                                        # allowance instead of reading another chunk
+                                        # to discover whether an extra byte exists.
+                                        if (
+                                            declared is None
+                                            and bytes_received_total + size == byte_limit
+                                        ):
+                                            raise IntegrityError(
+                                                "response_reaches_unknown_byte_limit"
+                                            )
                                     f.flush()
                                     os.fsync(f.fileno())
                                 if declared and size != int(declared):
@@ -196,6 +232,8 @@ class ArchiveClient:
                                 ):
                                     raise ArchiveError("invalid_fits_payload")
                                 digest = h.hexdigest()
+                                bytes_received_total += size
+                                attempt_accounted = True
                                 dest = publish(
                                     temp,
                                     self.raw,
@@ -214,6 +252,7 @@ class ArchiveClient:
                                     "canonical_params": params,
                                     "request_key": key,
                                     "cache_hit": False,
+                                    "bytes_received": bytes_received_total,
                                     "source_service": "irsa_ztf",
                                     "url": str(resp.url),
                                     "status": resp.status_code,
@@ -267,10 +306,13 @@ class ArchiveClient:
                         if temp.exists():
                             temp.unlink()
                         last = exc
+                        if not attempt_accounted:
+                            bytes_received_total += attempt_size
                         attempt_evidence = {
                             "attempt": attempt + 1,
                             "error": type(exc).__name__,
                             "status": status_code,
+                            "bytes": attempt_size,
                             "response_headers": response_headers,
                         }
                         attempts.append(attempt_evidence)
@@ -283,6 +325,7 @@ class ArchiveClient:
                             "source_service": "irsa_ztf",
                             "cache_hit": False,
                             "attempts": attempts.copy(),
+                            "bytes_received": bytes_received_total,
                             "error": f"{type(exc).__name__}:{status_code}",
                         }
                         if status_code is not None and status_code not in (
@@ -330,6 +373,11 @@ class ArchiveClient:
                             "kind": kind,
                             "source_service": "irsa_ztf",
                             "cache_hit": False,
+                            "bytes_received": (
+                                bytes_received_total
+                                if attempt_accounted
+                                else bytes_received_total + attempt_size
+                            ),
                             "attempts": attempts
                             + [
                                 {

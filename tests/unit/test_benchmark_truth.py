@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import UTC, datetime
 
@@ -72,21 +73,124 @@ def test_horizons_requests_exact_utc_instants_and_i41_site():
 
 
 def test_horizons_site_echo_must_match_i41_coordinates():
-    from indoria.benchmark.truth import verify_horizons_observer
+    from indoria.benchmark.truth import MPC_OBSCODES_URL, verify_horizons_observer
+
+    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
+    source_evidence = {
+        "schema_name": "phase03_authoritative_observatory_source",
+        "schema_version": 1,
+        "source_uri": MPC_OBSCODES_URL,
+        "retrieved_at_utc": "2026-11-06T00:00:00Z",
+        "response_url": MPC_OBSCODES_URL,
+        "media_type": "text/plain",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "size_bytes": len(source_bytes),
+    }
 
     body = json.dumps(
         {
             "result": "Center-site name: Palomar Mountain--ZTF\nCenter geodetic : 243.1402, 33.3572755, 1.66552 {E-lon(deg),Lat(deg),Alt(km)}"
         }
     ).encode()
-    assert verify_horizons_observer(body)["altitude_km"] == 1.66552
+    verified = verify_horizons_observer(
+        body, source_bytes=source_bytes, source_evidence=source_evidence
+    )
+    assert verified["altitude_km"] == 1.66552
+    assert verified["authoritative_source"]["source_sha256"] == source_evidence["sha256"]
+    assert verified["authoritative_source"]["source_size_bytes"] == len(source_bytes)
+    assert verified["original_i41_constants"] == {
+        "longitude_east_deg": 243.14022,
+        "rho_cos_phi": 0.836322,
+        "rho_sin_phi": 0.546875,
+    }
+    assert abs(verified["comparison"]["rho_cos_delta"]) < verified["tolerances"]["rho_component"]
     bad = json.dumps(
         {
             "result": "Center-site name: Palomar Observatory\nCenter geodetic : 243.1402, 33.3572755, 1.66552 {E-lon(deg),Lat(deg),Alt(km)}"
         }
     ).encode()
     with pytest.raises(ValueError):
-        verify_horizons_observer(bad)
+        verify_horizons_observer(bad, source_bytes=source_bytes, source_evidence=source_evidence)
+
+
+def test_horizons_site_verification_requires_hash_checked_source_bytes():
+    from indoria.benchmark.truth import MPC_OBSCODES_URL, verify_horizons_observer
+
+    body = json.dumps(
+        {
+            "result": "Center-site name: Palomar Mountain--ZTF\nCenter geodetic : 243.1402, 33.3572755, 1.66552 {E-lon(deg),Lat(deg),Alt(km)}"
+        }
+    ).encode()
+    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
+    evidence = {
+        "schema_name": "phase03_authoritative_observatory_source",
+        "schema_version": 1,
+        "source_uri": MPC_OBSCODES_URL,
+        "retrieved_at_utc": "2026-11-06T00:00:00Z",
+        "response_url": MPC_OBSCODES_URL,
+        "media_type": "text/plain",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "size_bytes": len(source_bytes),
+    }
+    with pytest.raises(TypeError):
+        verify_horizons_observer(body)
+    tampered = {**evidence, "sha256": "0" * 64}
+    with pytest.raises(ValueError, match="source identity"):
+        verify_horizons_observer(body, source_bytes=source_bytes, source_evidence=tampered)
+
+
+def test_persisted_i41_provenance_rechecks_source_and_horizons_bytes(tmp_path):
+    from indoria.benchmark.truth import (
+        HORIZONS_URL,
+        MPC_OBSCODES_PATH,
+        MPC_OBSCODES_URL,
+        verify_horizons_observer,
+        verify_i41_truth_provenance,
+    )
+
+    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
+    evidence = {
+        "schema_name": "phase03_authoritative_observatory_source",
+        "schema_version": 1,
+        "source_uri": MPC_OBSCODES_URL,
+        "retrieved_at_utc": "2026-11-06T00:00:00Z",
+        "response_url": MPC_OBSCODES_URL,
+        "media_type": "text/plain",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "size_bytes": len(source_bytes),
+    }
+    source_path = tmp_path / MPC_OBSCODES_PATH
+    source_path.parent.mkdir(parents=True)
+    source_path.write_bytes(source_bytes)
+    body = json.dumps(
+        {
+            "result": "Center-site name: Palomar Mountain--ZTF\nCenter geodetic : 243.1402, 33.3572755, 1.66552 {E-lon(deg),Lat(deg),Alt(km)}"
+        }
+    ).encode()
+    horizons_path = tmp_path / "runs/horizons.json"
+    horizons_path.parent.mkdir(parents=True)
+    horizons_path.write_bytes(body)
+    observer = verify_horizons_observer(body, source_bytes=source_bytes, source_evidence=evidence)
+    truth = {
+        "observer_metadata": observer,
+        "sources": [
+            {
+                "request_url": HORIZONS_URL,
+                "artifact": {
+                    "path": "runs/horizons.json",
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                    "size_bytes": len(body),
+                    "kind": "horizons_response",
+                    "media_type": "application/json",
+                },
+            }
+        ],
+    }
+
+    verify_i41_truth_provenance(tmp_path, truth)
+    source_path.write_bytes(source_bytes + b"changed")
+    with pytest.raises(ValueError, match="artifact integrity"):
+        verify_i41_truth_provenance(tmp_path, truth)
 
 
 def test_skybot_actual_hms_and_dms_labels():
@@ -152,6 +256,58 @@ def test_horizons_timestamp_mismatch_is_rejected():
             expected_number=12345,
             requested_utc=[datetime(2018, 8, 3, 7, 37, 25, tzinfo=UTC)],
         )
+
+
+def test_horizons_tlist_and_parser_preserve_leap_second_instants():
+    from astropy.time import Time
+
+    from indoria.benchmark.truth import horizons_params, parse_horizons_ephemeris
+
+    requested = [
+        Time("2016-12-31T23:59:60.000", format="isot", scale="utc"),
+        Time("2017-01-01T00:00:00.000", format="isot", scale="utc"),
+    ]
+    params = dict(horizons_params(12345, requested))
+    assert "'2016-Dec-31 23:59:60.000'" in params["TLIST"]
+    assert "'2017-Jan-01 00:00:00.000'" in params["TLIST"]
+    body = json.dumps(
+        {
+            "result": (
+                "Target body name: 12345 (test)\n$$SOE\n"
+                "2016-Dec-31 23:59:60.000 m 1 2 19 0.1 0.1 0.1 0.2 0.1 20 0.1\n"
+                "2017-Jan-01 00:00:00.000 m 1.1 2 19 0.1 0.1 0.1 0.2 0.1 20 0.1\n"
+                "$$EOE"
+            )
+        }
+    ).encode()
+    rows = parse_horizons_ephemeris(body, expected_number=12345, requested_utc=requested)
+    assert rows[0]["time_utc"] == "2016-12-31T23:59:60Z"
+    from indoria.benchmark.schemas import _utc
+
+    _utc(rows[0]["time_utc"])
+
+
+def test_i41_source_snapshot_requires_exact_record_and_identity():
+    import hashlib
+
+    from indoria.benchmark.truth import MPC_OBSCODES_URL, parse_i41_observatory_source
+
+    source_bytes = b"I41 243 08 24.792 0.836322 0.546875 Palomar Mountain--ZTF\n"
+    evidence = {
+        "schema_name": "phase03_authoritative_observatory_source",
+        "schema_version": 1,
+        "source_uri": MPC_OBSCODES_URL,
+        "retrieved_at_utc": "2026-11-06T00:00:00Z",
+        "response_url": MPC_OBSCODES_URL,
+        "media_type": "text/plain",
+        "sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "size_bytes": len(source_bytes),
+    }
+    record = parse_i41_observatory_source(source_bytes, evidence)
+    assert record["record"]["longitude_east_deg"] == 243.14022
+    assert record["record"]["rho_cos_phi"] == 0.836322
+    with pytest.raises(ValueError, match="source evidence is missing"):
+        parse_i41_observatory_source(source_bytes, None)
 
 
 @pytest.mark.parametrize("marker", ["r", "e", "t", "s", "*m", "Ct"])

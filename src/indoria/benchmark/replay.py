@@ -9,6 +9,7 @@ from pathlib import Path
 
 from indoria.benchmark.runner import run_case
 from indoria.benchmark.schemas import canonical_sha256, validate_record, verify_artifact
+from indoria.benchmark.truth import verify_i41_truth_provenance
 from indoria.experiments.provenance import source_identity
 
 
@@ -30,7 +31,9 @@ def _science_projection(table: dict, kind: str) -> dict:
 def _verify_input_freeze(root: Path, record: dict) -> dict:
     for case in record["cases"]:
         verify_artifact(root, case["bundle"])
-        verify_artifact(root, case["truth"])
+        truth_path = verify_artifact(root, case["truth"])
+        truth = validate_record(json.loads(truth_path.read_text("utf-8")), "benchmark_truth")
+        verify_i41_truth_provenance(root, truth)
     return {
         "status": record["status"],
         "minimums_met": record["minimums_met"],

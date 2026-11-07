@@ -127,7 +127,7 @@ def test_truth_schema_accepts_and_checks_prediction_timestamps():
         "window_id": "window-1",
         "object_number": 12345,
         "observer": "I41",
-        "observer_metadata": {},
+        "observer_metadata": {"synthetic": True},
         "coordinate_frame": "ICRF",
         "time_scale": "UTC",
         "exposures": [
@@ -148,6 +148,10 @@ def test_truth_schema_accepts_and_checks_prediction_timestamps():
     }
 
     assert seal_record(record)["schema_name"] == "benchmark_truth"
+
+    missing_observer_evidence = {**record, "observer_metadata": {}}
+    with pytest.raises(ValueError, match="I41 authoritative observer evidence"):
+        seal_record(missing_observer_evidence)
 
     mismatched = {**record, "exposures": [dict(exposure) for exposure in record["exposures"]]}
     mismatched["exposures"][0]["midpoint_prediction"] = {
@@ -171,6 +175,23 @@ def test_artifact_hash_size_and_containment(tmp_path):
     assert verify_artifact(tmp_path, d) == p
     with pytest.raises(ValueError):
         verify_artifact(tmp_path, {**d, "path": "../x.json"})
+
+
+def test_artifact_verifier_rejects_symlink_even_when_target_is_inside_root(tmp_path):
+    target = tmp_path / "real.json"
+    target.write_text("{}")
+    link = tmp_path / "alias.json"
+    link.symlink_to(target)
+    artifact = {
+        "path": "alias.json",
+        "sha256": hashlib.sha256(b"{}").hexdigest(),
+        "size_bytes": 2,
+        "kind": "test",
+        "media_type": "application/json",
+    }
+
+    with pytest.raises(ValueError, match="symlinked"):
+        verify_artifact(tmp_path, artifact)
 
 
 def test_truth_fields_denied_and_output_freeze_sealed(tmp_path):

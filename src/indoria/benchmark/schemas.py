@@ -10,6 +10,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import astropy.units as u
+from astropy.time import Time
+
 SCHEMAS = {
     "benchmark_inventory": {
         "schema_name",
@@ -355,6 +358,30 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or not isinstance(value["strata"], list)
         ):
             raise ValueError("truth observer or eligibility evidence is incomplete")
+        if value["observer_metadata"].get("synthetic") is not True:
+            from indoria.benchmark.truth import MPC_OBSCODES_URL
+
+            observer = value["observer_metadata"]
+            source = observer.get("authoritative_source")
+            sidecar = source.get("evidence") if isinstance(source, dict) else None
+            artifact = source.get("artifact") if isinstance(source, dict) else None
+            if (
+                not isinstance(source, dict)
+                or not isinstance(sidecar, dict)
+                or not isinstance(artifact, dict)
+                or sidecar.get("source_uri") != MPC_OBSCODES_URL
+                or sidecar.get("response_url") != MPC_OBSCODES_URL
+                or sidecar.get("sha256") != source.get("source_sha256")
+                or sidecar.get("size_bytes") != source.get("source_size_bytes")
+                or artifact.get("sha256") != source.get("source_sha256")
+                or artifact.get("size_bytes") != source.get("source_size_bytes")
+                or artifact.get("kind") != "i41_observatory_code_source"
+                or observer.get("mpc_code") != "I41"
+                or not isinstance(observer.get("comparison"), dict)
+                or not isinstance(observer.get("tolerances"), dict)
+            ):
+                raise ValueError("I41 authoritative observer evidence is missing or inconsistent")
+            _artifact(artifact)
         if not isinstance(value["sources"], list) or not value["sources"]:
             raise ValueError("truth source provenance is required")
         exposure_ids = []
@@ -410,12 +437,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     _utc(prediction["time_utc"])
                     exposure_time_key = key.removesuffix("_prediction") + "_utc"
                     if exposure_time_key in exposure:
-                        delta = abs(
-                            (
-                                datetime.fromisoformat(prediction["time_utc"])
-                                - datetime.fromisoformat(exposure[exposure_time_key])
-                            ).total_seconds()
+                        predicted_time = Time(
+                            prediction["time_utc"].removesuffix("Z"), format="isot", scale="utc"
                         )
+                        exposure_time = Time(
+                            exposure[exposure_time_key].removesuffix("Z"),
+                            format="isot",
+                            scale="utc",
+                        )
+                        delta = abs((predicted_time.tai - exposure_time.tai).to_value(u.s))
                         if delta > 0.001:
                             raise ValueError("Horizons prediction timestamp mismatch")
                 ra, dec = prediction["ra_deg"], prediction["dec_deg"]
@@ -759,7 +789,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
 def _utc(value: Any) -> None:
     if not isinstance(value, str) or not value.endswith("Z"):
         raise ValueError("record timestamp must be explicit UTC")
-    parsed = datetime.fromisoformat(value)
+    stamp = value.removesuffix("Z")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        try:
+            Time(stamp, format="isot", scale="utc")
+        except ValueError as error:
+            raise ValueError("record timestamp must be explicit UTC") from error
+        return
     if parsed.utcoffset() is None or parsed.utcoffset().total_seconds() != 0:
         raise ValueError("record timestamp must be UTC")
 
@@ -776,9 +814,14 @@ def verify_artifact(root: Path, record: dict) -> Path:
     p = Path(record["path"])
     if p.is_absolute() or ".." in p.parts or not record["path"]:
         raise ValueError("artifact path must be contained and relative")
-    q = (root / p).resolve()
+    q = root.resolve()
+    for part in p.parts:
+        q = q / part
+        if q.is_symlink():
+            raise ValueError("artifact unavailable or symlinked")
+    q = q.resolve()
     q.relative_to(root.resolve())
-    if q.is_symlink() or not q.is_file():
+    if not q.is_file():
         raise ValueError("artifact unavailable or symlinked")
     h = hashlib.sha256(q.read_bytes()).hexdigest()
     if q.stat().st_size != record["size_bytes"] or h != record["sha256"]:

@@ -19,6 +19,7 @@ from indoria.benchmark.schemas import (
     validate_record,
     verify_artifact,
 )
+from indoria.benchmark.truth import verify_i41_truth_provenance
 
 MATCH_RADIUS_ARCSEC = 2.0
 
@@ -566,6 +567,7 @@ def score_benchmark(
         if hashlib.sha256(truth_path.read_bytes()).hexdigest() != frozen_case["truth"]["sha256"]:
             raise ValueError("truth artifact hash mismatch")
         truth_record = validate_record(json.loads(truth_path.read_text("utf-8")), "benchmark_truth")
+        verify_i41_truth_provenance(workspace, truth_record)
         case = {
             **frozen_case,
             "truth_record": truth_record,

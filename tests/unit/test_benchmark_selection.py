@@ -1,4 +1,11 @@
-from indoria.benchmark.selection import assign_strata, neutral_case_id, numeric_asteroids
+import pytest
+
+from indoria.benchmark.selection import (
+    assign_strata,
+    neutral_case_id,
+    numeric_asteroids,
+    select_stratified,
+)
 
 
 def test_sorted_numbered_objects_before_quota():
@@ -16,6 +23,61 @@ def test_overlapping_tags_and_order():
     assert assign_strata(
         {"speed_arcsec_min": 0.4, "predicted_v": 20, "crowded": True, "usable_frames": 4}
     ) == ("slow", "faint", "crowded", "incomplete")
+
+
+@pytest.mark.parametrize(
+    ("magnitude", "expected"),
+    [
+        (None, ()),
+        (18.5, ("slow", "bright_clean")),
+        (18.5001, ("slow",)),
+        (19.0, ("slow", "faint")),
+        (21.5, ("slow", "faint")),
+        (21.5001, ()),
+    ],
+)
+def test_magnitude_bounds_gate_all_strata(magnitude, expected):
+    case = {
+        "speed_arcsec_min": 0.4,
+        "predicted_v": magnitude,
+        "crowded": False,
+        "usable_frames": 6,
+    }
+    assert assign_strata(case) == expected
+
+
+def test_priority_assignment_does_not_reenter_full_lower_priority_quota():
+    def case(number, window, start, tags):
+        return {
+            "object_number": number,
+            "window_id": window,
+            "window_start_utc": start,
+            "strata": tags,
+        }
+
+    # Three slow+faint cases have the same first-priority category. Once the
+    # slow quota is full, the third must not re-enter the faint quota ahead of
+    # a genuinely faint-first case. The overlapping tags remain diagnostic.
+    cases = [
+        case(30, "w3", "2020-01-03", ["slow", "faint"]),
+        case(20, "w2", "2020-01-02", ["slow", "faint"]),
+        case(10, "w1", "2020-01-01", ["slow", "faint"]),
+        case(40, "w4", "2020-01-04", ["faint"]),
+        # This earlier duplicate object/window cannot displace the ordered
+        # first case and verifies both fixed identity constraints.
+        case(10, "w1", "2019-12-31", ["fast"]),
+    ]
+
+    selected = select_stratified(cases)
+
+    assert [(c["object_number"], c["window_id"]) for c in selected["cases"]] == [
+        (10, "w1"),
+        (20, "w2"),
+        (40, "w4"),
+    ]
+    assert selected["stratum_counts"]["slow"] == 2
+    assert selected["stratum_counts"]["faint"] == 1
+    assert selected["cases"][0]["strata"] == ["slow", "faint"]
 
 
 def test_phase03_windows_exclude_only_exact_phase02_set():

@@ -14,6 +14,8 @@ dist/
 data/raw/
 data/cache/
 data/derived/
+data/reference/mpc-observatory-codes.txt
+data/reference/mpc-observatory-codes.evidence.json
 runs/
 *.part
 *.tmp

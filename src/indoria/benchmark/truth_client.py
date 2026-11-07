@@ -189,9 +189,9 @@ class TruthClient:
                 }
             )
             return path, rec
-        self.request_count += 1
-        if self.request_count > self.max_requests:
+        if self.request_count >= self.max_requests:
             raise TruthRequestError("truth_request_cap_exceeded")
+        self.request_count += 1
         attempts = []
         for n in range(1, self.attempts_per_request + 1):
             if time.monotonic() >= self.deadline:

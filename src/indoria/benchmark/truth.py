@@ -2,14 +2,34 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+
+import astropy.units as u
+from astropy.coordinates import EarthLocation
+from astropy.time import Time
 
 SKYBOT_URL = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 HORIZONS_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
+MPC_OBSCODES_URL = "https://vo.imcce.fr/webservices/data/displayIAUObsCodes.php"
+MPC_OBSCODES_PATH = Path("data/reference/mpc-observatory-codes.txt")
+MPC_OBSCODES_EVIDENCE_PATH = Path("data/reference/mpc-observatory-codes.evidence.json")
+I41_ORIGINAL_CONSTANTS = {
+    "longitude_east_deg": 243.14022,
+    "rho_cos_phi": 0.836322,
+    "rho_sin_phi": 0.546875,
+}
+_I41_COORDINATE_TOLERANCES = {
+    "longitude_deg": 0.001,
+    "latitude_deg": 0.001,
+    "altitude_km": 0.01,
+    "rho_component": 0.00001,
+}
 _HORIZONS_ROW_MARKERS = {
     "*",
     "C",
@@ -26,14 +46,20 @@ _HORIZONS_ROW_MARKERS = {
 
 
 def skybot_params(
-    epoch_utc: datetime, ra_deg: float, dec_deg: float, radius_deg: float
+    epoch_utc: datetime | Time, ra_deg: float, dec_deg: float, radius_deg: float
 ) -> list[tuple[str, str]]:
-    if (
-        epoch_utc.tzinfo is None
-        or epoch_utc.utcoffset() is None
-        or epoch_utc.utcoffset().total_seconds() != 0
-    ):
-        raise ValueError("SkyBoT TIME must be UTC")
+    if isinstance(epoch_utc, Time):
+        if not epoch_utc.isscalar:
+            raise ValueError("SkyBoT TIME must be a scalar UTC instant")
+        stamp = epoch_utc.utc.isot + "Z"
+    else:
+        if (
+            epoch_utc.tzinfo is None
+            or epoch_utc.utcoffset() is None
+            or epoch_utc.utcoffset().total_seconds() != 0
+        ):
+            raise ValueError("SkyBoT TIME must be UTC")
+        stamp = epoch_utc.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     if not (
         math.isfinite(ra_deg)
         and 0 <= ra_deg < 360
@@ -43,7 +69,6 @@ def skybot_params(
         raise ValueError("invalid J2000 cone center")
     if not (math.isfinite(radius_deg) and 0 < radius_deg <= 2):
         raise ValueError("invalid bounded cone radius")
-    stamp = epoch_utc.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     # SkyBoT requires its documented nonstandard controls alongside SCS parameters.
     return [
         ("-observer", "I41"),
@@ -153,20 +178,37 @@ def parse_horizons_json(body: bytes, *, expected_command: str) -> dict:
     return obj
 
 
-def horizons_params(object_number: int, utc_times: list[datetime]) -> list[tuple[str, str]]:
+def _as_utc_time(value: datetime | Time) -> Time:
+    if isinstance(value, Time):
+        return value.utc
+    if value.tzinfo is None or value.utcoffset() is None or value.utcoffset().total_seconds() != 0:
+        raise ValueError("time must be explicit UTC")
+    return Time(value.astimezone(UTC), scale="utc")
+
+
+def utc_time_stamp(value: datetime | Time, *, milliseconds: bool = False) -> str:
+    """Format an exact Astropy UTC instant, including a leap second when present."""
+    stamp = _as_utc_time(value)
+    stamp.precision = 3 if milliseconds else 0
+    result = stamp.isot
+    return result
+
+
+def _time_key(value: datetime | Time) -> tuple[float, float]:
+    tai = _as_utc_time(value).tai
+    return float(tai.jd1), float(tai.jd2)
+
+
+def horizons_params(object_number: int, utc_times: list[datetime | Time]) -> list[tuple[str, str]]:
     if not isinstance(object_number, int) or isinstance(object_number, bool) or object_number <= 0:
         raise ValueError("Horizons primary target must be a numbered small body")
-    if not utc_times or any(
-        t.tzinfo is None or t.utcoffset() is None or t.utcoffset().total_seconds() != 0
-        for t in utc_times
-    ):
+    if not utc_times:
         raise ValueError("Horizons times must be explicit UTC")
     stamps = []
     for value in utc_times:
-        timestamp = value.astimezone(UTC)
-        stamps.append(
-            timestamp.strftime("%Y-%b-%d %H:%M:%S") + f".{timestamp.microsecond // 1000:03d}"
-        )
+        timestamp = _as_utc_time(value)
+        timestamp.precision = 3
+        stamps.append(timestamp.strftime("%Y-%b-%d %H:%M:%S.%f"))
     return [
         ("format", "json"),
         ("COMMAND", f"'{object_number};'"),
@@ -188,11 +230,10 @@ def horizons_params(object_number: int, utc_times: list[datetime]) -> list[tuple
 def verify_horizons_observer(
     body: bytes,
     *,
-    expected_name: str = "Palomar Mountain--ZTF",
-    expected_lon_east_deg: float = 243.1402,
-    expected_lat_deg: float = 33.3572755,
-    tolerance_deg: float = 0.001,
+    source_bytes: bytes,
+    source_evidence: dict,
 ) -> dict:
+    source = parse_i41_observatory_source(source_bytes, source_evidence)
     obj = json.loads(body)
     text = obj.get("result") if isinstance(obj, dict) else None
     if not isinstance(text, str):
@@ -206,32 +247,218 @@ def verify_horizons_observer(
         (line.split(":", 1)[1].strip() for line in lines if line.startswith("Center geodetic :")),
         None,
     )
-    if "wldini(): error" in text.lower() or name != expected_name or geodetic is None:
+    if "wldini(): error" in text.lower() or name != source["name"] or geodetic is None:
         raise ValueError("Horizons observer site identity mismatch")
     try:
         parts = [float(x.strip()) for x in geodetic.split("{", 1)[0].split(",")]
         lon, lat, alt = parts
     except (ValueError, TypeError) as e:
         raise ValueError("invalid Horizons observer coordinates") from e
-    delta_lon = (lon - expected_lon_east_deg + 180) % 360 - 180
-    if abs(delta_lon) > tolerance_deg or abs(lat - expected_lat_deg) > tolerance_deg:
+    delta_lon = (lon - source["longitude_east_deg"] + 180) % 360 - 180
+    if abs(delta_lon) > _I41_COORDINATE_TOLERANCES["longitude_deg"]:
         raise ValueError("Horizons observer coordinates mismatch")
+    # MPC rho terms describe geocentric position in units of Earth's equatorial
+    # radius. Convert them back to WGS84 geodetic coordinates and compare with
+    # the exact Horizons echo. The source is rounded to six decimal places.
+    equatorial_radius_km = 6378.137
+    longitude_rad = math.radians(source["longitude_east_deg"])
+    x = equatorial_radius_km * source["rho_cos_phi"] * math.cos(longitude_rad)
+    y = equatorial_radius_km * source["rho_cos_phi"] * math.sin(longitude_rad)
+    z = equatorial_radius_km * source["rho_sin_phi"]
+    derived = EarthLocation.from_geocentric(x, y, z, unit=u.km).to_geodetic("WGS84")
+    delta_lat = lat - float(derived.lat.deg)
+    delta_alt = alt - float(derived.height.to_value(u.km))
+    if (
+        abs(delta_lat) > _I41_COORDINATE_TOLERANCES["latitude_deg"]
+        or abs(delta_alt) > _I41_COORDINATE_TOLERANCES["altitude_km"]
+    ):
+        raise ValueError("Horizons observer geodetic coordinates mismatch")
+    # Independently round-trip the echoed geodetic coordinates to the MPC
+    # rho convention, retaining both source values and computed deltas.
+    echoed = EarthLocation.from_geodetic(lon * u.deg, lat * u.deg, alt * u.km)
+    x_echo, y_echo, z_echo = (float(value.to_value(u.km)) for value in echoed.to_geocentric())
+    echoed_rho_cos = math.hypot(x_echo, y_echo) / equatorial_radius_km
+    echoed_rho_sin = z_echo / equatorial_radius_km
+    rho_cos_delta = echoed_rho_cos - source["rho_cos_phi"]
+    rho_sin_delta = echoed_rho_sin - source["rho_sin_phi"]
+    if (
+        abs(rho_cos_delta) > _I41_COORDINATE_TOLERANCES["rho_component"]
+        or abs(rho_sin_delta) > _I41_COORDINATE_TOLERANCES["rho_component"]
+    ):
+        raise ValueError("Horizons observer rho comparison mismatch")
     return {
         "site_name": name,
         "longitude_east_deg": lon,
         "latitude_deg": lat,
         "altitude_km": alt,
         "mpc_code": "I41",
-        "authoritative_source_uri": "https://vo.imcce.fr/webservices/data/displayIAUObsCodes.php",
-        "authoritative_source_access_date": "2026-11-06",
-        "authoritative_longitude_east_deg": 243.14022,
-        "authoritative_rho_cos_phi": 0.836322,
-        "authoritative_rho_sin_phi": 0.546875,
+        "authoritative_source": source["source_evidence"],
+        "authoritative_record": source["record"],
+        "original_i41_constants": I41_ORIGINAL_CONSTANTS.copy(),
+        "derived_wgs84_geodetic": {
+            "longitude_east_deg": source["longitude_east_deg"],
+            "latitude_deg": float(derived.lat.deg),
+            "altitude_km": float(derived.height.to_value(u.km)),
+        },
+        "comparison": {
+            "longitude_delta_deg": delta_lon,
+            "latitude_delta_deg": delta_lat,
+            "altitude_delta_km": delta_alt,
+            "echoed_rho_cos_phi": echoed_rho_cos,
+            "echoed_rho_sin_phi": echoed_rho_sin,
+            "rho_cos_delta": rho_cos_delta,
+            "rho_sin_delta": rho_sin_delta,
+        },
+        "tolerances": _I41_COORDINATE_TOLERANCES.copy(),
     }
 
 
+def parse_i41_observatory_source(source_bytes: bytes, source_evidence: dict) -> dict:
+    """Validate byte-identified MPC ObsCodes evidence and extract the I41 row."""
+    required = {
+        "schema_name",
+        "schema_version",
+        "source_uri",
+        "retrieved_at_utc",
+        "response_url",
+        "media_type",
+        "sha256",
+        "size_bytes",
+    }
+    if not isinstance(source_evidence, dict) or set(source_evidence) != required:
+        raise ValueError("authoritative I41 source evidence is missing or malformed")
+    if (
+        source_evidence["schema_name"] != "phase03_authoritative_observatory_source"
+        or source_evidence["schema_version"] != 1
+        or source_evidence["source_uri"] != MPC_OBSCODES_URL
+        or source_evidence["response_url"] != MPC_OBSCODES_URL
+        or source_evidence["media_type"] not in {"text/plain", "text/html"}
+        or type(source_evidence["size_bytes"]) is not int
+        or source_evidence["size_bytes"] != len(source_bytes)
+        or source_evidence["sha256"] != hashlib.sha256(source_bytes).hexdigest()
+    ):
+        raise ValueError("authoritative I41 source identity or digest mismatch")
+    retrieved_at = source_evidence["retrieved_at_utc"]
+    if not isinstance(retrieved_at, str) or not retrieved_at.endswith("Z"):
+        raise ValueError("authoritative I41 source retrieval timestamp is invalid")
+    try:
+        retrieved_time = datetime.fromisoformat(retrieved_at)
+    except ValueError as error:
+        raise ValueError("authoritative I41 source retrieval timestamp is invalid") from error
+    if retrieved_time.utcoffset() is None or retrieved_time.utcoffset().total_seconds() != 0:
+        raise ValueError("authoritative I41 source retrieval timestamp is not UTC")
+    try:
+        text = source_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError("authoritative I41 source is not UTF-8") from error
+    matching = []
+    for line in text.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "I41":
+            matching.append(fields)
+    if len(matching) != 1 or len(matching[0]) < 7:
+        raise ValueError("authoritative I41 source record is missing or ambiguous")
+    fields = matching[0]
+    try:
+        lon_deg, lon_min, lon_sec = int(fields[1]), int(fields[2]), float(fields[3])
+        rho_cos, rho_sin = float(fields[4]), float(fields[5])
+    except (TypeError, ValueError) as error:
+        raise ValueError("authoritative I41 source record is malformed") from error
+    if not (0 <= lon_deg < 360 and 0 <= lon_min < 60 and 0 <= lon_sec < 60):
+        raise ValueError("authoritative I41 longitude is invalid")
+    longitude = lon_deg + lon_min / 60 + lon_sec / 3600
+    name = " ".join(fields[6:])
+    if name != "Palomar Mountain--ZTF":
+        raise ValueError("authoritative I41 source site name mismatch")
+    if (
+        abs(longitude - I41_ORIGINAL_CONSTANTS["longitude_east_deg"]) > 1e-7
+        or abs(rho_cos - I41_ORIGINAL_CONSTANTS["rho_cos_phi"]) > 5e-7
+        or abs(rho_sin - I41_ORIGINAL_CONSTANTS["rho_sin_phi"]) > 5e-7
+    ):
+        raise ValueError("authoritative I41 source differs from frozen source constants")
+    return {
+        "name": name,
+        "longitude_east_deg": longitude,
+        "rho_cos_phi": rho_cos,
+        "rho_sin_phi": rho_sin,
+        "record": {
+            "code": "I41",
+            "longitude_dms": [lon_deg, lon_min, lon_sec],
+            "longitude_east_deg": longitude,
+            "rho_cos_phi": rho_cos,
+            "rho_sin_phi": rho_sin,
+            "name": name,
+        },
+        "source_evidence": {
+            **source_evidence,
+            "path": MPC_OBSCODES_PATH.as_posix(),
+            "source_sha256": source_evidence["sha256"],
+            "source_size_bytes": source_evidence["size_bytes"],
+            "evidence": source_evidence.copy(),
+            "artifact": {
+                "path": MPC_OBSCODES_PATH.as_posix(),
+                "sha256": source_evidence["sha256"],
+                "size_bytes": source_evidence["size_bytes"],
+                "kind": "i41_observatory_code_source",
+                "media_type": source_evidence["media_type"],
+            },
+        },
+    }
+
+
+def load_i41_observatory_source(root: Path) -> tuple[bytes, dict]:
+    root = root.resolve()
+    paths = [root / MPC_OBSCODES_PATH, root / MPC_OBSCODES_EVIDENCE_PATH]
+    for path in paths:
+        current = root
+        for part in path.relative_to(root).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("authoritative I41 source evidence may not use symlinks")
+        if not current.is_file():
+            raise ValueError("authoritative I41 observatory source evidence is unavailable")
+        current.resolve(strict=True).relative_to(root)
+    source_path, evidence_path = paths
+    source_bytes = source_path.read_bytes()
+    evidence = json.loads(evidence_path.read_text("utf-8"))
+    parse_i41_observatory_source(source_bytes, evidence)
+    return source_bytes, evidence
+
+
+def verify_i41_truth_provenance(root: Path, truth_record: dict) -> None:
+    """Recheck persisted source bytes and the exact Horizons site echo offline."""
+    observer = truth_record.get("observer_metadata", {})
+    if isinstance(observer, dict) and observer.get("synthetic") is True:
+        return
+    from indoria.benchmark.schemas import canonical_sha256, verify_artifact
+
+    authority = observer.get("authoritative_source") if isinstance(observer, dict) else None
+    if not isinstance(authority, dict):
+        raise TypeError("I41 authoritative observer evidence is missing")
+    sidecar = authority.get("evidence")
+    source_artifact = authority.get("artifact")
+    if not isinstance(sidecar, dict) or not isinstance(source_artifact, dict):
+        raise TypeError("I41 authoritative source bytes are not described")
+    source_path = verify_artifact(root, source_artifact)
+    horizons_sources = [
+        source
+        for source in truth_record.get("sources", [])
+        if isinstance(source, dict) and source.get("request_url") == HORIZONS_URL
+    ]
+    if len(horizons_sources) != 1 or not isinstance(horizons_sources[0].get("artifact"), dict):
+        raise ValueError("I41 Horizons response evidence is missing or ambiguous")
+    horizons_path = verify_artifact(root, horizons_sources[0]["artifact"])
+    verified = verify_horizons_observer(
+        horizons_path.read_bytes(),
+        source_bytes=source_path.read_bytes(),
+        source_evidence=sidecar,
+    )
+    if canonical_sha256(verified) != canonical_sha256(observer):
+        raise ValueError("I41 observer metadata differs from verified source/response evidence")
+
+
 def parse_horizons_ephemeris(
-    body: bytes, *, expected_number: int, requested_utc: list[datetime]
+    body: bytes, *, expected_number: int, requested_utc: list[datetime | Time]
 ) -> list[dict]:
     obj = parse_horizons_json(body, expected_command=str(expected_number))
     text = obj["result"]
@@ -242,8 +469,27 @@ def parse_horizons_ephemeris(
         if not parts:
             continue
         try:
-            stamp = datetime.strptime(parts[0] + " " + parts[1], "%Y-%b-%d %H:%M:%S.%f").replace(
-                tzinfo=UTC
+            date_parts = parts[0].split("-")
+            if len(date_parts) != 3 or date_parts[1] not in {
+                "Jan",
+                "Feb",
+                "Mar",
+                "Apr",
+                "May",
+                "Jun",
+                "Jul",
+                "Aug",
+                "Sep",
+                "Oct",
+                "Nov",
+                "Dec",
+            }:
+                raise ValueError
+            month = datetime.strptime(date_parts[1], "%b").month
+            stamp = Time(
+                f"{int(date_parts[0]):04d}-{month:02d}-{int(date_parts[2]):02d}T{parts[1]}",
+                format="isot",
+                scale="utc",
             )
             offset = 3 if len(parts) > 2 and parts[2] in _HORIZONS_ROW_MARKERS else 2
             ra = float(parts[offset])
@@ -265,7 +511,7 @@ def parse_horizons_ephemeris(
             raise ValueError("invalid Horizons ephemeris row") from e
         rows.append(
             {
-                "time_utc": stamp.isoformat().replace("+00:00", "Z"),
+                "time_utc": utc_time_stamp(stamp) + "Z",
                 "ra_deg": ra,
                 "dec_deg": dec,
                 "predicted_v": magnitude,
@@ -284,9 +530,8 @@ def parse_horizons_ephemeris(
     if len(rows) != len(requested_utc):
         raise ValueError("Horizons row count differs from requested instants")
     for row, requested in zip(rows, requested_utc, strict=True):
-        delta = abs(
-            (datetime.fromisoformat(row["time_utc"]) - requested.astimezone(UTC)).total_seconds()
-        )
+        returned_time = Time(row["time_utc"].removesuffix("Z"), format="isot", scale="utc")
+        delta = abs((returned_time.tai - _as_utc_time(requested).tai).to_value(u.s))
         if delta > 0.001:
             raise ValueError("Horizons returned timestamp mismatch")
     return rows
