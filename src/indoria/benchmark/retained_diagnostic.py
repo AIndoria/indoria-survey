@@ -747,6 +747,7 @@ class _DiagnosticRun:
                 "timeout_seconds": self.archive_client.timeout,
             }
         )
+        transfer_bytes_charged = False
         try:
             path, digest, size = asyncio.run(
                 self.archive_client.get(
@@ -766,6 +767,7 @@ class _DiagnosticRun:
                 self.byte_count_uncertain = True
                 received = request_limit
             self.transferred_bytes += received
+            transfer_bytes_charged = True
             if self.transferred_bytes > MAX_TRANSFER_BYTES:
                 raise DiagnosticResourceError("new_archive_byte_cap_exhausted")
             product.update(
@@ -803,11 +805,14 @@ class _DiagnosticRun:
         except Exception as error:
             evidence = self.archive_client.last_evidence.copy() if self.archive_client else {}
             received = evidence.get("bytes_received", 0)
-            if type(received) is int and received >= 0:
-                self.transferred_bytes += received
-            else:
-                self.byte_count_uncertain = True
-                received = None
+            if not transfer_bytes_charged:
+                if type(received) is int and received >= 0:
+                    self.transferred_bytes += received
+                    transfer_bytes_charged = True
+                else:
+                    self.byte_count_uncertain = True
+                    received = None
+            byte_cap_exceeded = self.transferred_bytes > MAX_TRANSFER_BYTES
             product.update(
                 {
                     "status": "failed",
@@ -816,6 +821,7 @@ class _DiagnosticRun:
                     "newly_transferred_bytes": received,
                     "request_evidence": evidence,
                     "request_evidence_status": "failed",
+                    "byte_cap_exceeded": byte_cap_exceeded,
                 }
             )
             self.record["products"] = list(self.products.values())
@@ -826,6 +832,7 @@ class _DiagnosticRun:
                     "error_code": type(error).__name__,
                     "message": str(error),
                     "request_evidence": evidence,
+                    "byte_cap_exceeded": byte_cap_exceeded,
                 }
             )
             self.checkpoint(
@@ -835,6 +842,8 @@ class _DiagnosticRun:
                     "error": str(error),
                 }
             )
+            if byte_cap_exceeded:
+                raise DiagnosticResourceError("new_archive_byte_cap_exhausted") from error
             if self.byte_count_uncertain:
                 raise DiagnosticResourceError(
                     "archive_transfer_byte_accounting_uncertain"

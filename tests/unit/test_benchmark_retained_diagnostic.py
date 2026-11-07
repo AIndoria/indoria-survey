@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import astropy.units as u
+import pytest
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from astropy.wcs import WCS
@@ -12,6 +15,7 @@ from astropy.wcs import WCS
 from indoria.benchmark.retained_diagnostic import (
     DIAGNOSTIC_DIRECTORY,
     MAX_MOTION_ARCSEC_PER_MIN,
+    MAX_TRANSFER_BYTES,
     MAX_UNIQUE_SCIENCE_PRODUCTS,
     MIN_REQUEST_INTERVAL_SECONDS,
     PREFLIGHT_CORRECTION_DIRECTORY,
@@ -386,3 +390,157 @@ def test_preflight_retry_is_denied_after_any_resource_was_used(tmp_path):
         assert "resources_or_nonpreflight_failure" in str(error)
     else:
         raise AssertionError("resource-consuming prior run was allowed to repeat")
+
+
+def _fake_archive_run(tmp_path, monkeypatch, payload, evidence, *, geometry_loader, get_error=None):
+    from indoria.benchmark import retained_diagnostic
+
+    product_path = tmp_path / "transferred-science.fits"
+    product_path.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class FakeArchiveClient:
+        def __init__(self, *args, **kwargs):
+            self.last_evidence = {}
+            self.timeout = kwargs["timeout"]
+
+        async def get(self, *args, **kwargs):
+            self.last_evidence = evidence.copy()
+            if get_error is not None:
+                raise get_error
+            return product_path, digest, len(payload)
+
+    monkeypatch.setattr(retained_diagnostic, "ArchiveClient", FakeArchiveClient)
+    monkeypatch.setattr(retained_diagnostic, "_load_science_geometry", geometry_loader)
+    run_dir = tmp_path / "diagnostic-run"
+    run_dir.mkdir()
+    run = _DiagnosticRun(tmp_path, run_dir, tmp_path / "census.json")
+    phase00 = SimpleNamespace(
+        raw=tmp_path / "raw",
+        cache=tmp_path / "cache",
+        network={"product_timeout_seconds": 60, "max_product_bytes": 1024**3},
+    )
+    return run, phase00, product_path, digest
+
+
+def test_successful_transfer_then_geometry_failure_charges_bytes_once_and_keeps_evidence(
+    tmp_path, monkeypatch
+):
+    payload = b"bounded science product"
+    evidence = {
+        "bytes_received": len(payload),
+        "cache_hit": False,
+        "attempts": [{"attempt": 1, "status": 200, "bytes": len(payload)}],
+    }
+
+    def broken_geometry(*args):
+        raise ValueError("fixture_wcs_failure")
+
+    run, phase00, _path, _digest = _fake_archive_run(
+        tmp_path, monkeypatch, payload, evidence, geometry_loader=broken_geometry
+    )
+    run.transferred_bytes = MAX_TRANSFER_BYTES - len(payload)
+
+    with pytest.raises(ValueError, match="fixture_wcs_failure"):
+        run._archive(phase00, _row(1, 0))
+
+    assert run.transferred_bytes == MAX_TRANSFER_BYTES
+    product = next(iter(run.products.values()))
+    assert product["status"] == "failed"
+    assert product["newly_transferred_bytes"] == len(payload)
+    assert product["request_evidence"] == evidence
+    assert product["byte_cap_exceeded"] is False
+    assert run.record["resources"]["new_archive_bytes"] == MAX_TRANSFER_BYTES
+
+
+def test_transfer_failure_charges_reported_partial_bytes_once(tmp_path, monkeypatch):
+    evidence = {
+        "bytes_received": 7,
+        "cache_hit": False,
+        "attempts": [{"attempt": 1, "status": 503, "bytes": 7, "error": "temporary failure"}],
+    }
+    run, phase00, _path, _digest = _fake_archive_run(
+        tmp_path,
+        monkeypatch,
+        b"partial",
+        evidence,
+        geometry_loader=lambda *args: None,
+        get_error=RuntimeError("archive_transfer_failure"),
+    )
+    run.transferred_bytes = 11
+
+    with pytest.raises(RuntimeError, match="archive_transfer_failure"):
+        run._archive(phase00, _row(1, 0))
+
+    assert run.transferred_bytes == 18
+    product = next(iter(run.products.values()))
+    assert product["status"] == "failed"
+    assert product["newly_transferred_bytes"] == 7
+    assert product["request_evidence"] == evidence
+    assert product["byte_cap_exceeded"] is False
+
+
+def test_successful_transfer_and_geometry_charge_bytes_once(tmp_path, monkeypatch):
+
+    payload = b"valid synthetic product"
+    evidence = {
+        "bytes_received": len(payload),
+        "cache_hit": False,
+        "attempts": [{"attempt": 1, "status": 200, "bytes": len(payload)}],
+    }
+    geometry = SimpleNamespace(
+        hdu_index=0,
+        height=3080,
+        width=3072,
+        midpoint_utc=Time("2018-01-01T00:00:00", scale="utc"),
+        exptime_seconds=30.0,
+        timestamp_evidence={"source_keyword": "OBSJD"},
+    )
+    run, phase00, path, digest = _fake_archive_run(
+        tmp_path,
+        monkeypatch,
+        payload,
+        evidence,
+        geometry_loader=lambda *args: geometry,
+    )
+    run.transferred_bytes = 11
+
+    actual_path, product = run._archive(phase00, _row(1, 0))
+
+    assert actual_path == path
+    assert product["status"] == "success"
+    assert product["sha256"] == digest
+    assert product["size_bytes"] == len(payload)
+    assert product["newly_transferred_bytes"] == len(payload)
+    assert product["request_evidence"] == evidence
+    assert product["fits_geometry"]["selected_image_hdu"] == 0
+    assert run.transferred_bytes == 11 + len(payload)
+
+
+def test_cache_hit_success_does_not_charge_new_archive_bytes(tmp_path, monkeypatch):
+    payload = b"cached science product"
+    evidence = {"bytes_received": 0, "cache_hit": True, "attempts": []}
+    geometry = SimpleNamespace(
+        hdu_index=0,
+        height=3080,
+        width=3072,
+        midpoint_utc=Time("2018-01-01T00:00:00", scale="utc"),
+        exptime_seconds=30.0,
+        timestamp_evidence={"source_keyword": "OBSJD"},
+    )
+    run, phase00, path, _digest = _fake_archive_run(
+        tmp_path,
+        monkeypatch,
+        payload,
+        evidence,
+        geometry_loader=lambda *args: geometry,
+    )
+    run.transferred_bytes = 19
+
+    actual_path, product = run._archive(phase00, _row(1, 0))
+
+    assert actual_path == path
+    assert product["status"] == "success"
+    assert product["request_evidence"]["cache_hit"] is True
+    assert product["newly_transferred_bytes"] == 0
+    assert run.transferred_bytes == 19
