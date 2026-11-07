@@ -57,7 +57,19 @@ def test_phase03_public_truth_curation():
         )
     try:
         response = json.loads(process.stdout)
-        freeze_path = PROJECT / response["result"]["freeze"]["path"]
+        result = response["result"]
+        if result["freeze"] is None:
+            inventory_path = PROJECT / result["inventory"]["path"]
+            inventory = json.loads(inventory_path.read_text("utf-8"))
+            pytest.fail(
+                "public curation did not meet the fixed minimum/diversity gate: "
+                f"minimums_met={result['minimums_met']}, "
+                f"selected_cases={result['selected_cases']}, "
+                f"selected_objects={result['selected_objects']}, "
+                f"selected_windows={result['selected_windows']}, "
+                f"strata={result['strata']}, inventory_status={inventory['status']}"
+            )
+        freeze_path = PROJECT / result["freeze"]["path"]
         freeze = json.loads(freeze_path.read_text("utf-8"))
     except (KeyError, OSError, json.JSONDecodeError) as error:
         pytest.fail(f"enabled Phase 03 curation did not produce a readable freeze: {error}")
