@@ -259,7 +259,8 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("inventory budget carryover counter is invalid")
         lower_bound = carryover["truth_requests_lower_bound"]
         if lower_bound is not None and (
-            type(lower_bound) is not int or not 0 <= lower_bound <= carryover["truth_requests_consumed"]
+            type(lower_bound) is not int
+            or not 0 <= lower_bound <= carryover["truth_requests_consumed"]
         ):
             raise ValueError("inventory budget carryover request lower bound is invalid")
         if type(carryover["truth_requests_exact"]) is not bool:
