@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import httpx
@@ -116,18 +117,93 @@ def test_skybot_http_200_json_is_a_parseable_nonempty_response(tmp_path):
             }
         ]
     ).encode()
+    sent = []
 
     def handler(request):
+        sent.append(request)
         return httpx.Response(
             200, content=body, headers={"x-skybot-state": "populated"}, request=request
         )
 
+    params = [("RESPONSEFORMAT", "json")]
     client = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
-    path, evidence = client.get(SKYBOT_URL, [("RESPONSEFORMAT", "json")])
+    path, evidence = client.get(SKYBOT_URL, params)
     assert path is not None
     assert evidence["response_semantics"] == "complete_nonempty"
     assert parse_skybot(path.read_bytes())[0]["number"] == 123
     assert evidence["response_headers"]["x-skybot-state"] == "populated"
+    client.close()
+
+    def forbidden(_request):
+        raise AssertionError("persisted SkyBoT nonempty replay attempted network access")
+
+    replay = TruthClient(tmp_path, transport=httpx.MockTransport(forbidden))
+    replay_path, replay_evidence = replay.get(SKYBOT_URL, params)
+    assert replay_path == path
+    assert replay_evidence["cache_hit"] is True
+    assert replay_evidence["response_semantics"] == "complete_nonempty"
+    assert len(sent) == 1
+    replay.close()
+
+
+def test_skybot_http_200_empty_json_keeps_real_artifact_and_replays_offline(tmp_path):
+    body = b"[]"
+    sent = []
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "application/json", "x-skybot-state": "empty"},
+            request=request,
+        )
+
+    params = [("TIME", "2018-08-15T04:33:27.065Z"), ("RESPONSEFORMAT", "json")]
+    client = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
+    path, evidence = client.get(SKYBOT_URL, params)
+    assert path is not None
+    assert path.read_bytes() == body
+    assert evidence["response_semantics"] == "complete_empty_http_200"
+    assert evidence["http_status"] == 200
+    assert evidence["response_size_bytes"] == len(body)
+    assert evidence["response_body_present"] is True
+    assert evidence["sha256"] == hashlib.sha256(body).hexdigest()
+    assert evidence["path"] == path.relative_to(tmp_path).as_posix()
+    assert parse_skybot(path.read_bytes()) == []
+    client.close()
+
+    def forbidden(_request):
+        raise AssertionError("persisted SkyBoT 200-empty replay attempted network access")
+
+    replay = TruthClient(tmp_path, transport=httpx.MockTransport(forbidden))
+    replay_path, replay_evidence = replay.get(SKYBOT_URL, params)
+    assert replay_path == path
+    assert replay_evidence["cache_hit"] is True
+    assert replay_evidence["response_semantics"] == "complete_empty_http_200"
+    assert replay_evidence["sha256"] == evidence["sha256"]
+    assert replay_path.read_bytes() == body
+    assert len(sent) == 1
+    replay.close()
+
+
+def test_skybot_http_200_malformed_json_is_failure_not_empty(tmp_path):
+    body = b'{"results": []}'
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "application/json"},
+            request=request,
+        )
+
+    client = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
+    with pytest.raises(TruthRequestError, match="truth_schema_failure"):
+        client.get(SKYBOT_URL, [("RESPONSEFORMAT", "json")])
+    assert client.evidence[-1]["status"] == "schema_failure"
+    assert not list((tmp_path / "data/derived/phase03/truth").rglob("*.response"))
+    assert not list((tmp_path / "data/derived/phase03/truth/requests").glob("*.json"))
     client.close()
 
 

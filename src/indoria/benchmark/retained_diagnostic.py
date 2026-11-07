@@ -35,7 +35,7 @@ from indoria.benchmark.truth import (
     horizons_params,
     load_i41_observatory_source,
     parse_horizons_ephemeris,
-    parse_skybot,
+    parse_skybot_response,
     skybot_params,
     verify_horizons_observer,
 )
@@ -1195,17 +1195,11 @@ def run_retained_domain_diagnostic(
                 truth_path, truth_evidence = run._get_truth(
                     "skybot", params, group_rank=item["rank"]
                 )
-                if truth_evidence.get("response_semantics") == "complete_empty_http_204":
-                    sky_rows = []
-                    skybot_status = "complete_empty_http_204"
-                else:
-                    if truth_path is None:
-                        raise ValueError("skybot_nonempty_response_artifact_missing")
-                    response_bytes = truth_path.read_bytes()
-                    if len(response_bytes) >= MAX_RESPONSE_BYTES:
-                        raise ValueError("skybot_response_at_maximum_byte_size_inconclusive")
-                    sky_rows = parse_skybot(response_bytes)
-                    skybot_status = "complete_response" if sky_rows else "complete_empty_http_200"
+                response_bytes = None if truth_path is None else truth_path.read_bytes()
+                if response_bytes is not None and len(response_bytes) >= MAX_RESPONSE_BYTES:
+                    raise ValueError("skybot_response_at_maximum_byte_size_inconclusive")
+                skybot_status = truth_evidence.get("response_semantics")
+                sky_rows = parse_skybot_response(response_bytes, skybot_status)
                 prospects = screen_skybot_rows(sky_rows, cone)
                 group_record["skybot"] = {
                     "status": skybot_status,
@@ -1727,17 +1721,11 @@ def run_skybot_204_retry(
                 truth_path, truth_evidence = run._get_truth(
                     "skybot", params, group_rank=item["rank"]
                 )
-                if truth_evidence.get("response_semantics") == "complete_empty_http_204":
-                    sky_rows = []
-                    skybot_status = "complete_empty_http_204"
-                else:
-                    if truth_path is None:
-                        raise ValueError("skybot_nonempty_response_artifact_missing")
-                    response_bytes = truth_path.read_bytes()
-                    if len(response_bytes) >= MAX_RESPONSE_BYTES:
-                        raise ValueError("skybot_response_at_maximum_byte_size_inconclusive")
-                    sky_rows = parse_skybot(response_bytes)
-                    skybot_status = "complete_response" if sky_rows else "complete_empty_http_200"
+                response_bytes = None if truth_path is None else truth_path.read_bytes()
+                if response_bytes is not None and len(response_bytes) >= MAX_RESPONSE_BYTES:
+                    raise ValueError("skybot_response_at_maximum_byte_size_inconclusive")
+                skybot_status = truth_evidence.get("response_semantics")
+                sky_rows = parse_skybot_response(response_bytes, skybot_status)
                 prospects = screen_skybot_rows(sky_rows, cone)
                 group_record["skybot"] = {
                     "status": skybot_status,

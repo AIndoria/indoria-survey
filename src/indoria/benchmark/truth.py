@@ -155,6 +155,23 @@ def parse_skybot(body: bytes) -> list[dict]:
     return rows
 
 
+def parse_skybot_response(body: bytes | None, response_semantics: str) -> list[dict]:
+    """Validate transport semantics against the actual bounded SkyBoT result bytes."""
+    if response_semantics == "complete_empty_http_204":
+        if body is not None:
+            raise ValueError("SkyBoT HTTP 204 must not have a response body")
+        return []
+    if response_semantics not in ("complete_empty_http_200", "complete_nonempty"):
+        raise ValueError("SkyBoT response has no complete successful transport semantics")
+    if body is None or not body:
+        raise ValueError("SkyBoT HTTP 200 requires its actual nonempty JSON body")
+    rows = parse_skybot(body)
+    expected = "complete_nonempty" if rows else "complete_empty_http_200"
+    if response_semantics != expected:
+        raise ValueError("SkyBoT response semantics disagree with parsed numbered asteroid rows")
+    return rows
+
+
 def parse_horizons_json(body: bytes, *, expected_command: str) -> dict:
     try:
         obj = json.loads(body)

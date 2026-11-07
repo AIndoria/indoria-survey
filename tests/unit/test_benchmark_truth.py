@@ -8,8 +8,20 @@ from indoria.benchmark.truth import (
     MPC_OBSCODES_DOCUMENTATION_URL,
     MPC_OBSCODES_URL,
     parse_skybot,
+    parse_skybot_response,
     skybot_params,
 )
+
+
+def test_skybot_response_consumer_handles_empty_200_204_and_rejects_mismatch():
+    assert parse_skybot_response(b"[]", "complete_empty_http_200") == []
+    assert parse_skybot_response(None, "complete_empty_http_204") == []
+    with pytest.raises(ValueError, match="actual nonempty JSON body"):
+        parse_skybot_response(None, "complete_empty_http_200")
+    with pytest.raises(ValueError, match="disagree"):
+        parse_skybot_response(b"[]", "complete_nonempty")
+    with pytest.raises(ValueError, match="no complete successful"):
+        parse_skybot_response(b"[]", "request_failed")
 
 
 def _i41_source_fixture() -> tuple[bytes, dict]:

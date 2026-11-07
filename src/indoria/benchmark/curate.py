@@ -35,7 +35,7 @@ from indoria.benchmark.truth import (
     horizons_params,
     load_i41_observatory_source,
     parse_horizons_ephemeris,
-    parse_skybot,
+    parse_skybot_response,
     skybot_params,
     utc_time_stamp,
     verify_horizons_observer,
@@ -1139,14 +1139,10 @@ def curate_benchmark(
                     SKYBOT_URL,
                     skybot_params(median_epoch, float(center_ra), float(center_dec), cone_radius),
                 )
-                if sky_evidence.get("response_semantics") == "complete_empty_http_204":
-                    # SkyBoT documents 204 as an authoritative empty FoV result.
-                    # No response file exists for this zero-byte status.
-                    sky_rows = []
-                else:
-                    if path is None:
-                        raise ValueError("skybot_nonempty_response_artifact_missing")
-                    sky_rows = parse_skybot(path.read_bytes())
+                # The shared parser validates actual body bytes against the
+                # endpoint-specific 200-empty, 200-nonempty, or 204-empty state.
+                sky_body = None if path is None else path.read_bytes()
+                sky_rows = parse_skybot_response(sky_body, sky_evidence.get("response_semantics"))
                 sky_objects = sky_rows[
                     : config.raw["selection"]["max_numbered_asteroids_per_window"]
                 ]
