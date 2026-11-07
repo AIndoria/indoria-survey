@@ -368,6 +368,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "end_prediction",
         }
         prediction_keys = {
+            "time_utc",
             "ra_deg",
             "dec_deg",
             "predicted_v",
@@ -405,6 +406,18 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     or not set(prediction).issubset(prediction_keys)
                 ):
                     raise ValueError("invalid Horizons prediction fields")
+                if "time_utc" in prediction:
+                    _utc(prediction["time_utc"])
+                    exposure_time_key = key.removesuffix("_prediction") + "_utc"
+                    if exposure_time_key in exposure:
+                        delta = abs(
+                            (
+                                datetime.fromisoformat(prediction["time_utc"])
+                                - datetime.fromisoformat(exposure[exposure_time_key])
+                            ).total_seconds()
+                        )
+                        if delta > 0.001:
+                            raise ValueError("Horizons prediction timestamp mismatch")
                 ra, dec = prediction["ra_deg"], prediction["dec_deg"]
                 if (
                     type(ra) not in (int, float)

@@ -118,6 +118,46 @@ def test_inventory_schema_preserves_uncertain_budget_carryover_accounting():
         seal_record(invalid)
 
 
+def test_truth_schema_accepts_and_checks_prediction_timestamps():
+    stamp = "2018-08-03T07:37:25.000Z"
+    record = {
+        "schema_name": "benchmark_truth",
+        "schema_version": 1,
+        "case_id": "case-1",
+        "window_id": "window-1",
+        "object_number": 12345,
+        "observer": "I41",
+        "observer_metadata": {},
+        "coordinate_frame": "ICRF",
+        "time_scale": "UTC",
+        "exposures": [
+            {
+                "exposure_id": f"exposure-{index}",
+                "midpoint_utc": stamp,
+                "midpoint_prediction": {
+                    "time_utc": stamp,
+                    "ra_deg": 12.0,
+                    "dec_deg": -3.0,
+                },
+            }
+            for index in range(4)
+        ],
+        "sources": [{"source": "synthetic test evidence"}],
+        "eligibility": {},
+        "strata": [],
+    }
+
+    assert seal_record(record)["schema_name"] == "benchmark_truth"
+
+    mismatched = {**record, "exposures": [dict(exposure) for exposure in record["exposures"]]}
+    mismatched["exposures"][0]["midpoint_prediction"] = {
+        **mismatched["exposures"][0]["midpoint_prediction"],
+        "time_utc": "2018-08-03T07:37:25.010Z",
+    }
+    with pytest.raises(ValueError, match="prediction timestamp"):
+        seal_record(mismatched)
+
+
 def test_artifact_hash_size_and_containment(tmp_path):
     p = tmp_path / "x.json"
     p.write_text("{}")
