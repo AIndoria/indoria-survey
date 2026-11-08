@@ -327,6 +327,64 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     with pytest.raises(ValueError, match="discovery execution binding is invalid"):
         seal_record(invalid_metadata_parent_path)
 
+    r4_inventory_artifact = {
+        "path": "runs/phase03/object-aware-v1/inventory-r4.json",
+        "sha256": "6" * 64,
+        "size_bytes": 300,
+        "kind": "benchmark_inventory",
+        "media_type": "application/json",
+    }
+    r4_budget_artifact = {
+        "path": "data/derived/phase03-object-aware-v1/campaign-budget.json",
+        "sha256": "7" * 64,
+        "size_bytes": 400,
+        "kind": "phase03_campaign_budget",
+        "media_type": "application/json",
+    }
+    product_evidence_successor = seal_record(
+        {
+            **metadata_parent_successor,
+            "schema_version": 7,
+            "offline_reparse_only": False,
+            "curation_attempt_r4_v9_corpus_path": (
+                "reports/evidence/phase03/curation-attempt-r4-v9-corpus-commitment.json"
+            ),
+            "curation_attempt_r4_v9_corpus_file_sha256": "8" * 64,
+            "curation_attempt_r4_v9_corpus_manifest_sha256": "9" * 64,
+            "curation_attempt_r4_v9_corpus_commit": "a" * 40,
+            "predecessor_execution_binding_v9_sha256": "b" * 64,
+            "predecessor_execution_binding_v9_commit": "66fc76e183457fb00022ace5b5abd153f905d84a",
+            "predecessor_execution_attestation_v9_sha256": "c" * 64,
+            "predecessor_execution_attestation_v9_commit": "66fc76e183457fb00022ace5b5abd153f905d84a",
+            "curation_attempt_r4_inventory_artifact": r4_inventory_artifact,
+            "curation_attempt_r4_budget_artifact": r4_budget_artifact,
+            "failed_curation_artifact": r4_inventory_artifact,
+            "cumulative_source_ledger": {
+                **metadata_parent_successor["cumulative_source_ledger"],
+                "active_seconds": 3621.7517130940687,
+                "archive_products": 11,
+                "archive_product_bytes": 568129120,
+            },
+            "reason": "phase02_artifact_evidence_projection_fixed_after_sealed_curation_failure",
+        }
+    )
+    assert validate_record(product_evidence_successor, "discovery_execution_binding")
+
+    invalid_product_evidence_path = {
+        **product_evidence_successor,
+        "curation_attempt_r4_v9_corpus_path": "../escape.json",
+    }
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_product_evidence_path)
+
+    invalid_product_evidence_ledger = {
+        **product_evidence_successor,
+        "cumulative_source_ledger": dict(product_evidence_successor["cumulative_source_ledger"]),
+    }
+    invalid_product_evidence_ledger["cumulative_source_ledger"]["archive_products"] = 12
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_product_evidence_ledger)
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",
