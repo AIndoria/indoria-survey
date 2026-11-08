@@ -99,6 +99,23 @@ SCHEMAS = {
         "membership_order_unchanged",
         "reason",
     },
+    "freeze_a_execution_attestation": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "binding_sha256",
+        "binding_path",
+        "binding_commit",
+        "code_head",
+        "plan_sha256",
+        "remote_ref",
+        "remote_head",
+        "binding_commit_is_ancestor",
+        "repository_private",
+    },
     "benchmark_discovery": {
         "schema_name",
         "schema_version",
@@ -713,6 +730,22 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         _artifact(value["equivalence_proof_artifact"])
         if value["equivalence_proof_artifact"]["sha256"] != value["equivalence_proof_sha256"]:
             raise ValueError("Freeze A equivalence proof artifact mismatch")
+    elif name == "freeze_a_execution_attestation":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "verified_pushed"
+            or not HASH.fullmatch(value["binding_sha256"])
+            or not isinstance(value["binding_path"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["binding_commit"])
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+            or not HASH.fullmatch(value["plan_sha256"])
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["remote_head"])
+            or value["remote_ref"] != "refs/heads/main"
+            or value["binding_commit_is_ancestor"] is not True
+            or value["repository_private"] is not True
+        ):
+            raise ValueError("Freeze A execution attestation is invalid")
     elif name == "benchmark_discovery":
         _utc(value["created_at_utc"])
         if (

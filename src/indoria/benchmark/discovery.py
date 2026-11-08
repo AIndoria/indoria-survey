@@ -589,7 +589,7 @@ def run_object_discovery(
         binding_commit_path = execution_binding_commitment_path.resolve(strict=True)
         binding_commit_path.relative_to(root)
         binding_commit = validate_record(
-            json.loads(binding_commit_path.read_text("utf-8")), "phase03_commitment"
+            json.loads(binding_commit_path.read_text("utf-8")), "freeze_a_execution_attestation"
         )
         proof_path = root / binding["equivalence_proof_artifact"]["path"]
         if (
@@ -601,12 +601,10 @@ def run_object_discovery(
             or binding["original_config_sha256"] != config.sha256
             or binding["original_plan_sha256"] != config.raw["plan"]["sha256"]
             or sha256_file(proof_path)[0] != binding["equivalence_proof_sha256"]
-            or binding_commit["freeze_kind"] != "freeze_a_execution_binding"
-            or binding_commit["freeze_sha256"] != sha256_file(binding_path)[0]
+            or binding_commit["binding_sha256"] != sha256_file(binding_path)[0]
+            or binding_commit["binding_path"] != binding_path.relative_to(root).as_posix()
             or binding_commit["code_head"] != source["git_head"]
             or binding_commit["plan_sha256"] != binding["amended_plan_sha256"]
-            or binding_commit["repository_private"] is not True
-            or binding_commit["planning_remote_head"] != binding_commit["planning_commit_sha"]
         ):
             raise DiscoveryContractError("freeze_a_execution_binding_verification_failed")
     budget = CampaignBudget(root, config)
