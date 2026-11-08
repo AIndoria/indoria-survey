@@ -462,6 +462,16 @@ SCHEMA_V2_FIELDS["discovery_execution_binding", 3] = SCHEMA_V2_FIELDS[
     "horizons_failure_corpus_commit",
     "horizons_failure_request_count",
 }
+SCHEMA_V2_FIELDS["discovery_execution_binding", 4] = SCHEMA_V2_FIELDS[
+    "discovery_execution_binding", 3
+] | {
+    "source_execution_corpus_path",
+    "source_execution_corpus_file_sha256",
+    "source_execution_corpus_manifest_sha256",
+    "source_execution_corpus_commit",
+    "source_execution_request_count",
+    "failed_curation_artifact",
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1022,7 +1032,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "predecessor_discovery_binding_commit",
                 "predecessor_discovery_code_head",
             )
-        elif version == 3:
+        elif version in (3, 4):
             hashes += (
                 "predecessor_discovery_binding_sha256",
                 "predecessor_discovery_attestation_sha256",
@@ -1034,6 +1044,12 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "predecessor_discovery_code_head",
                 "horizons_failure_corpus_commit",
             )
+            if version == 4:
+                hashes += (
+                    "source_execution_corpus_file_sha256",
+                    "source_execution_corpus_manifest_sha256",
+                )
+                commits += ("source_execution_corpus_commit",)
         ledger = value["cumulative_source_ledger"]
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
@@ -1058,11 +1074,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                         "curation_source_corpus_payload_key_corrected_after_no_request_failure",
                     }
                     if version == 2
-                    else {"horizons_endpoint_corrected_after_sealed_http_404_corpus"}
+                    else (
+                        {"horizons_endpoint_corrected_after_sealed_http_404_corpus"}
+                        if version == 3
+                        else {"archive_client_cleanup_fixed_after_sealed_source_attempt"}
+                    )
                 )
             )
             or (
-                version == 3
+                version in (3, 4)
                 and (
                     not isinstance(value["horizons_failure_corpus_path"], str)
                     or not value["horizons_failure_corpus_path"].startswith(
@@ -1071,6 +1091,18 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     or Path(value["horizons_failure_corpus_path"]).is_absolute()
                     or ".." in Path(value["horizons_failure_corpus_path"]).parts
                     or value["horizons_failure_request_count"] != 5
+                )
+            )
+            or (
+                version == 4
+                and (
+                    not isinstance(value["source_execution_corpus_path"], str)
+                    or not value["source_execution_corpus_path"].startswith(
+                        "reports/evidence/phase03/"
+                    )
+                    or Path(value["source_execution_corpus_path"]).is_absolute()
+                    or ".." in Path(value["source_execution_corpus_path"]).parts
+                    or value["source_execution_request_count"] != 1
                 )
             )
             or not isinstance(ledger, dict)
@@ -1092,18 +1124,29 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or ledger.get("most_requests") != 128
             or ledger.get("most_table_requests") != 0
             or ledger.get("ibe_requests") != 128
-            or ledger.get("horizons_requests") != (5 if version == 3 else 0)
-            or ledger.get("total_logical_requests") != (263 if version == 3 else 258)
-            or ledger.get("attempts") != (263 if version == 3 else 258)
-            or ledger.get("response_bytes") != (12296609 if version == 3 else 12295879)
+            or ledger.get("horizons_requests") != (6 if version == 4 else 5 if version == 3 else 0)
+            or ledger.get("total_logical_requests")
+            != (264 if version == 4 else 263 if version == 3 else 258)
+            or ledger.get("attempts") != (264 if version == 4 else 263 if version == 3 else 258)
+            or ledger.get("response_bytes")
+            != (12311322 if version == 4 else 12296609 if version == 3 else 12295879)
             or type(ledger.get("active_seconds")) not in (int, float)
             or not math.isfinite(ledger["active_seconds"])
-            or ledger["active_seconds"] < (3387.0 if version == 3 else 3382.0567272200715)
-            or ledger.get("archive_products") != 0
-            or ledger.get("archive_product_bytes") != 0
+            or ledger["active_seconds"]
+            < (3400.0 if version == 4 else 3387.0 if version == 3 else 3382.0567272200715)
+            or ledger.get("archive_products") != (1 if version == 4 else 0)
+            or ledger.get("archive_product_bytes") != (37872380 if version == 4 else 0)
         ):
             raise ValueError("discovery execution binding is invalid")
-        for key in ("failed_discovery_artifact", "corrected_discovery_artifact"):
+        for key in (
+            (
+                "failed_discovery_artifact",
+                "corrected_discovery_artifact",
+                "failed_curation_artifact",
+            )
+            if version == 4
+            else ("failed_discovery_artifact", "corrected_discovery_artifact")
+        ):
             _artifact(value[key])
         if (
             value["failed_discovery_artifact"]["sha256"]

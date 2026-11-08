@@ -397,6 +397,20 @@ def verify_discovery_execution_binding(
     discovery_path = discovery_path.resolve(strict=True)
     binding_path = binding_path.resolve(strict=True)
     attestation_path = attestation_path.resolve(strict=True)
+    binding_preview = json.loads(binding_path.read_text("utf-8"))
+    if binding_preview.get("schema_version") == 4:
+        from indoria.benchmark.curation_execution_binding import (
+            verify_discovery_execution_binding_v4,
+        )
+
+        return verify_discovery_execution_binding_v4(
+            root,
+            discovery_path,
+            binding_path,
+            attestation_path,
+            config_sha256=config_sha256,
+            code_head=code_head,
+        )
     for path in (discovery_path, binding_path, attestation_path):
         path.relative_to(root)
     source = source_identity(root)

@@ -671,72 +671,69 @@ def curate_object_aware(
         if url in unavailable_products:
             raise ObjectAwareCurationError("anchor_product_inherits_remote_unavailable_failure")
         client = archive_client()
+        response_limit = min(
+            client.max_bytes,
+            max(
+                0,
+                int(config.raw["acquisition"]["max_bytes"])
+                - budget.state["archive_product_bytes_charged"],
+            ),
+        )
+        caps["current_response_limit"] = response_limit
         try:
-            response_limit = min(
-                client.max_bytes,
-                max(
-                    0,
-                    int(config.raw["acquisition"]["max_bytes"])
-                    - budget.state["archive_product_bytes_charged"],
-                ),
+            path, digest, size = asyncio.run(
+                client.get(
+                    url,
+                    media_type="application/fits",
+                    kind="science_full",
+                    max_bytes=response_limit,
+                )
             )
-            caps["current_response_limit"] = response_limit
-            try:
-                path, digest, size = asyncio.run(
-                    client.get(
-                        url,
-                        media_type="application/fits",
-                        kind="science_full",
-                        max_bytes=response_limit,
-                    )
-                )
-            except Exception as error:
-                transferred = int(client.last_evidence.get("bytes_received", 0) or 0)
-                caps["transferred_bytes"] = int(budget.state["archive_product_bytes_charged"])
-                caps["transferred_bytes_this_run"] += transferred
-                transfer_failures.append(
-                    {
-                        "identity": list(identity),
-                        "product_kind": "science",
-                        "bytes_received": transferred,
-                        "error": client.last_evidence.get("error", str(error))[:400],
-                        "attempts": client.last_evidence.get("attempts", []),
-                    }
-                )
-                from indoria.archive.observation_sets import retryable_terminal_request
+        except Exception as error:
+            transferred = int(client.last_evidence.get("bytes_received", 0) or 0)
+            caps["transferred_bytes"] = int(budget.state["archive_product_bytes_charged"])
+            caps["transferred_bytes_this_run"] += transferred
+            transfer_failures.append(
+                {
+                    "identity": list(identity),
+                    "product_kind": "science",
+                    "bytes_received": transferred,
+                    "error": client.last_evidence.get("error", str(error))[:400],
+                    "attempts": client.last_evidence.get("attempts", []),
+                }
+            )
+            from indoria.archive.observation_sets import retryable_terminal_request
 
-                if retryable_terminal_request(client.last_evidence):
-                    unavailable_products[url] = client.last_evidence.copy()
-                raise
-            caps["transferred_bytes"] = budget.state["archive_product_bytes_charged"]
-            caps["transferred_bytes_this_run"] += int(
-                client.last_evidence.get("bytes_received", 0) or 0
+            if retryable_terminal_request(client.last_evidence):
+                unavailable_products[url] = client.last_evidence.copy()
+            raise
+        caps["transferred_bytes"] = budget.state["archive_product_bytes_charged"]
+        caps["transferred_bytes_this_run"] += int(
+            client.last_evidence.get("bytes_received", 0) or 0
+        )
+        if client.last_evidence.get("cache_hit"):
+            transfer_cache_reused.append(
+                {
+                    "identity": list(identity),
+                    "product_kind": "science",
+                    "sha256": digest,
+                    "size_bytes": size,
+                }
             )
-            if client.last_evidence.get("cache_hit"):
-                transfer_cache_reused.append(
-                    {
-                        "identity": list(identity),
-                        "product_kind": "science",
-                        "sha256": digest,
-                        "size_bytes": size,
-                    }
-                )
-            artifact = _artifact_for_product(root, path, row, query_record, "science", client)
-            record["anchor_science_artifact"] = artifact
-            anchor_cache[identity] = {
-                "path": path,
-                "artifact": artifact,
-                "evidence": client.last_evidence.copy(),
-            }
-            product_cache[(identity, "science")] = (
-                path,
-                digest,
-                size,
-                client.last_evidence.copy(),
-            )
-            return path
-        finally:
-            client.close()
+        artifact = _artifact_for_product(root, path, row, query_record, "science", client)
+        record["anchor_science_artifact"] = artifact
+        anchor_cache[identity] = {
+            "path": path,
+            "artifact": artifact,
+            "evidence": client.last_evidence.copy(),
+        }
+        product_cache[(identity, "science")] = (
+            path,
+            digest,
+            size,
+            client.last_evidence.copy(),
+        )
+        return path
 
     hard_truth_blocker = None
     try:

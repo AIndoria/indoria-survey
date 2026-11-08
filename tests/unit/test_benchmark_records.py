@@ -200,6 +200,37 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     )
     assert validate_record(endpoint_successor, "discovery_execution_binding")
 
+    curation_successor = seal_record(
+        {
+            **endpoint_successor,
+            "schema_version": 4,
+            "source_execution_corpus_path": "reports/evidence/phase03/source-corpus.json",
+            "source_execution_corpus_file_sha256": "6" * 64,
+            "source_execution_corpus_manifest_sha256": "7" * 64,
+            "source_execution_corpus_commit": "8" * 40,
+            "source_execution_request_count": 1,
+            "failed_curation_artifact": {
+                "path": "runs/failed-inventory.json",
+                "sha256": "9" * 64,
+                "size_bytes": 25,
+                "kind": "benchmark_inventory",
+                "media_type": "application/json",
+            },
+            "cumulative_source_ledger": {
+                **endpoint_successor["cumulative_source_ledger"],
+                "horizons_requests": 6,
+                "total_logical_requests": 264,
+                "attempts": 264,
+                "response_bytes": 12311322,
+                "active_seconds": 3400.064211458084,
+                "archive_products": 1,
+                "archive_product_bytes": 37872380,
+            },
+            "reason": "archive_client_cleanup_fixed_after_sealed_source_attempt",
+        }
+    )
+    assert validate_record(curation_successor, "discovery_execution_binding")
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",

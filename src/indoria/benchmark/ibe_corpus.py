@@ -53,10 +53,10 @@ def _validate_campaign_budget(
 ) -> None:
     """Validate the IBE snapshot's campaign prefix or a sealed later suffix.
 
-    The IBE corpus was sealed before the five wrong-endpoint Horizons requests.
-    Those later requests are acceptable only when their separately sealed
-    corpus is supplied by the caller.  The discovery-binding verifier checks
-    every request and the complete current ledger against that corpus.
+    The IBE corpus was sealed before the later Horizons and archive activity.
+    That suffix is acceptable only when its separately sealed source-execution
+    corpus is supplied by the caller. The discovery-binding verifier checks
+    every request/product identity and the complete ledger against that corpus.
     """
     baseline_requests = {"sbdb": 2, "most": 128, "most_table": 0, "ibe": 128}
     logical = budget_state.get("logical_requests")
@@ -99,7 +99,10 @@ def _validate_campaign_budget(
             == later_campaign_ledger.get("active_seconds")
             and budget_state.get("archive_product_bytes_charged")
             == later_campaign_ledger.get("archive_product_bytes")
-            and later_campaign_ledger.get("archive_products") == 0
+            and type(later_campaign_ledger.get("archive_products")) is int
+            and later_campaign_ledger.get("archive_products") >= 0
+            and type(later_campaign_ledger.get("archive_product_bytes")) is int
+            and later_campaign_ledger.get("archive_product_bytes") >= 0
         )
     if not valid:
         raise DiscoveryContractError("ibe_corpus_campaign_budget_mismatch")
