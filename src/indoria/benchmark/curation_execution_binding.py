@@ -122,6 +122,23 @@ def _ledger_v5(budget: dict) -> dict:
     }
 
 
+def _validate_failed_inventory_v5(root: Path, failed_attempt: dict) -> None:
+    failed_inventory = failed_attempt.get("prior_incomplete_inventory", {})
+    failed_path = _contained(root, failed_inventory.get("path", ""))
+    if (
+        failed_attempt.get("attempted_output_exists") is not False
+        or failed_attempt.get("exit_status") != "failed"
+        or failed_attempt.get("error_type") != "TypeError"
+        or failed_attempt.get("error_message") != "Object of type bool is not JSON serializable"
+        or failed_inventory.get("status") != "preserved_unchanged"
+        or failed_inventory.get("path") != FAILED_CURATION_PATH.as_posix()
+        or sha256_file(failed_path)
+        != (failed_inventory.get("sha256"), failed_inventory.get("size_bytes"))
+        or failed_inventory.get("sha256") != FAILED_CURATION_SHA256
+    ):
+        raise DiscoveryContractError("curation_attempt_failed_inventory_mismatch")
+
+
 def _validate_attempt_corpus_v5(root: Path, corpus_path: Path, budget: dict) -> tuple[dict, dict]:
     path = corpus_path.resolve(strict=True)
     path.relative_to(root)
@@ -290,13 +307,7 @@ def _validate_attempt_corpus_v5(root: Path, corpus_path: Path, budget: dict) -> 
         or set(budget["archive_product_identities"]) != expected_products
     ):
         raise DiscoveryContractError("curation_attempt_archive_identity_set_mismatch")
-    failed_artifact = manifest.get("predecessor_inventory_artifact", {})
-    failed_path = _contained(root, failed_artifact.get("path", ""))
-    if sha256_file(failed_path) != (
-        failed_artifact.get("sha256"),
-        failed_artifact.get("size_bytes"),
-    ):
-        raise DiscoveryContractError("curation_attempt_failed_inventory_mismatch")
+    _validate_failed_inventory_v5(root, manifest.get("failed_curation_attempt", {}))
     return manifest, ledger
 
 
