@@ -501,7 +501,9 @@ def _phase02_archive_request_evidence(evidence: dict) -> dict:
         "request_key": evidence["request_key"],
         "cache_hit": evidence["cache_hit"],
         "source_service": evidence["source_service"],
-        "response_url": evidence.get("response_url", evidence.get("url", evidence["request_url"])),
+        # ``artifact_record`` consumes the transport-level key ``url`` and
+        # projects it to the persisted Phase 00 ``response_url`` field.
+        "url": evidence.get("url", evidence["request_url"]),
         "status": evidence["status"],
         "response_headers": evidence["response_headers"],
         "retrieved_at_utc": evidence["retrieved_at_utc"],

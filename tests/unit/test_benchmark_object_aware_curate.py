@@ -9,7 +9,7 @@ from indoria.benchmark.curate import (
     _phase02_archive_request_evidence,
     _phase02_query_artifact,
 )
-from indoria.provenance.manifests import validate_artifact_record
+from indoria.provenance.manifests import artifact_record, validate_artifact_record
 
 
 class _IdentityWcs:
@@ -87,7 +87,7 @@ def test_cached_ibe_parent_projects_to_valid_phase02_query_artifact():
     assert validate_artifact_record(projected) == projected
 
 
-def test_rich_product_attempts_project_without_losing_phase03_evidence():
+def test_rich_product_attempts_project_without_losing_phase03_evidence(tmp_path):
     url = (
         "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/2018/1127/550185/"
         "ztf_20181127550185_000425_zr_c04_o_q1_sciimg.fits"
@@ -119,25 +119,26 @@ def test_rich_product_attempts_project_without_losing_phase03_evidence():
     }
 
     projected = _phase02_archive_request_evidence(rich)
-    artifact = {
-        "artifact_id": "sha256:" + "a" * 64,
-        "sha256": "a" * 64,
-        "size_bytes": 100,
-        "relative_path": "data/raw/sha256/" + "a" * 64 + "/product.fits",
-        "kind": "science_full",
-        "media_type": "application/fits",
-        "source_service": "irsa_ztf",
-        "request_url": url,
-        "request_params": None,
-        "retrieved_at_utc": rich["retrieved_at_utc"],
-        "request_evidence": projected,
-        "selected_row_identity": None,
-        "parent_artifact_ids": [],
-    }
+    artifact_path = tmp_path / "data/raw/product.fits"
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    artifact_path.write_bytes(b"FITS")
+    artifact = artifact_record(
+        artifact_path,
+        tmp_path,
+        kind="science_full",
+        media_type="application/fits",
+        source_service="irsa_ztf",
+        request_url=url,
+        request_params=None,
+        retrieved_at_utc=rich["retrieved_at_utc"],
+        request_evidence=projected,
+    )
 
     assert projected["attempts"] == [
         {"attempt": 1, "error": "HTTPStatusError:503"},
         {"attempt": 2, "status": 200},
     ]
+    assert projected["url"] == url
+    assert artifact["request_evidence"]["response_url"] == url
     assert rich["attempts"][0]["bytes"] == 190
     assert validate_artifact_record(artifact) == artifact

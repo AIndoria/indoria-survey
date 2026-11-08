@@ -385,6 +385,53 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     with pytest.raises(ValueError, match="discovery execution binding is invalid"):
         seal_record(invalid_product_evidence_ledger)
 
+    r5_inventory_artifact = {
+        "path": "runs/phase03/object-aware-v1/inventory-r5.json",
+        "sha256": "a" * 64,
+        "size_bytes": 500,
+        "kind": "benchmark_inventory",
+        "media_type": "application/json",
+    }
+    r5_budget_artifact = {
+        "path": "data/derived/phase03-object-aware-v1/campaign-budget-r5-v10.json",
+        "sha256": "b" * 64,
+        "size_bytes": 600,
+        "kind": "phase03_campaign_budget",
+        "media_type": "application/json",
+    }
+    request_projection_successor = seal_record(
+        {
+            **product_evidence_successor,
+            "schema_version": 8,
+            "curation_attempt_r5_v10_corpus_path": (
+                "reports/evidence/phase03/curation-attempt-r5-v10-corpus-commitment.json"
+            ),
+            "curation_attempt_r5_v10_corpus_file_sha256": "c" * 64,
+            "curation_attempt_r5_v10_corpus_manifest_sha256": "d" * 64,
+            "curation_attempt_r5_v10_corpus_commit": "e" * 40,
+            "predecessor_execution_binding_v10_sha256": "f" * 64,
+            "predecessor_execution_binding_v10_commit": "ad7a8a345427a17f62602e562a741a2f031ca4b2",
+            "predecessor_execution_attestation_v10_sha256": "1" * 64,
+            "predecessor_execution_attestation_v10_commit": "a50d1db7fc4e9f3df9cc75a5f0eaa971480f20fb",
+            "curation_attempt_r5_inventory_artifact": r5_inventory_artifact,
+            "curation_attempt_r5_budget_artifact": r5_budget_artifact,
+            "failed_curation_artifact": r5_inventory_artifact,
+            "cumulative_source_ledger": {
+                **product_evidence_successor["cumulative_source_ledger"],
+                "active_seconds": 3621.9361742560286,
+            },
+            "reason": "phase02_archive_request_evidence_projection_fixed_after_sealed_r5_curation_failure",
+        }
+    )
+    assert validate_record(request_projection_successor, "discovery_execution_binding")
+
+    invalid_r5_artifact_link = {
+        **request_projection_successor,
+        "failed_curation_artifact": r5_inventory_artifact | {"sha256": "2" * 64},
+    }
+    with pytest.raises(ValueError, match="r5 failed curation artifact identity mismatch"):
+        seal_record(invalid_r5_artifact_link)
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",
