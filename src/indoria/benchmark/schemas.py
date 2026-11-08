@@ -1243,7 +1243,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     or value["predecessor_execution_binding_v9_commit"]
                     != "66fc76e183457fb00022ace5b5abd153f905d84a"
                     or value["predecessor_execution_attestation_v9_commit"]
-                    != "66fc76e183457fb00022ace5b5abd153f905d84a"
+                    != "5d51555066bb01db10d0a1729386fa47acc531ec"
                     or not isinstance(value["curation_attempt_r4_inventory_artifact"], dict)
                     or not isinstance(value["curation_attempt_r4_budget_artifact"], dict)
                 )

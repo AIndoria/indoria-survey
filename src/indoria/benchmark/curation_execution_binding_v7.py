@@ -56,7 +56,7 @@ PREDECESSOR_BINDING_V9_COMMIT = "66fc76e183457fb00022ace5b5abd153f905d84a"
 PREDECESSOR_ATTESTATION_V9_SHA256 = (
     "41ea39f8318bd00a1a7697dca4b2512e16ce928314d806f6d136b5ecb0af323d"
 )
-PREDECESSOR_ATTESTATION_V9_COMMIT = "66fc76e183457fb00022ace5b5abd153f905d84a"
+PREDECESSOR_ATTESTATION_V9_COMMIT = "5d51555066bb01db10d0a1729386fa47acc531ec"
 BINDING_V10_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v10.json"
 )
@@ -308,9 +308,9 @@ def create_curation_execution_binding_v7(
         or sha256_file(predecessor_attestation_path)[0] != PREDECESSOR_ATTESTATION_V9_SHA256
         or predecessor["schema_version"] != 6
         or predecessor["authorized_code_head"] != "002f287f65a2e60cc54dae27e59b19f013b0d82e"
-        or predecessor_attestation["binding_commit"] != PREDECESSOR_ATTESTATION_V9_COMMIT
+        or predecessor_attestation["binding_commit"] != PREDECESSOR_BINDING_V9_COMMIT
         or predecessor_attestation["code_head"] != predecessor["authorized_code_head"]
-        or predecessor_attestation["remote_head"] != PREDECESSOR_ATTESTATION_V9_COMMIT
+        or predecessor_attestation["remote_head"] != PREDECESSOR_BINDING_V9_COMMIT
         or corpus_manifest.get("execution_binding_v9", {}).get("sha256")
         != PREDECESSOR_BINDING_V9_SHA256
         or corpus_manifest.get("execution_binding_v9", {}).get("planning_commit")

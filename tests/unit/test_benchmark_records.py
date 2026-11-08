@@ -355,7 +355,7 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
             "predecessor_execution_binding_v9_sha256": "b" * 64,
             "predecessor_execution_binding_v9_commit": "66fc76e183457fb00022ace5b5abd153f905d84a",
             "predecessor_execution_attestation_v9_sha256": "c" * 64,
-            "predecessor_execution_attestation_v9_commit": "66fc76e183457fb00022ace5b5abd153f905d84a",
+            "predecessor_execution_attestation_v9_commit": "5d51555066bb01db10d0a1729386fa47acc531ec",
             "curation_attempt_r4_inventory_artifact": r4_inventory_artifact,
             "curation_attempt_r4_budget_artifact": r4_budget_artifact,
             "failed_curation_artifact": r4_inventory_artifact,
