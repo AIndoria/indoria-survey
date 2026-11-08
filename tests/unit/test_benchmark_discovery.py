@@ -20,6 +20,7 @@ from indoria.benchmark.discovery import (
 )
 from indoria.benchmark.discovery_client import (
     HORIZONS_URL,
+    IBE_SEARCH_URL,
     MOST_URL,
     CampaignBudget,
     DiscoveryClient,
@@ -60,6 +61,33 @@ def test_ibe_request_evidence_is_adapted_to_archive_artifact_contract():
     assert adapted["status"] == 200
     with pytest.raises(DiscoveryContractError, match="ibe_request_evidence_incomplete"):
         _ibe_archive_request_evidence({**evidence, "response_status": None}, params)
+
+
+def test_offline_discovery_client_fails_closed_on_uncached_ibe_request(tmp_path):
+    called = False
+
+    def reject(_request):
+        nonlocal called
+        called = True
+        raise AssertionError("offline reparse attempted network access")
+
+    budget = CampaignBudget(tmp_path, _config())
+    client = DiscoveryClient(
+        tmp_path,
+        _config(),
+        transport=httpx.MockTransport(reject),
+        budget=budget,
+        allow_network=False,
+    )
+    try:
+        with pytest.raises(DiscoveryRequestError, match="object_aware_offline_cache_miss"):
+            client.get(IBE_SEARCH_URL, ibe_group_params((571, 11, 4, "zg", "2018-06-21")))
+        assert called is False
+        assert budget.state["logical_requests"]["ibe"] == 0
+        assert budget.state["attempts_charged"] == 0
+    finally:
+        client.close()
+        budget.close()
 
 
 def _most_csv(rows):

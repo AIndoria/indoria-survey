@@ -460,11 +460,13 @@ class DiscoveryClient:
         transport=None,
         budget: CampaignBudget | None = None,
         sleep=time.sleep,
+        allow_network: bool = True,
     ):
         self.root = root.resolve()
         self.config = config
         self.budget = budget or CampaignBudget(self.root, config)
         self.sleep = sleep
+        self.allow_network = allow_network
         self.responses = self.root / "data/derived/phase03-object-aware-v1/responses"
         self.responses.mkdir(parents=True, exist_ok=True)
         self.cache_root = self.root / "data/derived/phase03-object-aware-v1/cache"
@@ -546,6 +548,8 @@ class DiscoveryClient:
             self.evidence.append(evidence)
             failure = cached.get("failure_code") or "object_aware_request_identity_already_consumed"
             raise DiscoveryRequestError(str(failure))
+        if not self.allow_network:
+            raise DiscoveryRequestError("object_aware_offline_cache_miss")
         request = self.budget.reserve(key, service, url, request_params, max_body)
         if cache_path.exists():
             if not self._valid_cache_index(cache_path, key, url, request_params):

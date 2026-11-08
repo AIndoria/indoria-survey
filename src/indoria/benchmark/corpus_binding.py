@@ -251,6 +251,7 @@ def verify_most_corpus_binding(
     *,
     config_sha256: str,
     code_head: str,
+    allow_descendant_code: bool = False,
 ) -> tuple[dict, dict, dict]:
     root = root.resolve()
     binding_path = binding_path.resolve(strict=True)
@@ -267,10 +268,32 @@ def verify_most_corpus_binding(
     source = source_identity(root)
     artifact = binding["corrected_discovery_artifact"]
     artifact_path = verify_artifact(root, artifact)
+    code_identity_matches = (
+        binding["authorized_code_head"] == code_head and attestation["code_head"] == code_head
+    )
+    if allow_descendant_code:
+        code_identity_matches = (
+            source["git_dirty"] is False
+            and source["git_head"] == code_head
+            and attestation["code_head"] == binding["authorized_code_head"]
+            and subprocess.run(
+                [
+                    "git",
+                    "merge-base",
+                    "--is-ancestor",
+                    binding["authorized_code_head"],
+                    code_head,
+                ],
+                cwd=root,
+                check=False,
+                capture_output=True,
+            ).returncode
+            == 0
+        )
     if (
         source["git_dirty"] is not False
         or source["git_head"] != code_head
-        or binding["authorized_code_head"] != code_head
+        or not code_identity_matches
         or binding["original_config_sha256"] != config_sha256
         or binding["target_code_repository"] != "AIndoria/indoria-survey"
         or binding["predecessor_freeze_sha256"] != FREEZE_A_SHA256
@@ -295,7 +318,7 @@ def verify_most_corpus_binding(
         or binding["amended_plan_sha256"] != AMENDED_PLAN_SHA256
         or binding["amended_plan_commit"] != AMENDED_PLAN_COMMIT
         or attestation["binding_sha256"] != binding_sha
-        or attestation["code_head"] != code_head
+        or attestation["code_head"] != binding["authorized_code_head"]
         or attestation["plan_sha256"] != binding["amended_plan_sha256"]
         or attestation["binding_path"]
         != "reports/evidence/phase03/most-corpus-execution-binding.json"

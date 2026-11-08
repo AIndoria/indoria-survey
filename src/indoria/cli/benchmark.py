@@ -179,6 +179,16 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
                 if args.corpus_execution_attestation
                 else None
             ),
+            ibe_corpus_commitment_path=(
+                _root_path(root, args.ibe_corpus_commitment) if args.ibe_corpus_commitment else None
+            ),
+            ibe_corpus_attestation_path=(
+                _root_path(root, args.ibe_corpus_attestation)
+                if args.ibe_corpus_attestation
+                else None
+            ),
+            offline_ibe_reparse=args.offline_ibe_reparse,
+            output_path=_root_path(root, args.output) if args.output else None,
             transport=truth_transport,
         )
     if args.benchmark_command == "retained-diagnostic":

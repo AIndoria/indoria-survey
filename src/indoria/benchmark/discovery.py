@@ -854,6 +854,10 @@ def run_object_discovery(
     most_corpus_path: Path | None = None,
     corpus_execution_binding_path: Path | None = None,
     corpus_execution_attestation_path: Path | None = None,
+    ibe_corpus_commitment_path: Path | None = None,
+    ibe_corpus_attestation_path: Path | None = None,
+    offline_ibe_reparse: bool = False,
+    output_path: Path | None = None,
     transport=None,
 ) -> dict:
     """Complete bounded MOST/IBE discovery and persist the ordered proposal inventory.
@@ -953,6 +957,8 @@ def run_object_discovery(
     source_corpus_artifact = None
     corpus_binding_artifact = None
     corpus_attestation_artifact = None
+    ibe_source_corpus_artifact = None
+    ibe_source_corpus_attestation_artifact = None
     corrected_corpus = None
     if most_corpus_path is not None:
         if (
@@ -974,6 +980,7 @@ def run_object_discovery(
             corpus_attestation_path,
             config_sha256=config.sha256,
             code_head=source["git_head"],
+            allow_descendant_code=offline_ibe_reparse,
         )
         if (
             corpus_binding["predecessor_freeze_sha256"] != freeze_digest
@@ -1011,8 +1018,55 @@ def run_object_discovery(
             "kind": "most_corpus_execution_attestation",
             "media_type": "application/json",
         }
+    ibe_response_corpus = None
+    if offline_ibe_reparse:
+        if (
+            corrected_corpus is None
+            or ibe_corpus_commitment_path is None
+            or ibe_corpus_attestation_path is None
+            or output_path is None
+        ):
+            raise DiscoveryContractError("offline_ibe_reparse_inputs_incomplete")
+        from indoria.benchmark.ibe_corpus import verify_ibe_response_corpus
+
+        ibe_corpus_commitment_path = ibe_corpus_commitment_path.resolve(strict=True)
+        ibe_corpus_attestation_path = ibe_corpus_attestation_path.resolve(strict=True)
+        ibe_corpus_commitment_path.relative_to(root)
+        ibe_corpus_attestation_path.relative_to(root)
+        ibe_response_corpus, _ibe_attestation = verify_ibe_response_corpus(
+            root,
+            ibe_corpus_commitment_path,
+            ibe_corpus_attestation_path,
+            budget_state=json.loads(
+                (root / "data/derived/phase03-object-aware-v1/campaign-budget.json").read_text(
+                    "utf-8"
+                )
+            ),
+        )
+        ibe_source_corpus_artifact = {
+            "path": ibe_corpus_commitment_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(ibe_corpus_commitment_path)[0],
+            "size_bytes": ibe_corpus_commitment_path.stat().st_size,
+            "kind": "phase03_ibe_response_corpus_commitment",
+            "media_type": "application/json",
+        }
+        ibe_source_corpus_attestation_artifact = {
+            "path": ibe_corpus_attestation_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(ibe_corpus_attestation_path)[0],
+            "size_bytes": ibe_corpus_attestation_path.stat().st_size,
+            "kind": "phase03_source_corpus_push_attestation",
+            "media_type": "application/json",
+        }
+    elif ibe_corpus_commitment_path is not None or ibe_corpus_attestation_path is not None:
+        raise DiscoveryContractError("ibe_corpus_requires_offline_reparse_mode")
     budget = CampaignBudget(root, config)
-    client = DiscoveryClient(root, config, transport=transport, budget=budget)
+    client = DiscoveryClient(
+        root,
+        config,
+        transport=transport,
+        budget=budget,
+        allow_network=not offline_ibe_reparse,
+    )
     block_rows: list[dict] = []
     object_block_statuses = []
     service_contract_blocker = None
@@ -1158,6 +1212,25 @@ def run_object_discovery(
         group_order = {group: index for index, group in enumerate(unique_physical_groups)}
         max_groups = int(config.raw["selection"]["max_group_queries"])
         queried_groups = unique_physical_groups[:max_groups]
+        sealed_ibe_requests = {}
+        if offline_ibe_reparse:
+            sealed_ibe_requests = {
+                item["request_key"]: item for item in ibe_response_corpus["requests"]
+            }
+            expected_keys = set()
+            for group in queried_groups:
+                params = ibe_group_params(group)
+                expected_keys.add(
+                    hashlib.sha256(
+                        json.dumps(
+                            [IBE_SEARCH_URL, params],
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        ).encode()
+                    ).hexdigest()
+                )
+            if expected_keys != set(sealed_ibe_requests):
+                raise DiscoveryContractError("ibe_corpus_query_domain_mismatch")
         group_records = []
         object_group_windows: dict[tuple, dict] = {}
         all_rows = []
@@ -1196,6 +1269,19 @@ def run_object_discovery(
             try:
                 params = ibe_group_params(group)
                 response_path, evidence = client.get(IBE_SEARCH_URL, params)
+                if offline_ibe_reparse:
+                    sealed_request = sealed_ibe_requests.get(evidence["request_key"])
+                    if (
+                        sealed_request is None
+                        or evidence.get("cache_hit") is not True
+                        or evidence.get("response_status") != sealed_request["response_status"]
+                        or evidence.get("response_sha256") != sealed_request["response_sha256"]
+                        or evidence.get("response_size_bytes")
+                        != sealed_request["response_size_bytes"]
+                        or evidence.get("request_url") != sealed_request["request_url"]
+                        or evidence.get("request_params") != sealed_request["request_params"]
+                    ):
+                        raise DiscoveryContractError("ibe_corpus_cached_response_mismatch")
                 body = response_path.read_bytes()
                 exposures = parse_csv(body)
                 if len(exposures) >= config.raw["discovery"]["max_rows_per_response"]:
@@ -1470,7 +1556,9 @@ def run_object_discovery(
         record = seal_record(
             {
                 "schema_name": "benchmark_discovery",
-                "schema_version": 2 if corrected_corpus is not None else 1,
+                "schema_version": 3
+                if offline_ibe_reparse
+                else (2 if corrected_corpus is not None else 1),
                 "campaign_id": "phase03-object-aware-v1",
                 "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "plan_sha256": config.raw["plan"]["sha256"],
@@ -1484,6 +1572,14 @@ def run_object_discovery(
                         "execution_attestation": corpus_attestation_artifact,
                     }
                     if corrected_corpus is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "ibe_source_corpus": ibe_source_corpus_artifact,
+                        "ibe_source_corpus_attestation": ibe_source_corpus_attestation_artifact,
+                    }
+                    if offline_ibe_reparse
                     else {}
                 ),
                 "exposure_exclusion_list": exclusion_artifact,
@@ -1553,11 +1649,15 @@ def run_object_discovery(
         )
         directory = root / "data/derived/phase03-object-aware-v1/discovery"
         directory.mkdir(parents=True, exist_ok=True)
-        output_path = directory / (
-            "benchmark-discovery-corrected.json"
-            if corrected_corpus is not None
-            else "benchmark-discovery.json"
-        )
+        if output_path is None:
+            output_path = directory / (
+                "benchmark-discovery-corrected.json"
+                if corrected_corpus is not None
+                else "benchmark-discovery.json"
+            )
+        else:
+            output_path = output_path.resolve()
+            output_path.relative_to(root)
         if output_path.exists():
             raise DiscoveryContractError("object_discovery_record_already_exists")
         atomic_json(output_path, record)

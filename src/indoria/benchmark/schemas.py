@@ -384,6 +384,13 @@ SCHEMA_V2_FIELDS = {
         "resource_counters",
     },
 }
+SCHEMA_V2_FIELDS["benchmark_discovery", 3] = SCHEMAS["benchmark_discovery"] | {
+    "most_source_corpus",
+    "execution_binding",
+    "execution_attestation",
+    "ibe_source_corpus",
+    "ibe_source_corpus_attestation",
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -584,7 +591,9 @@ def validate_record(value: Any, family: str | None = None) -> dict:
     versioned_required = SCHEMA_V2_FIELDS.get((name, version), required)
     if set(value) != versioned_required:
         raise ValueError("missing or unknown schema fields")
-    allowed_versions = {1, 2} if (name, 2) in SCHEMA_V2_FIELDS else {1}
+    allowed_versions = {1} | {
+        version for schema_name, version in SCHEMA_V2_FIELDS if schema_name == name
+    }
     if version not in allowed_versions:
         raise ValueError("unsupported schema version")
     identity = value.get("record_id")
@@ -929,7 +938,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("benchmark discovery record is malformed")
         _artifact(value["pool_freeze"])
         _artifact(value["pool_commitment"])
-        if value.get("schema_version") == 2:
+        if value.get("schema_version") in {2, 3}:
             for key in ("most_source_corpus", "execution_binding", "execution_attestation"):
                 _artifact(value[key])
             if (
@@ -938,6 +947,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 or value["execution_attestation"]["kind"] != "most_corpus_execution_attestation"
             ):
                 raise ValueError("discovery source-corpus provenance parents are invalid")
+        if value.get("schema_version") == 3:
+            for key in ("ibe_source_corpus", "ibe_source_corpus_attestation"):
+                _artifact(value[key])
+            if (
+                value["ibe_source_corpus"]["kind"] != "phase03_ibe_response_corpus_commitment"
+                or value["ibe_source_corpus_attestation"]["kind"]
+                != "phase03_source_corpus_push_attestation"
+            ):
+                raise ValueError("discovery IBE corpus provenance parents are invalid")
         _artifact(value["exposure_exclusion_list"])
         if (
             value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"
