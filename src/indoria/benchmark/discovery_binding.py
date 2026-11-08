@@ -58,19 +58,19 @@ MOST_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/most-corpus-execution-attestation.json"
 )
 DISCOVERY_BINDING_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v3.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v4.json"
 )
 DISCOVERY_ATTESTATION_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v3.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v4.json"
 )
 BUDGET_PATH = Path("data/derived/phase03-object-aware-v1/campaign-budget.json")
 PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v3.json"
 )
 PREDECESSOR_DISCOVERY_ATTESTATION_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v3.json"
 )
-PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v3.json"
+PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v4.json"
 
 
 def _artifact(root: Path, path: Path, kind: str) -> dict:
@@ -121,13 +121,13 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
         != {"horizons": 0, "ibe": 128, "most": 128, "most_table": 0, "sbdb": 2}
         or discovery["resources"]["attempts_charged"] != 258
         or discovery["resources"]["source_response_bytes"] != 12295879
-        or predecessor_binding["schema_version"] != 1
+        or predecessor_binding["schema_version"] != 2
         or sha256_file(predecessor_binding_path)[0]
-        != "2674d0d63d77e528d82eb07ae2f7e5c4979fed191781a51ff7e4ef1787600037"
+        != "2962850bc07ef4aa350bd990a14a755329be0772c76a0b87535ea843e74c7f17"
         or sha256_file(predecessor_attestation_path)[0]
-        != "c4917212ec3d690319048c004ec252cac80b320fc30d3ceb859a5c9ff01eaf8c"
-        or predecessor_binding["authorized_code_head"] != "4a1ccdf4067b0ff447a0b740530271b064e125ba"
-        or predecessor_attestation["binding_commit"] != "c846997d9267b66bd30b527ac5fe2f802fc6387f"
+        != "a44d5803714a140c107a3fab6feffff945a0af94b72e7ea5e8b228d99bff9bc7"
+        or predecessor_binding["authorized_code_head"] != "3edcbd4e2c6406c768b2d6140095a659c9f49cb1"
+        or predecessor_attestation["binding_commit"] != "f53c8a5b2b4d7693d6ba5f134b0e73893ddea0e3"
         or predecessor_binding["corrected_discovery_artifact"]["sha256"]
         != sha256_file(discovery_path)[0]
     ):
@@ -371,8 +371,8 @@ def verify_discovery_execution_binding(
         or binding["predecessor_discovery_attestation_sha256"]
         != sha256_file(root / PREDECESSOR_DISCOVERY_ATTESTATION_PATH)[0]
         or binding["predecessor_discovery_binding_commit"]
-        != "c846997d9267b66bd30b527ac5fe2f802fc6387f"
-        or binding["predecessor_discovery_code_head"] != "4a1ccdf4067b0ff447a0b740530271b064e125ba"
+        != "f53c8a5b2b4d7693d6ba5f134b0e73893ddea0e3"
+        or binding["predecessor_discovery_code_head"] != "3edcbd4e2c6406c768b2d6140095a659c9f49cb1"
         or binding["predecessor_freeze_sha256"] != discovery["pool_freeze"]["sha256"]
         or discovery["code_head"] != binding["discovery_code_head"]
         or len(discovery["requests"]) != 128

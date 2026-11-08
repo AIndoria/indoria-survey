@@ -1028,10 +1028,13 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or value["source_requests_unchanged"] is not True
             or value["offline_reparse_only"] is not True
             or value["reason"]
-            != (
-                "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"
+            not in (
+                {"sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"}
                 if version == 1
-                else "current_head_most_binding_verification_call_corrected_after_no_request_failure"
+                else {
+                    "current_head_most_binding_verification_call_corrected_after_no_request_failure",
+                    "curation_source_corpus_payload_key_corrected_after_no_request_failure",
+                }
             )
             or not isinstance(ledger, dict)
             or set(ledger)

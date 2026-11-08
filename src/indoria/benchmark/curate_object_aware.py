@@ -486,7 +486,7 @@ def curate_object_aware(
             != binding["corrected_discovery_artifact"]["sha256"]
             or discovery["most_source_corpus"]["sha256"]
             != sha256_file(root / discovery["most_source_corpus"]["path"])[0]
-            or corrected_source["source_corpus_commitment_sha256"]
+            or corrected_source["source_corpus_file_sha256"]
             != binding["source_corpus_commitment_sha256"]
             or attestation["binding_sha256"] != discovery["execution_binding"]["sha256"]
         ):
