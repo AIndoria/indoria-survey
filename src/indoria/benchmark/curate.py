@@ -449,6 +449,25 @@ def _phase02_product_record(artifact: dict) -> dict:
     return record
 
 
+def _phase02_query_artifact(record: dict) -> dict:
+    """Project local cache-use evidence while retaining its discovery parent.
+
+    Object-aware discovery records preserve the original IBE request attempts.
+    The Phase 02 artifact contract describes this curation access; a cache hit
+    therefore has no current-attempt entries.  Full original response lineage
+    remains reachable through the discovery record.
+    """
+    projected = dict(record)
+    evidence = record.get("request_evidence")
+    if not isinstance(evidence, dict):
+        raise TypeError("query artifact lacks request evidence")
+    projected_evidence = dict(evidence)
+    if projected_evidence.get("cache_hit") is True:
+        projected_evidence["attempts"] = []
+    projected["request_evidence"] = projected_evidence
+    return projected
+
+
 def _prepare_window(
     root: Path,
     window: list[dict],
@@ -489,7 +508,7 @@ def _prepare_window(
         query_record = row_parent.get(identity)
         if query_record is None:
             raise ValueError("selected row lacks retained metadata parent")
-        query_artifacts[query_record["sha256"]] = query_record
+        query_artifacts[query_record["sha256"]] = _phase02_query_artifact(query_record)
         artifacts, paths = [], []
         if identity not in caps["pair_identities"]:
             if len(caps["pair_identities"]) >= caps["max_unique_pairs"]:

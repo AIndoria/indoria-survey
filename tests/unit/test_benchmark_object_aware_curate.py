@@ -3,7 +3,10 @@ import json
 from astropy import units as u
 from astropy.time import Time
 
+from indoria.archive.http import request_key
 from indoria.benchmark import curate_object_aware as curation
+from indoria.benchmark.curate import _phase02_query_artifact
+from indoria.provenance.manifests import validate_artifact_record
 
 
 class _IdentityWcs:
@@ -34,3 +37,47 @@ def test_anchor_screen_emits_json_boolean_for_astropy_time_span(monkeypatch, tmp
     assert result["screen_passed"] is True
     assert type(result["screen_passed"]) is bool
     json.dumps(result, allow_nan=False)
+
+
+def test_cached_ibe_parent_projects_to_valid_phase02_query_artifact():
+    params = {"WHERE": "field=1", "COLUMNS": "pid", "ct": "csv"}
+    url = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
+    original_attempt = {
+        "attempt": 1,
+        "status": 200,
+        "bytes": 12,
+        "elapsed_seconds": 0.1,
+        "url": url,
+    }
+    record = {
+        "artifact_id": "sha256:" + "a" * 64,
+        "sha256": "a" * 64,
+        "size_bytes": 12,
+        "relative_path": "data/derived/metadata.csv",
+        "kind": "metadata_csv",
+        "media_type": "text/csv",
+        "source_service": "irsa_ztf",
+        "request_url": url,
+        "request_params": params,
+        "retrieved_at_utc": "2026-11-08T00:00:00Z",
+        "request_evidence": {
+            "request_url": url,
+            "canonical_params": params,
+            "request_key": request_key(url, params),
+            "cache_hit": True,
+            "source_service": "irsa_ztf",
+            "response_url": url + "?WHERE=field%3D1&COLUMNS=pid&ct=csv",
+            "status": 200,
+            "response_headers": {"content-type": "text/csv"},
+            "retrieved_at_utc": "2026-11-08T00:00:00Z",
+            "attempts": [original_attempt],
+        },
+        "selected_row_identity": None,
+        "parent_artifact_ids": [],
+    }
+
+    projected = _phase02_query_artifact(record)
+
+    assert projected["request_evidence"]["attempts"] == []
+    assert record["request_evidence"]["attempts"] == [original_attempt]
+    assert validate_artifact_record(projected) == projected

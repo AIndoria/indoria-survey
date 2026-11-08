@@ -277,6 +277,56 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     with pytest.raises(ValueError, match="discovery execution binding is invalid"):
         seal_record(invalid_post_serialization_ledger)
 
+    metadata_parent_successor = seal_record(
+        {
+            **post_serialization_successor,
+            "schema_version": 6,
+            "curation_attempt_r3_v8_corpus_path": (
+                "reports/evidence/phase03/curation-attempt-r3-v8.json"
+            ),
+            "curation_attempt_r3_v8_corpus_file_sha256": "f" * 64,
+            "curation_attempt_r3_v8_corpus_manifest_sha256": "0" * 64,
+            "curation_attempt_r3_v8_corpus_commit": "1" * 40,
+            "predecessor_execution_binding_v8_sha256": "2" * 64,
+            "predecessor_execution_binding_v8_commit": "ed5544a4eb87990f9d4b205cc0f2378df4a57830",
+            "predecessor_execution_attestation_v8_sha256": "3" * 64,
+            "predecessor_execution_attestation_v8_commit": "58dcb50af8ba0904a4b6896ac2fbe1957e2bbcd9",
+            "curation_attempt_r3_v8_inventory_artifact": {
+                "path": "runs/inventory.json",
+                "sha256": "4" * 64,
+                "size_bytes": 100,
+                "kind": "benchmark_inventory",
+                "media_type": "application/json",
+            },
+            "curation_attempt_r3_v8_budget_artifact": {
+                "path": "data/campaign-budget.json",
+                "sha256": "5" * 64,
+                "size_bytes": 200,
+                "kind": "phase03_campaign_budget",
+                "media_type": "application/json",
+            },
+            "cumulative_source_ledger": {
+                **post_serialization_successor["cumulative_source_ledger"],
+                "horizons_requests": 10,
+                "total_logical_requests": 268,
+                "attempts": 268,
+                "response_bytes": 12367449,
+                "active_seconds": 3537.9441704900237,
+                "archive_products": 8,
+                "archive_product_bytes": 378745700,
+            },
+            "reason": "metadata_parent_record_normalized_after_sealed_curation_failure",
+        }
+    )
+    assert validate_record(metadata_parent_successor, "discovery_execution_binding")
+
+    invalid_metadata_parent_path = {
+        **metadata_parent_successor,
+        "curation_attempt_r3_v8_corpus_path": "../escape.json",
+    }
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_metadata_parent_path)
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",
