@@ -58,10 +58,10 @@ MOST_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/most-corpus-execution-attestation.json"
 )
 DISCOVERY_BINDING_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v4.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v5.json"
 )
 DISCOVERY_ATTESTATION_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v4.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v5.json"
 )
 BUDGET_PATH = Path("data/derived/phase03-object-aware-v1/campaign-budget.json")
 PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
@@ -70,7 +70,7 @@ PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
 PREDECESSOR_DISCOVERY_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v3.json"
 )
-PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v4.json"
+PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v5.json"
 
 
 def _artifact(root: Path, path: Path, kind: str) -> dict:
@@ -283,7 +283,7 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
             "predecessor_discovery_binding_commit": predecessor_attestation["binding_commit"],
             "predecessor_discovery_code_head": predecessor_binding["authorized_code_head"],
             "cumulative_source_ledger": expected_ledger,
-            "reason": "current_head_most_binding_verification_call_corrected_after_no_request_failure",
+            "reason": "curation_source_corpus_payload_key_corrected_after_no_request_failure",
         }
     )
     if (

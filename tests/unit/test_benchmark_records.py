@@ -170,6 +170,13 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     }
     successor = seal_record(successor)
     assert validate_record(successor, "discovery_execution_binding") == successor
+    second_successor_reason = seal_record(
+        {
+            **successor,
+            "reason": "curation_source_corpus_payload_key_corrected_after_no_request_failure",
+        }
+    )
+    assert validate_record(second_successor_reason, "discovery_execution_binding")
 
     invalid_successor = {
         **successor,
