@@ -42,6 +42,7 @@ from indoria.benchmark.truth import (
 )
 from indoria.benchmark.truth_client import TruthClient
 from indoria.config import load_config as load_phase00_config
+from indoria.errors import ArchiveError
 from indoria.experiments.config import load_phase02_config
 from indoria.experiments.provenance import environment_identity, source_identity
 from indoria.experiments.schemas import seal_record as seal_phase02_record
@@ -469,6 +470,10 @@ def _prepare_window(
         timeout=phase00.network["product_timeout_seconds"],
         max_bytes=phase00.network["max_product_bytes"],
         transport=transport,
+        request_start_gate=caps.get("request_start_gate"),
+        product_attempt_observer=caps.get("product_attempt_observer"),
+        product_byte_observer=caps.get("product_byte_observer"),
+        product_attempt_finished_observer=caps.get("product_attempt_finished_observer"),
     )
     prepared, exposure_records = [], []
     query_artifacts: dict[str, dict] = {}
@@ -489,8 +494,19 @@ def _prepare_window(
         if identity not in caps["pair_identities"]:
             if len(caps["pair_identities"]) >= caps["max_unique_pairs"]:
                 raise ValueError("phase03_unique_product_pair_cap")
+            reserve_product = caps.get("reserve_product_identity")
+            if reserve_product is not None:
+                reserve_product(identity, None)
             caps["pair_identities"].add(identity)
         for product_kind in ("science", "mask"):
+            product_identity = (identity, product_kind)
+            if "product_identities" in caps and product_identity not in caps["product_identities"]:
+                if len(caps["product_identities"]) >= caps["max_products"]:
+                    raise ValueError("phase03_unique_product_identity_cap")
+                reserve_product = caps.get("reserve_product_identity")
+                if reserve_product is not None:
+                    reserve_product(identity, product_kind)
+                caps["product_identities"].add(product_identity)
             url = ScienceExposure(row).product_url_for(product_kind)
             cache_key = (identity, product_kind)
             if cache_key not in caps["product_cache"]:
@@ -498,6 +514,19 @@ def _prepare_window(
                     raise ValueError("phase03_acquisition_deadline")
                 remaining_bytes = caps["max_bytes"] - caps["transferred_bytes"]
                 per_product_limit = min(client.max_bytes, max(0, remaining_bytes))
+                caps["current_response_limit"] = per_product_limit
+                if url in caps.get("unavailable_products", {}):
+                    failure = caps["unavailable_products"][url]
+                    caps.setdefault("product_transfer_failures", []).append(
+                        {
+                            "row_identity": _row_identity(row),
+                            "product_kind": product_kind,
+                            "bytes_received": 0,
+                            "error": "inherited_remote_unavailable",
+                            "inherited_request_evidence": failure,
+                        }
+                    )
+                    raise ArchiveError("inherited_remote_unavailable")
                 try:
                     path, digest, size = asyncio.run(
                         client.get(
@@ -522,6 +551,12 @@ def _prepare_window(
                             "attempts": client.last_evidence.get("attempts", []),
                         }
                     )
+                    from indoria.archive.observation_sets import retryable_terminal_request
+
+                    if retryable_terminal_request(client.last_evidence):
+                        caps.setdefault("unavailable_products", {})[url] = (
+                            client.last_evidence.copy()
+                        )
                     raise
                 transferred = client.last_evidence.get("bytes_received", 0)
                 if type(transferred) is not int or transferred < 0:
@@ -568,15 +603,36 @@ def _prepare_window(
             }
         )
     quality = _wcs_window_quality(prepared, int(phase02.values["preparation"]["roi_pixels"]))
+    selection_mode = caps.get("selection_method", "retained_metadata_temporal_subsequence_v1")
     selection = {
-        "method": "retained_metadata_temporal_subsequence_v1",
-        "candidate_index": caps["candidate_index"],
+        "method": selection_mode,
         "member_count": len(window),
         "selected_identities": [_row_identity(row) for row in window],
         "skipped_intervening": _skipped_intervening(window, caps["all_rows"]),
-        "source_census_path": caps["census_path"],
-        "source_census_sha256": caps["census_sha256"],
     }
+    if selection_mode == "retained_metadata_temporal_subsequence_v1":
+        selection.update(
+            {
+                "candidate_index": caps["candidate_index"],
+                "source_census_path": caps["census_path"],
+                "source_census_sha256": caps["census_sha256"],
+            }
+        )
+    if "window_selection_evidence" in caps:
+        selection["object_aware_ordering"] = caps["window_selection_evidence"].get(
+            tuple(observation_identity(row) for row in window), {}
+        )
+    selection_config = (
+        {
+            "phase03_selection": "frozen_ordered_retained_census_v1",
+            "no_truth_or_outcome_inputs": True,
+        }
+        if selection_mode == "retained_metadata_temporal_subsequence_v1"
+        else {
+            "phase03_selection": selection_mode,
+            "no_indoria_outcome_inputs": True,
+        }
+    )
     source = source_identity(root)
     record = seal_phase02_record(
         {
@@ -600,12 +656,7 @@ def _prepare_window(
                 "media_type": "application/toml",
                 "kind": "config",
             },
-            "selection_config_sha256": canonical_sha256(
-                {
-                    "phase03_selection": "frozen_ordered_retained_census_v1",
-                    "no_truth_or_outcome_inputs": True,
-                }
-            ),
+            "selection_config_sha256": canonical_sha256(selection_config),
             "temporal_selection": selection,
             "set_quality": quality,
             "exposures": exposure_records,

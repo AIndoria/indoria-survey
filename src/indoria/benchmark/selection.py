@@ -42,7 +42,10 @@ def assign_strata(case: dict) -> tuple[str, ...]:
         tags.append("faint")
     if case.get("crowded"):
         tags.append("crowded")
-    if case.get("usable_frames") in (4, 5) or case.get("missed_frames", 0) > 0:
+    usable = case.get("usable_frames")
+    missed = case.get("missed_frames", 0)
+    geometric = case.get("geometric_frames", usable)
+    if usable in (4, 5) or (missed in (1, 2) and geometric >= 4):
         tags.append("incomplete")
     if magnitude <= 18.5 and not case.get("crowded"):
         tags.append("bright_clean")
@@ -120,3 +123,183 @@ def select_stratified(cases: list[dict], *, target_cases: int = 12) -> dict:
             if len(selected) >= target_cases:
                 return {"cases": selected, "stratum_counts": counts}
     return {"cases": selected, "stratum_counts": counts}
+
+
+def select_object_aware_cases(
+    cases: list[dict],
+    *,
+    target_cases: int = 12,
+    minimum_cases: int = 8,
+    minimum_objects: int = 6,
+    minimum_windows: int = 6,
+    minimum_nights: int = 4,
+    minimum_strata: int = 3,
+    minimum_bright_clean: int = 2,
+    max_cases_per_object: int = 2,
+    max_cases_per_window: int = 1,
+    max_cases_per_night: int = 3,
+) -> dict:
+    """Apply the frozen object-aware strata and independence quotas without backtracking."""
+    priority = PHASE03_PRIORITY
+    forbidden_outcome_fields = {
+        "detection",
+        "detections",
+        "candidate",
+        "candidates",
+        "tracklet",
+        "tracklets",
+        "recovered",
+        "recovery",
+        "score",
+        "scoring",
+        "output",
+        "outputs",
+        "matched",
+        "matches",
+        "extraction",
+        "linking",
+    }
+
+    def reject_outcomes(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if str(key).casefold() in forbidden_outcome_fields:
+                    raise ValueError("object-aware selection cannot consume detector outcomes")
+                reject_outcomes(child)
+        elif isinstance(value, list):
+            for child in value:
+                reject_outcomes(child)
+
+    for case in cases:
+        reject_outcomes(case)
+
+    def row_key(case: dict) -> tuple:
+        product_tuple = tuple(tuple(str(value) for value in row) for row in case["product_tuple"])
+        return (case["window_start_utc"], case["pool_hash_rank"], product_tuple)
+
+    ordered = sorted(cases, key=row_key)
+    primary = {
+        id(case): next((tag for tag in priority if tag in case.get("strata", [])), None)
+        for case in ordered
+    }
+    selected: list[dict] = []
+    selection_reasons = {}
+    stratum_counts = {tag: 0 for tag in priority}
+    object_counts: dict[int, int] = {}
+    object_nights: dict[int, set[str]] = {}
+    nights: dict[str, int] = {}
+    physical_windows = set()
+    selected_exposures: set[tuple] = set()
+    exact_groups = set()
+
+    def independence_reason(case: dict) -> str | None:
+        number = int(case["object_number"])
+        night = str(case["utc_night"])
+        physical_window = str(case["physical_window_id"])
+        group = tuple(case["detector_filter_night_group"])
+        exposure_tuple = {tuple(value) for value in case["exposure_identities"]}
+        if object_counts.get(number, 0) >= max_cases_per_object:
+            return "object_case_cap"
+        if number in object_nights and night in object_nights[number]:
+            return "repeated_object_must_use_different_utc_night"
+        if physical_window in physical_windows:
+            return "physical_window_case_cap"
+        if nights.get(night, 0) >= max_cases_per_night:
+            return "utc_night_case_cap"
+        if group in exact_groups:
+            return "detector_filter_night_case_cap"
+        if exposure_tuple.intersection(selected_exposures):
+            return "overlapping_exposure_identity"
+        if max_cases_per_window != 1 and physical_window in physical_windows:
+            return "physical_window_case_cap"
+        return None
+
+    def add_case(case: dict, stratum: str) -> None:
+        selected.append(case)
+        stratum_counts[stratum] += 1
+        number = int(case["object_number"])
+        night = str(case["utc_night"])
+        object_counts[number] = object_counts.get(number, 0) + 1
+        object_nights.setdefault(number, set()).add(night)
+        nights[night] = nights.get(night, 0) + 1
+        physical_windows.add(str(case["physical_window_id"]))
+        selected_exposures.update(tuple(value) for value in case["exposure_identities"])
+        exact_groups.add(tuple(case["detector_filter_night_group"]))
+        selection_reasons[id(case)] = "selected"
+
+    # First pass: at most two cases per primary stratum in priority order.
+    for tag in priority:
+        for case in ordered:
+            if primary[id(case)] != tag:
+                continue
+            if len(selected) >= target_cases or stratum_counts[tag] >= 2:
+                continue
+            reason = independence_reason(case)
+            if reason:
+                selection_reasons[id(case)] = reason
+                continue
+            add_case(case, tag)
+
+    # Second pass: round-robin strata, at most three primary cases per stratum.
+    while len(selected) < target_cases:
+        progressed = False
+        for tag in priority:
+            if len(selected) >= target_cases:
+                break
+            if stratum_counts[tag] >= 3:
+                continue
+            case = next(
+                (
+                    item
+                    for item in ordered
+                    if primary[id(item)] == tag and id(item) not in selection_reasons
+                ),
+                None,
+            )
+            if case is None:
+                continue
+            reason = independence_reason(case)
+            if reason:
+                selection_reasons[id(case)] = reason
+                continue
+            add_case(case, tag)
+            progressed = True
+        if not progressed:
+            break
+
+    unique_objects = {int(case["object_number"]) for case in selected}
+    unique_windows = {str(case["physical_window_id"]) for case in selected}
+    unique_nights = {str(case["utc_night"]) for case in selected}
+    populated_strata = {primary[id(case)] for case in selected}
+    bright_count = sum("bright_clean" in case.get("strata", []) for case in selected)
+    minimums_met = (
+        len(selected) >= minimum_cases
+        and len(unique_objects) >= minimum_objects
+        and len(unique_windows) >= minimum_windows
+        and len(unique_nights) >= minimum_nights
+        and len(populated_strata) >= minimum_strata
+        and bright_count >= minimum_bright_clean
+    )
+    for case in ordered:
+        if id(case) not in selection_reasons:
+            selection_reasons[id(case)] = "quota_not_filled"
+    reasons = [
+        {
+            "case_id": case["case_id"],
+            "object_number": int(case["object_number"]),
+            "window_id": case["window_id"],
+            "reason": selection_reasons[id(case)],
+        }
+        for case in ordered
+    ]
+    return {
+        "cases": selected,
+        "primary_stratum_counts": stratum_counts,
+        "populated_primary_strata": sorted(populated_strata),
+        "unique_objects": len(unique_objects),
+        "unique_windows": len(unique_windows),
+        "unique_utc_nights": len(unique_nights),
+        "bright_clean_cases": bright_count,
+        "minimums_met": minimums_met,
+        "quota_reasons": reasons,
+    }

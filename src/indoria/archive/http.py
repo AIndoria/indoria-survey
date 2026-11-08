@@ -22,6 +22,17 @@ ALLOWED_HOST = "irsa.ipac.caltech.edu"
 _LAST_START = 0.0
 
 
+async def _raw_response_blocks(response, *, chunk_size: int):
+    """Read raw bytes for streamed responses and buffered mock transports alike."""
+    if response.is_stream_consumed:
+        content = response.content
+        for offset in range(0, len(content), chunk_size):
+            yield content[offset : offset + chunk_size]
+        return
+    async for block in response.aiter_raw(chunk_size=chunk_size):
+        yield block
+
+
 def safe_url(url: str) -> bool:
     p = urlparse(url)
     return (
@@ -52,6 +63,10 @@ class ArchiveClient:
         metadata_ttl: int = 86400,
         transport=None,
         sleep=asyncio.sleep,
+        request_start_gate=None,
+        product_attempt_observer=None,
+        product_byte_observer=None,
+        product_attempt_finished_observer=None,
     ):
         self.workspace, self.raw, self.cache = workspace, raw, cache
         self.user_agent = user_agent
@@ -62,6 +77,10 @@ class ArchiveClient:
         self.metadata_ttl = metadata_ttl
         self.transport = transport
         self.sleep = sleep
+        self.request_start_gate = request_start_gate
+        self.product_attempt_observer = product_attempt_observer
+        self.product_byte_observer = product_byte_observer
+        self.product_attempt_finished_observer = product_attempt_finished_observer
         self.last_evidence = {}
 
     async def get(
@@ -152,23 +171,53 @@ class ArchiveClient:
         try:
             async with asyncio.timeout(self.timeout):
                 for attempt in range(self.attempts):
-                    global _LAST_START
-                    delay = max(0, self.interval - (time.monotonic() - _LAST_START))
-                    if delay:
-                        await self.sleep(delay)
-                    _LAST_START = time.monotonic()
+                    if self.request_start_gate is None:
+                        global _LAST_START
+                        delay = max(0, self.interval - (time.monotonic() - _LAST_START))
+                        if delay:
+                            await self.sleep(delay)
+                        _LAST_START = time.monotonic()
                     retry_after = None
                     temp = self.raw / f".{uuid.uuid4().hex}.part"
                     temp.parent.mkdir(parents=True, exist_ok=True)
                     attempt_size = 0
                     attempt_accounted = False
+                    attempt_observer_started = False
+                    target_url = url
                     try:
-                        target_url = url
                         for redirects in range(3):
+                            if self.request_start_gate is not None:
+                                await self.request_start_gate()
+                            if redirects == 0 and self.product_attempt_observer is not None:
+                                self.product_attempt_observer()
+                                attempt_observer_started = True
                             async with client.stream(
                                 "GET", target_url, params=params if redirects == 0 else None
                             ) as resp:
                                 if resp.status_code in (301, 302, 303, 307, 308):
+                                    allowance_left = (
+                                        byte_limit - bytes_received_total - attempt_size
+                                    )
+                                    if allowance_left <= 0:
+                                        raise IntegrityError("redirect_response_over_limit")
+                                    declared = resp.headers.get("content-length")
+                                    if declared is not None and int(declared) > allowance_left:
+                                        raise IntegrityError("redirect_response_over_limit")
+                                    async for block in _raw_response_blocks(
+                                        resp, chunk_size=min(64 * 1024, allowance_left)
+                                    ):
+                                        attempt_size += len(block)
+                                        if bytes_received_total + attempt_size > byte_limit:
+                                            raise IntegrityError("redirect_response_over_limit")
+                                        if self.product_byte_observer is not None and block:
+                                            self.product_byte_observer(len(block))
+                                        if (
+                                            declared is None
+                                            and bytes_received_total + attempt_size == byte_limit
+                                        ):
+                                            raise IntegrityError(
+                                                "redirect_response_reaches_unknown_byte_limit"
+                                            )
                                     loc = resp.headers.get("location")
                                     if (
                                         redirects >= 2
@@ -179,17 +228,66 @@ class ArchiveClient:
                                     target_url = urljoin(str(resp.url), loc)
                                     continue
                                 if resp.status_code in (408, 429, 500, 502, 503, 504):
+                                    allowance_left = (
+                                        byte_limit - bytes_received_total - attempt_size
+                                    )
+                                    if allowance_left <= 0:
+                                        raise IntegrityError("error_response_over_limit")
+                                    declared = resp.headers.get("content-length")
+                                    if declared is not None and int(declared) > allowance_left:
+                                        raise IntegrityError("error_response_over_limit")
+                                    async for block in _raw_response_blocks(
+                                        resp, chunk_size=min(64 * 1024, allowance_left)
+                                    ):
+                                        attempt_size += len(block)
+                                        if bytes_received_total + attempt_size > byte_limit:
+                                            raise IntegrityError("error_response_over_limit")
+                                        if self.product_byte_observer is not None and block:
+                                            self.product_byte_observer(len(block))
+                                        if (
+                                            declared is None
+                                            and bytes_received_total + attempt_size == byte_limit
+                                        ):
+                                            raise IntegrityError(
+                                                "error_response_reaches_unknown_byte_limit"
+                                            )
                                     retry_after = resp.headers.get("Retry-After")
                                     raise httpx.HTTPStatusError(
                                         "retryable status", request=resp.request, response=resp
                                     )
+                                if resp.status_code >= 400:
+                                    allowance_left = (
+                                        byte_limit - bytes_received_total - attempt_size
+                                    )
+                                    if allowance_left <= 0:
+                                        raise IntegrityError("error_response_over_limit")
+                                    declared = resp.headers.get("content-length")
+                                    if declared is not None and int(declared) > allowance_left:
+                                        raise IntegrityError("error_response_over_limit")
+                                    async for block in _raw_response_blocks(
+                                        resp, chunk_size=min(64 * 1024, allowance_left)
+                                    ):
+                                        attempt_size += len(block)
+                                        if bytes_received_total + attempt_size > byte_limit:
+                                            raise IntegrityError("error_response_over_limit")
+                                        if self.product_byte_observer is not None and block:
+                                            self.product_byte_observer(len(block))
+                                        if (
+                                            declared is None
+                                            and bytes_received_total + attempt_size == byte_limit
+                                        ):
+                                            raise IntegrityError(
+                                                "error_response_reaches_unknown_byte_limit"
+                                            )
                                 resp.raise_for_status()
                                 if (
                                     resp.headers.get("content-encoding", "identity").lower()
                                     != "identity"
                                 ):
                                     raise ArchiveError("unexpected_content_encoding")
-                                attempt_limit = byte_limit - bytes_received_total
+                                attempt_limit = byte_limit - bytes_received_total - attempt_size
+                                if attempt_limit <= 0:
+                                    raise IntegrityError("response_over_limit")
                                 declared = resp.headers.get("content-length")
                                 if declared and int(declared) > attempt_limit:
                                     raise IntegrityError("content_length_over_limit")
@@ -199,17 +297,19 @@ class ArchiveClient:
                                     chunk_size = min(64 * 1024, attempt_limit)
                                     async for block in resp.aiter_bytes(chunk_size=chunk_size):
                                         size += len(block)
-                                        attempt_size = size
-                                        if bytes_received_total + size > byte_limit:
+                                        attempt_size += len(block)
+                                        if bytes_received_total + attempt_size > byte_limit:
                                             raise IntegrityError("response_over_limit")
                                         f.write(block)
                                         h.update(block)
+                                        if self.product_byte_observer is not None and block:
+                                            self.product_byte_observer(len(block))
                                         # Without Content-Length, stop at the exact
                                         # allowance instead of reading another chunk
                                         # to discover whether an extra byte exists.
                                         if (
                                             declared is None
-                                            and bytes_received_total + size == byte_limit
+                                            and bytes_received_total + attempt_size == byte_limit
                                         ):
                                             raise IntegrityError(
                                                 "response_reaches_unknown_byte_limit"
@@ -232,7 +332,7 @@ class ArchiveClient:
                                 ):
                                     raise ArchiveError("invalid_fits_payload")
                                 digest = h.hexdigest()
-                                bytes_received_total += size
+                                bytes_received_total += attempt_size
                                 attempt_accounted = True
                                 dest = publish(
                                     temp,
@@ -389,6 +489,12 @@ class ArchiveClient:
                             "error": str(exc),
                         }
                         raise
+                    finally:
+                        if (
+                            attempt_observer_started
+                            and self.product_attempt_finished_observer is not None
+                        ):
+                            self.product_attempt_finished_observer()
         except TimeoutError as exc:
             raise DeadlineError("operation_deadline_exceeded") from exc
         finally:

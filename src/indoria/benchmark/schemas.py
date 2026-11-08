@@ -31,6 +31,91 @@ SCHEMAS = {
         "exclusions",
         "resource_summary",
     },
+    "benchmark_object_pool": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "campaign_id",
+        "created_at_utc",
+        "plan_sha256",
+        "status",
+        "exposure_exclusion_list",
+        "source",
+        "sampling",
+        "objects",
+        "code_head",
+        "code_source_inventory",
+        "environment",
+    },
+    "object_pool_freeze": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "campaign_id",
+        "created_at_utc",
+        "status",
+        "plan_sha256",
+        "code_head",
+        "config_sha256",
+        "source_inventory_sha256",
+        "pool_record_sha256",
+        "pool_record",
+        "snapshot_sha256",
+        "source_bytes",
+        "reported_total_count",
+        "snapshot_rows_returned",
+        "selected_object_count",
+        "selected_neo_count",
+        "minimums_met",
+        "selected_objects",
+        "population",
+        "request_evidence",
+        "exposure_exclusion_list",
+        "exposure_exclusion_identity_count",
+        "exposure_exclusion_identity_set_sha256",
+    },
+    "benchmark_discovery": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "campaign_id",
+        "created_at_utc",
+        "plan_sha256",
+        "status",
+        "pool_freeze",
+        "pool_commitment",
+        "exposure_exclusion_list",
+        "exposure_exclusion_identity_count",
+        "exposure_exclusion_identity_set_sha256",
+        "code_head",
+        "config_sha256",
+        "source_documentation",
+        "population",
+        "requests",
+        "groups",
+        "proposals",
+        "resources",
+        "inventory_complete",
+        "stop_reason",
+    },
+    "phase03_commitment": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "campaign_id",
+        "created_at_utc",
+        "status",
+        "freeze_kind",
+        "freeze_sha256",
+        "plan_sha256",
+        "code_head",
+        "planning_commit_sha",
+        "planning_path",
+        "planning_file_sha256",
+        "planning_remote_ref",
+        "planning_remote_head",
+        "repository_private",
+    },
     "benchmark_truth": {
         "schema_name",
         "schema_version",
@@ -146,6 +231,52 @@ SCHEMAS = {
         "limitations",
     },
 }
+
+SCHEMA_V2_FIELDS = {
+    ("benchmark_inventory", 2): {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "plan_id",
+        "plan_sha256",
+        "created_at_utc",
+        "status",
+        "curation_mode",
+        "pool_freeze",
+        "discovery",
+        "exposure_exclusion_list",
+        "selection_policy",
+        "inventory",
+        "truth_records",
+        "resource_counters",
+        "source_inventory",
+    },
+    ("benchmark_freeze", 2): {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "status",
+        "created_at_utc",
+        "plan_id",
+        "plan_sha256",
+        "curation_mode",
+        "pool_freeze",
+        "discovery",
+        "exposure_exclusion_list",
+        "code_head",
+        "code_dirty",
+        "source_inventory",
+        "environment",
+        "config_sha256",
+        "engine_config_sha256",
+        "cases",
+        "truth_sha256",
+        "input_sha256",
+        "minimums_met",
+        "selection_counts",
+        "resource_counters",
+    },
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -184,6 +315,151 @@ def _walk_artifacts(value: Any):
             yield from _walk_artifacts(child)
 
 
+def _validate_object_pool_rows(rows: list, *, freeze: bool = False) -> None:
+    expected = (
+        {
+            "number",
+            "spkid",
+            "kind",
+            "class",
+            "H",
+            "neo",
+            "condition_code",
+            "hash_rank",
+            "sampling_roles",
+        }
+        if freeze
+        else {
+            "spkid",
+            "number",
+            "kind",
+            "neo",
+            "H",
+            "condition_code",
+            "class",
+            "hash_rank",
+            "sampling_roles",
+        }
+    )
+    if not isinstance(rows, list):
+        raise TypeError("object-pool rows are invalid")
+    numbers = set()
+    spkids = set()
+    ranks = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != expected:
+            raise ValueError("object-pool row fields are invalid")
+        if (
+            type(row["number"]) is not int
+            or row["number"] <= 0
+            or not isinstance(row["spkid"], str)
+            or not row["spkid"]
+            or row["neo"] not in ("Y", "N")
+            or (freeze and row["kind"] != "an")
+            or (freeze and row["class"] is not None and not isinstance(row["class"], str))
+            or type(row["H"]) not in (int, float)
+            or not math.isfinite(row["H"])
+            or type(row["condition_code"]) is not int
+            or not 0 <= row["condition_code"] <= 2
+            or row["H"] > 22
+            or not isinstance(row["hash_rank"], str)
+            or not HASH.fullmatch(row["hash_rank"])
+            or not isinstance(row["sampling_roles"], list)
+            or not row["sampling_roles"]
+            or any(not isinstance(role, str) or not role for role in row["sampling_roles"])
+            or len(row["sampling_roles"]) != len(set(row["sampling_roles"]))
+            or not set(row["sampling_roles"]).issubset(
+                {"H_lt_10", "H_10_14", "H_14_18", "H_18_22", "neo_additional"}
+            )
+            or (
+                not freeze
+                and (
+                    row["kind"] != "an"
+                    or (row["class"] is not None and not isinstance(row["class"], str))
+                )
+            )
+        ):
+            raise ValueError("object-pool row value is invalid")
+        expected_rank = hashlib.sha256(
+            f"indoria-phase03-object-aware-v1|{row['number']}".encode("ascii")
+        ).hexdigest()
+        if row["hash_rank"] != expected_rank:
+            raise ValueError("object-pool hash rank differs from the frozen seed")
+        if row["number"] in numbers or row["spkid"] in spkids:
+            raise ValueError("object-pool number/SPK identity is duplicated")
+        numbers.add(row["number"])
+        spkids.add(row["spkid"])
+        ranks.append((row["hash_rank"], row["number"]))
+    if ranks != sorted(ranks):
+        raise ValueError("object-pool rows are not in deterministic hash order")
+
+
+def _validate_object_freeze_case_fields(cases: Any) -> None:
+    if not isinstance(cases, list):
+        raise TypeError("frozen benchmark cases are invalid")
+    case_ids = []
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {
+            "case_id",
+            "window_id",
+            "bundle",
+            "truth",
+            "object_number",
+            "strata",
+        }:
+            raise ValueError("invalid frozen benchmark case")
+        if (
+            not isinstance(case["case_id"], str)
+            or not case["case_id"]
+            or not isinstance(case["window_id"], str)
+            or type(case["object_number"]) is not int
+            or case["object_number"] <= 0
+            or not isinstance(case["strata"], list)
+            or any(not isinstance(tag, str) for tag in case["strata"])
+        ):
+            raise ValueError("invalid frozen case identity/strata")
+        case_ids.append(case["case_id"])
+        _artifact(case["bundle"])
+        _artifact(case["truth"])
+        if case["bundle"]["kind"] != "blind_bundle" or case["truth"]["kind"] != "benchmark_truth":
+            raise ValueError("frozen case artifact kinds are invalid")
+    if len(case_ids) != len(set(case_ids)):
+        raise ValueError("duplicate case ID in benchmark freeze")
+
+
+def _validate_object_aware_resource_counters(value: Any) -> None:
+    expected = {
+        "sbdb_requests",
+        "most_requests",
+        "most_metadata_requests",
+        "ibe_requests",
+        "horizons_requests",
+        "skybot_requests",
+        "source_attempts",
+        "source_response_bytes",
+        "archive_product_attempts",
+        "archive_product_bytes",
+        "unique_exposure_pairs",
+        "science_product_identities",
+        "mask_product_identities",
+        "object_window_proposals",
+        "anchor_wcs_windows",
+        "full_windows",
+        "combined_active_seconds",
+        "blind_wall_seconds",
+    }
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValueError("object-aware resource counter fields are invalid")
+    for key, counter in value.items():
+        if type(counter) not in (int, float) or not math.isfinite(counter) or counter < 0:
+            raise ValueError("object-aware resource counter value is invalid")
+        if (
+            key not in {"combined_active_seconds", "blind_wall_seconds"}
+            and type(counter) is not int
+        ):
+            raise ValueError("object-aware discrete resource counter is not integral")
+
+
 def canonical_sha256(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -197,9 +473,12 @@ def validate_record(value: Any, family: str | None = None) -> dict:
     required = SCHEMAS.get(name)
     if required is None or (family is not None and name != family):
         raise ValueError("unknown Phase 03 record schema")
-    if set(value) != required:
+    version = value.get("schema_version")
+    versioned_required = SCHEMA_V2_FIELDS.get((name, version), required)
+    if set(value) != versioned_required:
         raise ValueError("missing or unknown schema fields")
-    if value.get("schema_version") != 1:
+    allowed_versions = {1, 2} if (name, 2) in SCHEMA_V2_FIELDS else {1}
+    if version not in allowed_versions:
         raise ValueError("unsupported schema version")
     identity = value.get("record_id")
     if not isinstance(identity, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity):
@@ -221,7 +500,218 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         for key in ("plan_sha256",) if name in {"benchmark_inventory", "benchmark_freeze"} else ():
             if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
                 raise ValueError("invalid PlanDoc digest")
-    if name == "benchmark_inventory":
+    if name == "benchmark_object_pool":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] not in {"success", "incomplete"}
+            or not HASH.fullmatch(value["plan_sha256"])
+        ):
+            raise ValueError("invalid object-pool identity/status")
+        source = value["source"]
+        _artifact(value["exposure_exclusion_list"])
+        if value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list":
+            raise ValueError("object-pool exclusion parent kind is invalid")
+        if not isinstance(source, dict) or set(source) != {
+            "service",
+            "endpoint",
+            "api_signature",
+            "field_signature",
+            "retrieved_at_utc",
+            "field_request",
+            "snapshot_request",
+            "field_artifact",
+            "snapshot_artifact",
+            "field_names_and_units",
+            "snapshot_sha256",
+        }:
+            raise ValueError("object-pool source provenance is incomplete")
+        if (
+            source["service"] != "JPL SBDB Query API"
+            or source["endpoint"] != "https://ssd-api.jpl.nasa.gov/sbdb_query.api"
+        ):
+            raise ValueError("object-pool source endpoint is invalid")
+        for key in ("retrieved_at_utc",):
+            _utc(source[key])
+        for key in ("field_artifact", "snapshot_artifact"):
+            _artifact(source[key])
+        required_fields = ["spkid", "pdes", "kind", "neo", "H", "condition_code", "class"]
+        if (
+            not isinstance(source["field_names_and_units"], dict)
+            or set(source["field_names_and_units"]) != set(required_fields)
+            or any(
+                source["field_names_and_units"][field] not in (None, "")
+                for field in required_fields
+            )
+            or source["field_artifact"]["kind"] != "sbdb_field_response"
+            or source["snapshot_artifact"]["kind"] != "sbdb_snapshot_response"
+            or source["snapshot_artifact"]["size_bytes"] > 25 * 1024**2
+            or not isinstance(source["field_request"], dict)
+            or not isinstance(source["snapshot_request"], dict)
+            or source["field_request"].get("request_params") != [["info", "field"]]
+            or source["snapshot_request"].get("request_params")
+            != [
+                ["fields", ",".join(required_fields)],
+                ["sb-kind", "a"],
+                ["sb-ns", "n"],
+                ["sort", "spkid"],
+                ["limit", "100000"],
+                ["full-prec", "true"],
+            ]
+        ):
+            raise ValueError(
+                "object-pool source fields or fixed query parameters differ from the plan"
+            )
+        if source["snapshot_sha256"] != source["snapshot_artifact"]["sha256"]:
+            raise ValueError("object-pool snapshot digest mismatch")
+        sampling = value["sampling"]
+        if not isinstance(sampling, dict) or set(sampling) != {
+            "hash_prefix",
+            "hash_rank_rule",
+            "h_bin_targets",
+            "neo_additional_target",
+            "population",
+        }:
+            raise ValueError("object-pool sampling provenance is incomplete")
+        if (
+            sampling["hash_prefix"] != "indoria-phase03-object-aware-v1|"
+            or sampling["h_bin_targets"] != [12, 12, 12, 12]
+            or sampling["neo_additional_target"] != 16
+            or not isinstance(sampling["population"], dict)
+            or not isinstance(value["objects"], list)
+        ):
+            raise ValueError("object-pool sampling values are invalid")
+        _validate_object_pool_rows(value["objects"])
+        if value["status"] == "success" and not sampling["population"].get("minimums_met"):
+            raise ValueError("successful object-pool record does not meet minimums")
+        if not isinstance(value["code_head"], str) or not re.fullmatch(
+            r"[0-9a-f]{40,64}", value["code_head"]
+        ):
+            raise ValueError("object-pool code identity is invalid")
+        if not isinstance(value["code_source_inventory"], dict) or not isinstance(
+            value["environment"], dict
+        ):
+            raise ValueError("object-pool software provenance is incomplete")
+    elif name == "object_pool_freeze":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] not in {"success", "incomplete"}
+            or not isinstance(value["code_head"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+            or not all(
+                HASH.fullmatch(value[key])
+                for key in (
+                    "plan_sha256",
+                    "config_sha256",
+                    "source_inventory_sha256",
+                    "pool_record_sha256",
+                    "snapshot_sha256",
+                )
+            )
+        ):
+            raise ValueError("object-pool freeze identity is invalid")
+        _artifact(value["pool_record"])
+        _artifact(value["exposure_exclusion_list"])
+        if (
+            value["pool_record"]["kind"] != "benchmark_object_pool"
+            or value["pool_record"]["sha256"] != value["pool_record_sha256"]
+        ):
+            raise ValueError("object-pool freeze artifact identity mismatch")
+        if (
+            value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"
+            or type(value["exposure_exclusion_identity_count"]) is not int
+            or value["exposure_exclusion_identity_count"] < 1
+            or not HASH.fullmatch(value["exposure_exclusion_identity_set_sha256"])
+        ):
+            raise ValueError("object-pool freeze exclusion identity is invalid")
+        for key in (
+            "source_bytes",
+            "reported_total_count",
+            "snapshot_rows_returned",
+            "selected_object_count",
+            "selected_neo_count",
+        ):
+            if type(value[key]) is not int or value[key] < 0:
+                raise ValueError("object-pool freeze counter is invalid")
+        if (
+            type(value["minimums_met"]) is not bool
+            or not isinstance(value["selected_objects"], list)
+            or not isinstance(value["population"], dict)
+            or not isinstance(value["request_evidence"], list)
+        ):
+            raise ValueError("object-pool freeze evidence is incomplete")
+        _validate_object_pool_rows(value["selected_objects"], freeze=True)
+    elif name == "benchmark_discovery":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] not in {"success", "incomplete", "blocked"}
+            or not HASH.fullmatch(value["plan_sha256"])
+            or not isinstance(value["pool_freeze"], dict)
+            or not isinstance(value["pool_commitment"], dict)
+            or not isinstance(value["source_documentation"], list)
+            or not isinstance(value["population"], dict)
+            or not isinstance(value["requests"], list)
+            or not isinstance(value["groups"], list)
+            or not isinstance(value["proposals"], list)
+            or not isinstance(value["resources"], dict)
+            or type(value["inventory_complete"]) is not bool
+            or (value["stop_reason"] is not None and not isinstance(value["stop_reason"], str))
+        ):
+            raise ValueError("benchmark discovery record is malformed")
+        _artifact(value["pool_freeze"])
+        _artifact(value["pool_commitment"])
+        _artifact(value["exposure_exclusion_list"])
+        if (
+            value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"
+            or type(value["exposure_exclusion_identity_count"]) is not int
+            or value["exposure_exclusion_identity_count"] < 1
+            or not HASH.fullmatch(value["exposure_exclusion_identity_set_sha256"])
+        ):
+            raise ValueError("benchmark discovery exclusion identity is invalid")
+        if value["pool_freeze"]["kind"] != "object_pool_freeze":
+            raise ValueError("benchmark discovery parent is not a pool freeze")
+        if value["pool_commitment"]["kind"] != "phase03_commitment":
+            raise ValueError("benchmark discovery is missing its pool commitment")
+        if (
+            not HASH.fullmatch(value["config_sha256"])
+            or not isinstance(value["code_head"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+        ):
+            raise ValueError("benchmark discovery software identity is invalid")
+        if any(
+            not isinstance(item, dict)
+            for key in ("source_documentation", "requests", "groups", "proposals")
+            for item in value[key]
+        ):
+            raise ValueError("benchmark discovery entries must be objects")
+    elif name == "phase03_commitment":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "verified_pushed"
+            or value["freeze_kind"] not in {"object_pool_freeze", "benchmark_freeze"}
+            or not all(
+                HASH.fullmatch(value[key])
+                for key in ("freeze_sha256", "plan_sha256", "planning_file_sha256")
+            )
+            or not isinstance(value["code_head"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+            or not isinstance(value["planning_commit_sha"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["planning_commit_sha"])
+            or not isinstance(value["planning_remote_head"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["planning_remote_head"])
+            or value["planning_remote_head"] != value["planning_commit_sha"]
+            or not isinstance(value["planning_path"], str)
+            or Path(value["planning_path"]).is_absolute()
+            or ".." in Path(value["planning_path"]).parts
+            or not isinstance(value["planning_remote_ref"], str)
+            or not value["planning_remote_ref"].endswith("/main")
+            or value["repository_private"] is not True
+        ):
+            raise ValueError("Phase 03 planning commitment is invalid or unverified")
+    elif name == "benchmark_inventory" and version == 1:
         _utc(value["created_at_utc"])
         if value["plan_id"] != "phase-03" or value["status"] not in {"success", "incomplete"}:
             raise ValueError("invalid inventory identity/status")
@@ -333,6 +823,37 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             for item in value[field]
         ):
             raise ValueError("inventory entries must be objects")
+    elif name == "benchmark_inventory" and version == 2:
+        _utc(value["created_at_utc"])
+        if (
+            value["plan_id"] != "phase-03"
+            or value["curation_mode"] != "object_aware_v1"
+            or value["status"] not in {"success", "incomplete", "blocked"}
+        ):
+            raise ValueError("invalid object-aware inventory identity/status")
+        for key in ("pool_freeze", "discovery", "exposure_exclusion_list"):
+            _artifact(value[key])
+        if (
+            value["pool_freeze"]["kind"] != "object_pool_freeze"
+            or value["discovery"]["kind"] != "benchmark_discovery"
+            or value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"
+        ):
+            raise ValueError("object-aware inventory parent artifact kind is invalid")
+        if (
+            not isinstance(value["selection_policy"], dict)
+            or not isinstance(value["inventory"], list)
+            or not isinstance(value["truth_records"], list)
+            or not isinstance(value["source_inventory"], dict)
+            or not isinstance(value["resource_counters"], dict)
+        ):
+            raise ValueError("object-aware inventory provenance is incomplete")
+        _validate_object_aware_resource_counters(value["resource_counters"])
+        for artifact in value["truth_records"]:
+            _artifact(artifact)
+            if artifact["kind"] != "benchmark_truth":
+                raise ValueError("object-aware inventory truth artifact kind is invalid")
+        if any(not isinstance(item, dict) for item in value["inventory"]):
+            raise ValueError("object-aware inventory rows must be objects")
     elif name == "benchmark_truth":
         number = value["object_number"]
         if (
@@ -485,7 +1006,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("truth prediction coordinate frame differs from ICRF")
         if len(exposure_ids) != len(set(exposure_ids)):
             raise ValueError("duplicate truth exposure identity")
-    elif name == "benchmark_freeze":
+    elif name == "benchmark_freeze" and version == 1:
         _utc(value["created_at_utc"])
         if (
             value["status"] != "success"
@@ -539,6 +1060,46 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("frozen case artifact kinds are invalid")
         if len(case_ids) != len(set(case_ids)):
             raise ValueError("duplicate case ID in benchmark freeze")
+    elif name == "benchmark_freeze" and version == 2:
+        _utc(value["created_at_utc"])
+        if (
+            value["status"] != "success"
+            or value["plan_id"] != "phase-03"
+            or value["curation_mode"] != "object_aware_v1"
+            or value["code_dirty"] is not False
+            or type(value["minimums_met"]) is not bool
+            or not value["minimums_met"]
+        ):
+            raise ValueError("object-aware input freeze must pass minimum gate on clean code")
+        for key, kind in (
+            ("pool_freeze", "object_pool_freeze"),
+            ("discovery", "benchmark_discovery"),
+            ("exposure_exclusion_list", "phase03_exposure_exclusion_list"),
+        ):
+            _artifact(value[key])
+            if value[key]["kind"] != kind:
+                raise ValueError("object-aware input freeze parent kind is invalid")
+        if not isinstance(value["code_head"], str) or not re.fullmatch(
+            r"[0-9a-f]{40,64}", value["code_head"]
+        ):
+            raise ValueError("object-aware freeze code identity is invalid")
+        for key in (
+            "plan_sha256",
+            "config_sha256",
+            "engine_config_sha256",
+            "truth_sha256",
+            "input_sha256",
+        ):
+            if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
+                raise ValueError("object-aware freeze digest is invalid")
+        if (
+            not isinstance(value["source_inventory"], dict)
+            or not isinstance(value["environment"], dict)
+            or not isinstance(value["selection_counts"], dict)
+        ):
+            raise ValueError("object-aware freeze provenance is incomplete")
+        _validate_object_aware_resource_counters(value["resource_counters"])
+        _validate_object_freeze_case_fields(value["cases"])
     elif name == "blind_bundle":
         forbidden = {
             "object_number",

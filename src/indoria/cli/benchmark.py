@@ -30,8 +30,36 @@ def _read_record(root: Path, path: Path, family: str) -> tuple[Path, dict]:
     return record_path, record
 
 
+def _require_object_aware_commitment(
+    root: Path, freeze_path: Path, freeze: dict, freeze_kind: str
+) -> dict:
+    """Require the exact private planning commitment before using a frozen parent."""
+    campaign_root = root / "data/derived/phase03-object-aware-v1"
+    name = (
+        "object-pool-commitment.json"
+        if freeze_kind == "object_pool_freeze"
+        else "benchmark-freeze-commitment.json"
+    )
+    commitment_path = campaign_root / name
+    commitment = validate_record(
+        json.loads(commitment_path.read_text("utf-8")), "phase03_commitment"
+    )
+    if (
+        commitment["freeze_kind"] != freeze_kind
+        or commitment["freeze_sha256"] != sha256_file(freeze_path)[0]
+        or commitment["plan_sha256"] != freeze["plan_sha256"]
+        or commitment["code_head"] != freeze["code_head"]
+        or commitment["repository_private"] is not True
+        or commitment["planning_remote_head"] != commitment["planning_commit_sha"]
+    ):
+        raise ValueError("object-aware freeze lacks its exact verified private planning commitment")
+    return commitment
+
+
 def _export_existing(root: Path, freeze_path: Path, case_id: str, destination: Path) -> dict:
-    _freeze_path, freeze = _read_record(root, freeze_path, "benchmark_freeze")
+    resolved_freeze_path, freeze = _read_record(root, freeze_path, "benchmark_freeze")
+    if freeze.get("curation_mode") == "object_aware_v1":
+        _require_object_aware_commitment(root, resolved_freeze_path, freeze, "benchmark_freeze")
     if not freeze["minimums_met"]:
         raise ValueError("cannot export an incomplete benchmark freeze")
     case = next((x for x in freeze["cases"] if x["case_id"] == case_id), None)
@@ -85,6 +113,30 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
     python = str(source / ".venv/bin/python")
     if args.benchmark_command == "curate":
         config = load_config(_root_path(root, args.config), root)
+        if config.curation_mode == "object_aware_v1":
+            if args.census is not None or args.budget_carryover is not None or args.offline:
+                raise ValueError(
+                    "object-aware curation rejects retained-domain and offline fallback options"
+                )
+            if args.discovery is None:
+                raise ValueError(
+                    "object-aware curation requires the completed --discovery inventory"
+                )
+            from indoria.benchmark.curate_object_aware import curate_object_aware
+
+            return curate_object_aware(
+                root,
+                config,
+                _root_path(root, args.discovery),
+                archive_transport=archive_transport,
+                truth_transport=truth_transport,
+            )
+        if args.census is None or args.budget_carryover is None:
+            raise ValueError("retained-domain curation requires --census and --budget-carryover")
+        if args.discovery is not None:
+            raise ValueError(
+                "retained-domain curation cannot consume an object-aware discovery record"
+            )
         return curate_benchmark(
             root,
             config,
@@ -93,6 +145,22 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             offline=args.offline,
             archive_transport=archive_transport,
             truth_transport=truth_transport,
+        )
+    if args.benchmark_command == "object-pool":
+        config = load_config(_root_path(root, args.config), root)
+        from indoria.benchmark.object_pool import run_object_pool
+
+        return run_object_pool(root, config, transport=truth_transport)
+    if args.benchmark_command == "discover":
+        config = load_config(_root_path(root, args.config), root)
+        from indoria.benchmark.discovery import run_object_discovery
+
+        return run_object_discovery(
+            root,
+            config,
+            _root_path(root, args.pool_freeze),
+            _root_path(root, args.pool_commitment),
+            transport=truth_transport,
         )
     if args.benchmark_command == "retained-diagnostic":
         from indoria.benchmark.retained_diagnostic import run_retained_domain_diagnostic
@@ -117,6 +185,17 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
     if args.benchmark_command == "run":
         bundle_path = _root_path(root, args.bundle)
         bundle_record = validate_record(json.loads(bundle_path.read_text("utf-8")), "blind_bundle")
+        object_aware_freeze_path = root / "runs/phase03/object-aware-v1/freeze.json"
+        if object_aware_freeze_path.is_file():
+            object_aware_freeze = validate_record(
+                json.loads(object_aware_freeze_path.read_text("utf-8")), "benchmark_freeze"
+            )
+            if object_aware_freeze.get("curation_mode") == "object_aware_v1" and any(
+                item["case_id"] == bundle_record["case_id"] for item in object_aware_freeze["cases"]
+            ):
+                raise ValueError("object-aware frozen cases must run through committed run-all")
+        if bundle_path.is_relative_to(root / "runs/phase03/object-aware-v1/blind-bundles"):
+            raise ValueError("object-aware frozen cases must run through committed run-all")
         if bundle_path.name != "bundle.json":
             raise ValueError("--bundle must point to the committed bundle.json record")
         bundle_descriptor = {
@@ -143,6 +222,9 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         identity = source_identity(root)
         if identity["git_dirty"] is not False or identity["git_head"] is None:
             raise ValueError("candidate output freeze requires a clean committed code revision")
+        input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        if input_freeze.get("curation_mode") == "object_aware_v1":
+            _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         return freeze_campaign_outputs(
             root,
             args.input_freeze,
@@ -151,7 +233,9 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             code_head=identity["git_head"],
         )
     if args.benchmark_command == "run-all":
-        _path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        if input_freeze.get("curation_mode") == "object_aware_v1":
+            _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         identity = source_identity(root)
         if identity["git_dirty"] is not False or identity["git_head"] != input_freeze["code_head"]:
             raise ValueError("runner code differs from the clean frozen engine revision")
@@ -166,6 +250,8 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         return {"case_count": len(results), "results": results}
     if args.benchmark_command == "score":
         input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
+        if input_freeze.get("curation_mode") == "object_aware_v1":
+            _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         output_path, output_freeze = _read_record(
             root, args.output_freeze, "candidate_output_freeze"
         )

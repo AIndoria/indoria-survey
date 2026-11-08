@@ -558,7 +558,7 @@ def parse_horizons_ephemeris(
             raise ValueError("invalid Horizons ephemeris row") from e
         rows.append(
             {
-                "time_utc": utc_time_stamp(stamp) + "Z",
+                "time_utc": utc_time_stamp(stamp, milliseconds=True) + "Z",
                 "ra_deg": ra,
                 "dec_deg": dec,
                 "predicted_v": magnitude,

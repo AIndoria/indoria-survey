@@ -353,6 +353,34 @@ def test_http_date_retry_after_is_respected(tmp_path):
     assert 18 <= delays[0] <= 20
 
 
+def test_failed_response_bodies_are_charged_to_shared_product_budget(tmp_path):
+    calls, charged, attempts, finishes = [], [], [], []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(503, content=b"busy", request=request)
+        return httpx.Response(200, content=b"pid,ok\n", request=request)
+
+    async def go():
+        c = client(
+            tmp_path,
+            handler,
+            attempts=2,
+            product_attempt_observer=lambda: attempts.append("start"),
+            product_byte_observer=charged.append,
+            product_attempt_finished_observer=lambda: finishes.append("finish"),
+        )
+        await c.get("https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci")
+        assert c.last_evidence["bytes_received"] == len(b"busy") + len(b"pid,ok\n")
+
+    asyncio.run(go())
+    assert len(calls) == 2
+    assert attempts == ["start", "start"]
+    assert finishes == ["finish", "finish"]
+    assert sum(charged) == len(b"busy") + len(b"pid,ok\n")
+
+
 def test_malformed_retry_after_uses_bounded_backoff(tmp_path):
     calls, delays = [], []
 

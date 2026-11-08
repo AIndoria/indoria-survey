@@ -7,7 +7,64 @@ discovery or a measured false positive. No known-object position, identity,
 ephemeris, or benchmark stratum enters image preparation, extraction,
 stationary-source suppression, candidate formation, or linking.
 
-## Data and freeze order
+## Object-aware campaign
+
+The authorized curation mode is `object_aware_v1` under plan digest
+`754439cb5fb184223b6f46d81883c63f0e591d8d7ed0d22840951d3765436869`.
+It freezes a bounded numbered-asteroid sample from JPL SBDB, then proposes
+existing ZTF exposures through IRSA MOST and verifies exact science-product
+identities against IRSA IBE. MOST coordinates are proposals only; the scorer's
+only ephemeris source remains Horizons at the verified Palomar I41 observer.
+No new SkyBoT requests are made. The sample is intentionally stratified and
+observable-object biased; it does not estimate survey-wide completeness.
+
+Run from a clean, pushed code revision. The pool step makes only the two fixed
+SBDB requests. Before starting discovery, publish the resulting compact pool
+freeze hash in the private planning repository and write the verified
+`phase03_commitment` record to the ignored campaign directory. Discovery
+refuses to proceed without that pushed commitment.
+
+```sh
+uv run --locked indoria --workspace . benchmark object-pool \
+  --config configs/phase03/object-aware.toml
+uv run --locked indoria --workspace . benchmark discover \
+  --config configs/phase03/object-aware.toml \
+  --pool-freeze data/derived/phase03-object-aware-v1/pool/object-pool-freeze.json \
+  --pool-commitment data/derived/phase03-object-aware-v1/object-pool-commitment.json
+uv run --locked indoria --workspace . benchmark curate \
+  --config configs/phase03/object-aware.toml \
+  --discovery data/derived/phase03-object-aware-v1/discovery/benchmark-discovery.json
+```
+
+Discovery and curation share the persisted request, byte, deadline and product
+budgets under `data/derived/phase03-object-aware-v1/`. A restart reuses exact
+responses and conservatively charges interrupted work. It cannot reset the
+caps or refresh a frozen source response. If the minimum inventory gate fails,
+retain the full attempted inventory and report the availability blocker; do
+not export or run an underfilled real benchmark.
+
+The curate command writes a private inventory and, only if all minimums pass,
+sanitized blind bundles plus Freeze B. Publish the Freeze B commitment to the
+private planning repository and verify the exact remote bytes before exporting
+or running any case. Run all frozen cases in neutral-ID order using the
+existing bubblewrap `run-all` workflow. Commit and verify Freeze C before
+enabling the scorer. Do not reveal truth between cases. The coordinator must
+confirm the Freeze C commitment and return its exact attestation before scoring.
+
+## Historical retained-domain route
+
+The original retained-census/SkyBoT route and its prior command artifacts are
+preserved for reproduction of historical evidence. They do not start the new
+object-aware campaign and cannot be used as an automatic fallback.
+
+```sh
+uv run --locked indoria --workspace . benchmark curate \
+  --config configs/phase03/benchmark.toml \
+  --census runs/phase02/acquisition/amended-census.json \
+  --budget-carryover runs/phase03/attempts/interrupted-third-pass-budget-carryover.json
+```
+
+## Truth isolation and freeze order
 
 The curator imports the explicitly named retained Phase 02 metadata census,
 acquires bounded public ZTF calibrated science and matching-mask products, and

@@ -244,7 +244,7 @@ def test_horizons_ephemeris_units_missing_values_target_and_exact_time():
         }
     ).encode()
     row = parse_horizons_ephemeris(body, expected_number=794844, requested_utc=[stamp])[0]
-    assert row["time_utc"] == "2018-08-03T07:37:25Z"
+    assert row["time_utc"] == "2018-08-03T07:37:25.000Z"
     assert row["ra_deg"] == 293.444092980
     assert row["predicted_v"] is None
     assert row["ra_3sigma_arcsec"] is None
@@ -302,7 +302,7 @@ def test_horizons_tlist_and_parser_preserve_leap_second_instants():
         }
     ).encode()
     rows = parse_horizons_ephemeris(body, expected_number=12345, requested_utc=requested)
-    assert rows[0]["time_utc"] == "2016-12-31T23:59:60Z"
+    assert rows[0]["time_utc"] == "2016-12-31T23:59:60.000Z"
     from indoria.benchmark.schemas import _utc
 
     _utc(rows[0]["time_utc"])

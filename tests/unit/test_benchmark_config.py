@@ -13,6 +13,35 @@ def test_frozen_phase03_config_loads_with_exact_plan_identity():
     assert config.raw["selection"]["minimum_cases"] == 8
 
 
+def test_object_aware_config_has_exact_candidate_identity_and_resource_caps():
+    config = load_config(PROJECT / "configs/phase03/object-aware.toml", PROJECT)
+    assert config.curation_mode == "object_aware_v1"
+    assert (
+        config.raw["plan"]["sha256"]
+        == "754439cb5fb184223b6f46d81883c63f0e591d8d7ed0d22840951d3765436869"
+    )
+    assert config.raw["truth"]["jpl_user_agent_contact"] == "research@indoria.org"
+    assert config.raw["selection"]["minimum_utc_nights"] == 4
+
+
+def test_object_aware_config_rejects_cap_drift(tmp_path):
+    source = (PROJECT / "configs/phase03/object-aware.toml").read_text()
+    source = source.replace("max_horizons_requests = 128", "max_horizons_requests = 129")
+    path = tmp_path / "object-aware.toml"
+    path.write_text(source)
+    with pytest.raises(ValueError):
+        load_config(path, tmp_path)
+
+
+def test_object_aware_config_rejects_fallback_fields(tmp_path):
+    source = (PROJECT / "configs/phase03/object-aware.toml").read_text()
+    source += "\n[retained_fallback]\nenabled = true\n"
+    path = tmp_path / "object-aware.toml"
+    path.write_text(source)
+    with pytest.raises(ValueError):
+        load_config(path, tmp_path)
+
+
 @pytest.mark.parametrize(
     "replacement",
     [

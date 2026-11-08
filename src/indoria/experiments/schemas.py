@@ -940,9 +940,10 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
             ):
                 raise ValueError("invalid synthetic observation-set identity")
         else:
-            if (
-                set(selection)
-                != {
+            retained_mode = selection.get("method") == "retained_metadata_temporal_subsequence_v1"
+            object_mode = selection.get("method") == "object_aware_first_most_proximity_v1"
+            expected_selection = (
+                {
                     "method",
                     "candidate_index",
                     "member_count",
@@ -951,20 +952,25 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                     "source_census_path",
                     "source_census_sha256",
                 }
-                or selection["method"] != "retained_metadata_temporal_subsequence_v1"
-            ):
-                raise ValueError("invalid retained-census temporal selection fields")
+                if retained_mode
+                else {"method", "member_count", "selected_identities", "skipped_intervening"}
+            )
+            if set(selection) != expected_selection or not (retained_mode or object_mode):
+                raise ValueError("invalid temporal selection fields")
             if (
-                not relative_path(selection["source_census_path"])
-                or not HASH.fullmatch(selection["source_census_sha256"])
-                or selection["member_count"] != len(exposures)
-                or type(selection["candidate_index"]) is not int
-                or selection["candidate_index"] < 1
+                selection["member_count"] != len(exposures)
                 or not isinstance(selection["selected_identities"], list)
                 or len(selection["selected_identities"]) != len(exposures)
                 or not isinstance(selection["skipped_intervening"], list)
             ):
                 raise ValueError("invalid temporal selection values")
+            if retained_mode and (
+                not relative_path(selection["source_census_path"])
+                or not HASH.fullmatch(selection["source_census_sha256"])
+                or type(selection["candidate_index"]) is not int
+                or selection["candidate_index"] < 1
+            ):
+                raise ValueError("invalid retained-census temporal selection values")
             selected_identity_rows = [
                 [e["row"][k] for k in ("filefracday", "field", "ccdid", "qid", "filtercode")]
                 for e in exposures

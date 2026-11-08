@@ -4,6 +4,7 @@ from indoria.benchmark.selection import (
     assign_strata,
     neutral_case_id,
     numeric_asteroids,
+    select_object_aware_cases,
     select_stratified,
 )
 
@@ -112,3 +113,41 @@ def test_phase03_windows_exclude_only_exact_phase02_set():
     assert len(windows) == 3
     assert all(tuple(identity(row) for row in window) != exact_window for window in windows)
     assert all(any(identity(row) in exact_window for row in window) for window in windows)
+
+
+def test_object_aware_quotas_enforce_independence_and_keep_outcomes_out():
+    cases = []
+    tags = [
+        ["slow", "bright_clean"],
+        ["slow", "bright_clean"],
+        ["fast"],
+        ["fast"],
+        ["faint"],
+        ["faint"],
+        ["crowded"],
+        ["incomplete"],
+    ]
+    for index, strata in enumerate(tags):
+        day = index + 1
+        cases.append(
+            {
+                "case_id": f"case-{index}",
+                "object_number": index + 1,
+                "window_id": f"window-{index}",
+                "physical_window_id": f"window-{index}",
+                "window_start_utc": f"2018-08-{day:02d}T00:00:00Z",
+                "utc_night": f"2018-08-{day:02d}",
+                "pool_hash_rank": f"{index:064x}",
+                "product_tuple": [[f"201808{day:02d}000000", 540, 10, 1, "zr"]],
+                "exposure_identities": [[f"201808{day:02d}000000", 540, 10, 1, "zr"]],
+                "detector_filter_night_group": [540, 10, 1, "zr", f"2018-08-{day:02d}"],
+                "strata": strata,
+            }
+        )
+    result = select_object_aware_cases(cases)
+    assert result["minimums_met"]
+    assert len(result["cases"]) == 8
+    assert result["bright_clean_cases"] == 2
+    assert result["unique_objects"] == result["unique_windows"] == 8
+    with pytest.raises(ValueError, match="cannot consume detector outcomes"):
+        select_object_aware_cases([{**cases[0], "recovered": True}])

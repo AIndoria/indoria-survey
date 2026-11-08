@@ -1,0 +1,90 @@
+curation_mode = "object_aware_v1"
+
+[plan]
+id = "phase-03"
+sha256 = "754439cb5fb184223b6f46d81883c63f0e591d8d7ed0d22840951d3765436869"
+
+[engine]
+base_code_sha = "906cd066d4828eb50e0363e11c56095d121510f6"
+config_path = "configs/phase02/detect-link.toml"
+config_sha256 = "0642a5e8911c2c1f9b9fe027f332056a9b764badc1eb8f1a2bfea9d96050c521"
+
+[exposure_exclusions]
+path = "data/reference/phase03-object-aware-exposure-exclusions.json"
+sha256 = "eb0ed6acc1ced9e0bb939f160e64a5709bd84dc695ac2a0bee5aefcfa4c60097"
+identity_count = 1306
+identity_set_sha256 = "0f0f50c97060fb32475afe55346e38c0b44c3fbc3647e8e487fc7554aa650c5a"
+
+[object_pool]
+max_sbdb_requests = 2
+max_response_bytes = 26214400
+max_rows = 100000
+hash_prefix = "indoria-phase03-object-aware-v1|"
+h_bin_targets = [12, 12, 12, 12]
+min_selected_objects = 48
+min_neo_objects = 8
+eligible_max_h = 22.0
+max_condition_code = 2
+
+[discovery]
+start_utc = "2018-06-01T00:00:00Z"
+split_utc = "2018-12-01T00:00:00Z"
+end_utc = "2019-06-01T00:00:00Z"
+max_most_requests = 128
+max_most_table_retrievals = 128
+max_ibe_requests = 128
+max_object_window_proposals = 96
+max_anchor_windows = 96
+max_full_windows = 24
+max_response_bytes = 20971520
+max_total_response_bytes = 1073741824
+max_rows_per_response = 100000
+most_ephem_step_day = 0.01
+
+[truth]
+max_horizons_requests = 128
+max_skybot_requests = 0
+max_response_bytes = 5242880
+active_seconds = 43200
+request_timeout_seconds = 60
+attempts_per_request = 3
+request_interval_seconds = 1.0
+jpl_user_agent_contact = "research@indoria.org"
+
+[acquisition]
+max_pairs = 288
+max_products = 576
+max_bytes = 38654705664
+active_seconds = 43200
+product_timeout_seconds = 180
+
+[selection]
+target_cases = 12
+minimum_cases = 8
+minimum_objects = 6
+minimum_windows = 6
+minimum_utc_nights = 4
+minimum_strata = 3
+minimum_bright_clean = 2
+max_cases_per_object = 2
+max_cases_per_window = 1
+max_cases_per_utc_night = 3
+max_anchor_windows = 96
+max_full_windows = 24
+max_object_window_proposals = 96
+max_group_queries = 128
+central_roi_pixels = 1024
+central_roi_margin_px = 20
+screening_padding_px = 128
+minimum_speed_arcsec_min = 0.3
+maximum_speed_arcsec_min = 30.0
+minimum_usable_frames = 4
+minimum_span_minutes = 20.0
+maximum_truth_uncertainty_arcsec_3sigma = 1.0
+maximum_predicted_v = 21.5
+
+[scoring]
+match_radius_arcsec = 2.0
+minimum_tracklet_members = 4
+minimum_purity = 0.8
+minimum_span_minutes = 20
