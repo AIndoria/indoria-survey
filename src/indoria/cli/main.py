@@ -76,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
     curate.add_argument("--budget-carryover", type=Path)
     curate.add_argument("--discovery", type=Path)
     curate.add_argument("--offline", action="store_true")
-    object_pool = benchmark_sub.add_parser("object-pool")
+    object_pool = benchmark_sub.add_parser("pool", aliases=["object-pool"])
     object_pool.add_argument(
         "--config", type=Path, default=Path("configs/phase03/object-aware.toml")
     )

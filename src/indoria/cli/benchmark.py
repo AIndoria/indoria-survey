@@ -146,7 +146,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             archive_transport=archive_transport,
             truth_transport=truth_transport,
         )
-    if args.benchmark_command == "object-pool":
+    if args.benchmark_command in {"pool", "object-pool"}:
         config = load_config(_root_path(root, args.config), root)
         from indoria.benchmark.object_pool import run_object_pool
 

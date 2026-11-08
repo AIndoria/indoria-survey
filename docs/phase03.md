@@ -25,7 +25,7 @@ freeze hash in the private planning repository and write the verified
 refuses to proceed without that pushed commitment.
 
 ```sh
-uv run --locked indoria --workspace . benchmark object-pool \
+uv run --locked indoria --workspace . benchmark pool \
   --config configs/phase03/object-aware.toml
 uv run --locked indoria --workspace . benchmark discover \
   --config configs/phase03/object-aware.toml \
