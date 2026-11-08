@@ -624,6 +624,7 @@ def curate_object_aware(
         "transferred_bytes_this_run": 0,
         "product_cache_reused": transfer_cache_reused,
         "product_transfer_failures": transfer_failures,
+        "product_request_evidence": [],
         "max_bytes": int(config.raw["acquisition"]["max_bytes"]),
         "acquisition_started": time.monotonic(),
         "active_seconds": int(config.raw["acquisition"]["active_seconds"]),
@@ -702,6 +703,7 @@ def curate_object_aware(
                     "bytes_received": transferred,
                     "error": client.last_evidence.get("error", str(error))[:400],
                     "attempts": client.last_evidence.get("attempts", []),
+                    "request_evidence": client.last_evidence.copy(),
                 }
             )
             from indoria.archive.observation_sets import retryable_terminal_request
@@ -724,6 +726,7 @@ def curate_object_aware(
             )
         artifact = _artifact_for_product(root, path, row, query_record, "science", client)
         record["anchor_science_artifact"] = artifact
+        record["anchor_science_request_evidence"] = client.last_evidence.copy()
         anchor_cache[identity] = {
             "path": path,
             "artifact": artifact,
@@ -925,6 +928,7 @@ def curate_object_aware(
                 "status": "pending",
                 "cases": [],
             }
+            product_evidence_start = len(caps["product_request_evidence"])
             try:
                 observation, prepared, quality = _prepare_window(
                     root,
@@ -957,6 +961,9 @@ def curate_object_aware(
                     "media_type": "application/json",
                 }
                 starts, mids, ends = _truth_times(prepared)
+                record["product_request_evidence"] = caps["product_request_evidence"][
+                    product_evidence_start:
+                ]
                 record.update(
                     {
                         "status": "prepared",
@@ -1216,6 +1223,9 @@ def curate_object_aware(
                     {
                         "status": "preparation_failed",
                         "failure": {"type": type(error).__name__, "reason": str(error)[:500]},
+                        "product_request_evidence": caps["product_request_evidence"][
+                            product_evidence_start:
+                        ],
                         "product_transfer_failures": [
                             item
                             for item in transfer_failures

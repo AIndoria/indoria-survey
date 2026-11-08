@@ -5,7 +5,10 @@ from astropy.time import Time
 
 from indoria.archive.http import request_key
 from indoria.benchmark import curate_object_aware as curation
-from indoria.benchmark.curate import _phase02_query_artifact
+from indoria.benchmark.curate import (
+    _phase02_archive_request_evidence,
+    _phase02_query_artifact,
+)
 from indoria.provenance.manifests import validate_artifact_record
 
 
@@ -79,5 +82,62 @@ def test_cached_ibe_parent_projects_to_valid_phase02_query_artifact():
     projected = _phase02_query_artifact(record)
 
     assert projected["request_evidence"]["attempts"] == []
+    assert projected["request_evidence"]["request_key"] == request_key(url, params)
     assert record["request_evidence"]["attempts"] == [original_attempt]
     assert validate_artifact_record(projected) == projected
+
+
+def test_rich_product_attempts_project_without_losing_phase03_evidence():
+    url = (
+        "https://irsa.ipac.caltech.edu/ibe/data/ztf/products/sci/2018/1127/550185/"
+        "ztf_20181127550185_000425_zr_c04_o_q1_sciimg.fits"
+    )
+    rich = {
+        "request_url": url,
+        "canonical_params": None,
+        "request_key": request_key(url, None),
+        "cache_hit": False,
+        "source_service": "irsa_ztf",
+        "url": url,
+        "status": 200,
+        "response_headers": {
+            "content-type": "application/octet-stream",
+            "content-length": "37872000",
+        },
+        "retrieved_at_utc": "2026-11-08T06:41:10.521181Z",
+        "attempts": [
+            {
+                "attempt": 1,
+                "error": "HTTPStatusError",
+                "status": 503,
+                "bytes": 190,
+                "response_headers": {"content-type": "text/html", "content-length": "190"},
+            },
+            {"attempt": 2, "status": 200},
+        ],
+        "bytes_received": 37872190,
+    }
+
+    projected = _phase02_archive_request_evidence(rich)
+    artifact = {
+        "artifact_id": "sha256:" + "a" * 64,
+        "sha256": "a" * 64,
+        "size_bytes": 100,
+        "relative_path": "data/raw/sha256/" + "a" * 64 + "/product.fits",
+        "kind": "science_full",
+        "media_type": "application/fits",
+        "source_service": "irsa_ztf",
+        "request_url": url,
+        "request_params": None,
+        "retrieved_at_utc": rich["retrieved_at_utc"],
+        "request_evidence": projected,
+        "selected_row_identity": None,
+        "parent_artifact_ids": [],
+    }
+
+    assert projected["attempts"] == [
+        {"attempt": 1, "error": "HTTPStatusError:503"},
+        {"attempt": 2, "status": 200},
+    ]
+    assert rich["attempts"][0]["bytes"] == 190
+    assert validate_artifact_record(artifact) == artifact

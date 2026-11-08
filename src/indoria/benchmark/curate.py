@@ -50,7 +50,7 @@ from indoria.experiments.schemas import validate_record as validate_phase02_reco
 from indoria.images.preparation import prepare_exposure
 from indoria.provenance.hashing import sha256_file
 from indoria.provenance.manifests import artifact_record
-from indoria.provenance.storage import atomic_json
+from indoria.provenance.storage import atomic_json, request_key
 
 
 def _utc(value: datetime | None = None) -> str:
@@ -434,7 +434,7 @@ def _artifact_for_product(
         request_url=ScienceExposure(row).product_url_for(kind),
         request_params=None,
         retrieved_at_utc=client.last_evidence["retrieved_at_utc"],
-        request_evidence=client.last_evidence,
+        request_evidence=_phase02_archive_request_evidence(client.last_evidence),
         selected_row=row,
         parent_ids=[query_record["artifact_id"]],
     )
@@ -462,10 +462,77 @@ def _phase02_query_artifact(record: dict) -> dict:
     if not isinstance(evidence, dict):
         raise TypeError("query artifact lacks request evidence")
     projected_evidence = dict(evidence)
-    if projected_evidence.get("cache_hit") is True:
-        projected_evidence["attempts"] = []
+    # The Phase 02 artifact is a local projection of the metadata response
+    # already retained by object-aware discovery. Its request key must use the
+    # Phase 00 URL+canonical-dict contract, not DiscoveryClient's distinct
+    # ordered-parameter key. The original full IBE attempts remain in the
+    # discovery response corpus.
+    projected_evidence["request_key"] = request_key(record["request_url"], record["request_params"])
+    projected_evidence["cache_hit"] = True
+    projected_evidence["attempts"] = []
     projected["request_evidence"] = projected_evidence
     return projected
+
+
+def _phase02_archive_request_evidence(evidence: dict) -> dict:
+    """Project rich ArchiveClient attempts into the accepted Phase 00 schema.
+
+    Full transport attempts are separately retained in the Phase 03 inventory;
+    Phase 00 artifact records keep their stable status/error attempt shape.
+    """
+    if not isinstance(evidence, dict):
+        raise TypeError("product request evidence is missing")
+    attempts = []
+    for item in evidence.get("attempts", []):
+        if not isinstance(item, dict) or type(item.get("attempt")) is not int:
+            raise ValueError("product request attempt evidence is malformed")
+        status = item.get("status")
+        error = item.get("error")
+        if status == evidence.get("status") and error is None:
+            attempts.append({"attempt": item["attempt"], "status": status})
+            continue
+        detail = str(error or "request_failed")
+        if type(status) is int:
+            detail = f"{detail}:{status}"
+        attempts.append({"attempt": item["attempt"], "error": detail})
+    return {
+        "request_url": evidence["request_url"],
+        "canonical_params": evidence.get("canonical_params"),
+        "request_key": evidence["request_key"],
+        "cache_hit": evidence["cache_hit"],
+        "source_service": evidence["source_service"],
+        "response_url": evidence.get("response_url", evidence.get("url", evidence["request_url"])),
+        "status": evidence["status"],
+        "response_headers": evidence["response_headers"],
+        "retrieved_at_utc": evidence["retrieved_at_utc"],
+        "attempts": [] if evidence["cache_hit"] else attempts,
+    }
+
+
+def _phase03_product_request_record(
+    root: Path,
+    identity: tuple,
+    product_kind: str,
+    path: Path | None,
+    digest: str | None,
+    size: int | None,
+    evidence: dict,
+) -> dict:
+    """Preserve complete transport evidence outside the fixed Phase 02 schema."""
+    return {
+        "identity": list(identity),
+        "product_kind": product_kind,
+        "artifact": (
+            {
+                "path": path.resolve().relative_to(root.resolve()).as_posix(),
+                "sha256": digest,
+                "size_bytes": size,
+            }
+            if path is not None
+            else None
+        ),
+        "request_evidence": evidence,
+    }
 
 
 def _prepare_window(
@@ -570,6 +637,17 @@ def _prepare_window(
                             "attempts": client.last_evidence.get("attempts", []),
                         }
                     )
+                    caps.setdefault("product_request_evidence", []).append(
+                        _phase03_product_request_record(
+                            root,
+                            identity,
+                            product_kind,
+                            None,
+                            None,
+                            None,
+                            client.last_evidence.copy(),
+                        )
+                    )
                     from indoria.archive.observation_sets import retryable_terminal_request
 
                     if retryable_terminal_request(client.last_evidence):
@@ -597,6 +675,11 @@ def _prepare_window(
             path, digest, size, evidence = caps["product_cache"][cache_key]
             # artifact_record uses last_evidence; restore the identity-specific cache evidence.
             client.last_evidence = evidence
+            caps.setdefault("product_request_evidence", []).append(
+                _phase03_product_request_record(
+                    root, identity, product_kind, path, digest, size, evidence.copy()
+                )
+            )
             artifact = _artifact_for_product(root, path, row, query_record, product_kind, client)
             artifacts.append(artifact)
             paths.append(path)
