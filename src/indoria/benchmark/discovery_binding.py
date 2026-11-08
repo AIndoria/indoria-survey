@@ -58,10 +58,10 @@ MOST_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/most-corpus-execution-attestation.json"
 )
 DISCOVERY_BINDING_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v2.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v3.json"
 )
 DISCOVERY_ATTESTATION_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v2.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v3.json"
 )
 BUDGET_PATH = Path("data/derived/phase03-object-aware-v1/campaign-budget.json")
 PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
@@ -70,7 +70,7 @@ PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
 PREDECESSOR_DISCOVERY_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation.json"
 )
-PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v2.json"
+PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v3.json"
 
 
 def _artifact(root: Path, path: Path, kind: str) -> dict:

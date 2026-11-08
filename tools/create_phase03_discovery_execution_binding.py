@@ -3,12 +3,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from indoria.benchmark.discovery_binding import create_discovery_execution_binding
+from indoria.benchmark.discovery_binding import (
+    DISCOVERY_BINDING_PATH,
+    create_discovery_execution_binding,
+)
 from indoria.provenance.hashing import sha256_file
 
 root = Path(__file__).resolve().parents[1]
 record = create_discovery_execution_binding(root)
-path = root / "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding.json"
+path = root / DISCOVERY_BINDING_PATH
 print(
     json.dumps(
         {
