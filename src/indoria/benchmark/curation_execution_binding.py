@@ -226,6 +226,24 @@ def _expected_corpus_ledger(corpus: dict) -> dict:
     }
 
 
+def _horizons_request_id(budget: dict, corpus: dict) -> str:
+    sealed = corpus["new_horizons_requests"][0]
+    matches = [
+        request_id
+        for request_id, observed in budget["requests"].items()
+        if observed.get("service") == "horizons"
+        and observed.get("request_url") == sealed.get("request_url")
+        and observed.get("request_params") == sealed.get("request_params")
+        and observed.get("response_status") == sealed.get("response_status")
+        and observed.get("status") == sealed.get("status")
+        and observed.get("attempts") == sealed.get("attempts")
+        and observed.get("response_artifacts") == sealed.get("response_artifacts")
+    ]
+    if len(matches) != 1:
+        raise DiscoveryContractError("curation_binding_horizons_request_lineage_mismatch")
+    return matches[0]
+
+
 def create_curation_execution_binding(
     root: Path,
     *,
@@ -271,19 +289,9 @@ def create_curation_execution_binding(
     budget, ledger = _budget_ledger(root)
     if ledger != _expected_corpus_ledger(corpus):
         raise DiscoveryContractError("curation_binding_source_corpus_ledger_mismatch")
-    for request in corpus["new_horizons_requests"]:
-        observed = budget["requests"].get(request["request_key"])
-        if (
-            not isinstance(observed, dict)
-            or observed.get("service") != "horizons"
-            or observed.get("request_url") != request.get("request_url")
-            or observed.get("request_params") != request.get("request_params")
-            or observed.get("response_status") != request.get("response_status")
-            or observed.get("status") != request.get("status")
-            or observed.get("attempts") != request.get("attempts")
-            or observed.get("response_artifacts") != request.get("response_artifacts")
-        ):
-            raise DiscoveryContractError("curation_binding_horizons_request_lineage_mismatch")
+    horizons_request_id = _horizons_request_id(budget, corpus)
+    if not horizons_request_id:
+        raise DiscoveryContractError("curation_binding_horizons_request_lineage_mismatch")
     discovery_path = root / CORRECTED_DISCOVERY_PATH
     discovery = validate_record(
         json.loads(discovery_path.read_text("utf-8")), "benchmark_discovery"
@@ -476,6 +484,7 @@ def verify_discovery_execution_binding_v4(
     expected_ledger = _expected_corpus_ledger(corpus)
     if ledger != expected_ledger:
         raise DiscoveryContractError("curation_binding_campaign_ledger_mismatch")
+    _horizons_request_id(budget, corpus)
     if (
         binding.get("schema_version") != 4
         or source["git_dirty"] is not False
