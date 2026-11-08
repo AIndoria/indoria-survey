@@ -18,6 +18,7 @@ from indoria.benchmark.ibe_tranche2 import (
     PLAN_SHA256,
     START_INDEX,
     TOTAL_IBE_CAP,
+    validate_frozen_pool_sampling_roles,
     validate_ibe_tranche2_attestation,
     validate_ibe_tranche2_binding,
 )
@@ -216,6 +217,39 @@ def test_push_attestation_accepts_a_git_commit_sha_and_binds_its_parents():
         }
     )
     assert validate_ibe_tranche2_attestation(binding, attestation) is attestation
+
+
+def test_frozen_pool_validation_allows_disjoint_neo_supplement_roles():
+    objects = []
+    for h_bin in ("H_lt_10", "H_10_14", "H_14_18", "H_18_22"):
+        for index in range(12):
+            objects.append({"sampling_roles": [h_bin], "neo": "Y" if h_bin == "H_18_22" else "N"})
+    objects.extend({"sampling_roles": ["neo_additional"], "neo": "Y"} for _ in range(16))
+
+    summary = validate_frozen_pool_sampling_roles({"objects": objects})
+
+    assert summary == {
+        "primary_h_bin_counts": {
+            "H_10_14": 12,
+            "H_14_18": 12,
+            "H_18_22": 12,
+            "H_lt_10": 12,
+        },
+        "neo_supplement_count": 16,
+        "selected_neo_count": 28,
+    }
+
+
+def test_frozen_pool_validation_rejects_non_neo_supplement_and_wrong_bin_counts():
+    objects = [
+        {"sampling_roles": [h_bin], "neo": "N"}
+        for h_bin in ("H_lt_10", "H_10_14", "H_14_18", "H_18_22")
+        for _ in range(12)
+    ]
+    objects.extend({"sampling_roles": ["neo_additional"], "neo": "N"} for _ in range(16))
+
+    with pytest.raises(DiscoveryContractError, match="pool_primary_h_bin_invalid"):
+        validate_frozen_pool_sampling_roles({"objects": objects})
 
 
 def test_cumulative_discovery_schema_enforces_the_fixed_queue_indices():

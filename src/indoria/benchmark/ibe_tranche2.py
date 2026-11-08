@@ -155,6 +155,52 @@ def _resource_ledger(budget: dict) -> dict:
     }
 
 
+def validate_frozen_pool_sampling_roles(pool: dict) -> dict:
+    """Validate the frozen 48-bin + 16-NEO-supplement pool composition.
+
+    NEO-supplement rows are intentionally selected in addition to (and outside
+    of) the four primary H-bin strata, so they have only the
+    ``neo_additional`` role. Requiring every selected object to carry an H-bin
+    role would reject the approved pool rather than verify it.
+    """
+    objects = pool.get("objects") if isinstance(pool, dict) else None
+    if not isinstance(objects, list) or len(objects) != 64:
+        raise DiscoveryContractError("ibe_tranche2_frozen_pool_summary_mismatch")
+
+    h_bins = {"H_lt_10", "H_10_14", "H_14_18", "H_18_22"}
+    bin_counts: dict[str, int] = defaultdict(int)
+    supplemental = 0
+    selected_neos = 0
+    for obj in objects:
+        if not isinstance(obj, dict):
+            raise DiscoveryContractError("ibe_tranche2_pool_sampling_roles_invalid")
+        roles = obj.get("sampling_roles")
+        if not isinstance(roles, list) or any(not isinstance(role, str) for role in roles):
+            raise DiscoveryContractError("ibe_tranche2_pool_sampling_roles_invalid")
+        primary_bins = [role for role in roles if role in h_bins]
+        if len(primary_bins) == 1 and roles == primary_bins:
+            bin_counts[primary_bins[0]] += 1
+        elif roles == ["neo_additional"] and obj.get("neo") == "Y":
+            supplemental += 1
+        else:
+            raise DiscoveryContractError("ibe_tranche2_pool_primary_h_bin_invalid")
+        if obj.get("neo") == "Y":
+            selected_neos += 1
+
+    if (
+        set(bin_counts) != h_bins
+        or sorted(bin_counts.values()) != [12, 12, 12, 12]
+        or supplemental != 16
+        or selected_neos != 28
+    ):
+        raise DiscoveryContractError("ibe_tranche2_frozen_pool_hbin_mismatch")
+    return {
+        "primary_h_bin_counts": dict(sorted(bin_counts.items())),
+        "neo_supplement_count": supplemental,
+        "selected_neo_count": selected_neos,
+    }
+
+
 def build_ibe_tranche2_binding(root: Path, *, plan_commit: str = PLAN_COMMIT) -> dict:
     """Build the private pre-request binding after a clean code commit."""
     root = root.resolve()
@@ -636,14 +682,7 @@ def run_ibe_tranche2_discovery(
         or freeze["selected_neo_count"] != 28
     ):
         raise DiscoveryContractError("ibe_tranche2_frozen_pool_summary_mismatch")
-    bins: dict[str, int] = defaultdict(int)
-    for obj in pool["objects"]:
-        primary_bins = [role for role in obj["sampling_roles"] if role.startswith("H_")]
-        if len(primary_bins) != 1:
-            raise DiscoveryContractError("ibe_tranche2_pool_primary_h_bin_invalid")
-        bins[primary_bins[0]] += 1
-    if sorted(bins.values()) != [12, 12, 12, 12]:
-        raise DiscoveryContractError("ibe_tranche2_frozen_pool_hbin_mismatch")
+    validate_frozen_pool_sampling_roles(pool)
 
     # Verify retained MOST and IBE source evidence before requests. This replays
     # local bytes only and does not touch the network.
