@@ -231,6 +231,52 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     )
     assert validate_record(curation_successor, "discovery_execution_binding")
 
+    post_serialization_successor = seal_record(
+        {
+            **curation_successor,
+            "schema_version": 5,
+            "offline_reparse_only": False,
+            "curation_attempt_corpus_path": (
+                "reports/evidence/phase03/curation-attempt-corpus.json"
+            ),
+            "curation_attempt_corpus_file_sha256": "a" * 64,
+            "curation_attempt_corpus_manifest_sha256": "b" * 64,
+            "curation_attempt_corpus_commit": "c" * 40,
+            "curation_attempt_horizons_request_count": 4,
+            "predecessor_curation_binding_sha256": "d" * 64,
+            "predecessor_curation_binding_commit": "aa33302999d874c58aed8ae258200943435b4727",
+            "predecessor_curation_attestation_sha256": "e" * 64,
+            "predecessor_curation_attestation_commit": "c163bd7363790fa13612c48e4a7a54b2ad232bd1",
+            "cumulative_source_ledger": {
+                **curation_successor["cumulative_source_ledger"],
+                "horizons_requests": 10,
+                "total_logical_requests": 268,
+                "attempts": 268,
+                "response_bytes": 12367449,
+                "active_seconds": 3517.4349938820815,
+                "archive_products": 8,
+                "archive_product_bytes": 378745130,
+            },
+            "reason": "json_serialization_fixed_after_sealed_curation_attempt",
+        }
+    )
+    assert validate_record(post_serialization_successor, "discovery_execution_binding")
+
+    invalid_post_serialization_successor = {
+        **post_serialization_successor,
+        "curation_attempt_corpus_path": "../untrusted.json",
+    }
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_post_serialization_successor)
+
+    invalid_post_serialization_ledger = {
+        **post_serialization_successor,
+        "cumulative_source_ledger": dict(post_serialization_successor["cumulative_source_ledger"]),
+    }
+    invalid_post_serialization_ledger["cumulative_source_ledger"]["horizons_requests"] = 9
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_post_serialization_ledger)
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",

@@ -472,6 +472,19 @@ SCHEMA_V2_FIELDS["discovery_execution_binding", 4] = SCHEMA_V2_FIELDS[
     "source_execution_request_count",
     "failed_curation_artifact",
 }
+SCHEMA_V2_FIELDS["discovery_execution_binding", 5] = SCHEMA_V2_FIELDS[
+    "discovery_execution_binding", 4
+] | {
+    "curation_attempt_corpus_path",
+    "curation_attempt_corpus_file_sha256",
+    "curation_attempt_corpus_manifest_sha256",
+    "curation_attempt_corpus_commit",
+    "curation_attempt_horizons_request_count",
+    "predecessor_curation_binding_sha256",
+    "predecessor_curation_binding_commit",
+    "predecessor_curation_attestation_sha256",
+    "predecessor_curation_attestation_commit",
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1032,7 +1045,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "predecessor_discovery_binding_commit",
                 "predecessor_discovery_code_head",
             )
-        elif version in (3, 4):
+        elif version in (3, 4, 5):
             hashes += (
                 "predecessor_discovery_binding_sha256",
                 "predecessor_discovery_attestation_sha256",
@@ -1044,12 +1057,24 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "predecessor_discovery_code_head",
                 "horizons_failure_corpus_commit",
             )
-            if version == 4:
+            if version in (4, 5):
                 hashes += (
                     "source_execution_corpus_file_sha256",
                     "source_execution_corpus_manifest_sha256",
                 )
                 commits += ("source_execution_corpus_commit",)
+            if version == 5:
+                hashes += (
+                    "curation_attempt_corpus_file_sha256",
+                    "curation_attempt_corpus_manifest_sha256",
+                    "predecessor_curation_binding_sha256",
+                    "predecessor_curation_attestation_sha256",
+                )
+                commits += (
+                    "curation_attempt_corpus_commit",
+                    "predecessor_curation_binding_commit",
+                    "predecessor_curation_attestation_commit",
+                )
         ledger = value["cumulative_source_ledger"]
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
@@ -1063,7 +1088,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or not isinstance(value["discovery_code_head"], str)
             or not re.fullmatch(r"[0-9a-f]{40,64}", value["discovery_code_head"])
             or value["source_requests_unchanged"] is not True
-            or value["offline_reparse_only"] is not True
+            or value["offline_reparse_only"] is not (version != 5)
             or value["reason"]
             not in (
                 {"sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"}
@@ -1075,14 +1100,18 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     }
                     if version == 2
                     else (
-                        {"horizons_endpoint_corrected_after_sealed_http_404_corpus"}
-                        if version == 3
-                        else {"archive_client_cleanup_fixed_after_sealed_source_attempt"}
+                        {"json_serialization_fixed_after_sealed_curation_attempt"}
+                        if version == 5
+                        else (
+                            {"horizons_endpoint_corrected_after_sealed_http_404_corpus"}
+                            if version == 3
+                            else {"archive_client_cleanup_fixed_after_sealed_source_attempt"}
+                        )
                     )
                 )
             )
             or (
-                version in (3, 4)
+                version in (3, 4, 5)
                 and (
                     not isinstance(value["horizons_failure_corpus_path"], str)
                     or not value["horizons_failure_corpus_path"].startswith(
@@ -1094,7 +1123,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 )
             )
             or (
-                version == 4
+                version in (4, 5)
                 and (
                     not isinstance(value["source_execution_corpus_path"], str)
                     or not value["source_execution_corpus_path"].startswith(
@@ -1103,6 +1132,22 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                     or Path(value["source_execution_corpus_path"]).is_absolute()
                     or ".." in Path(value["source_execution_corpus_path"]).parts
                     or value["source_execution_request_count"] != 1
+                )
+            )
+            or (
+                version == 5
+                and (
+                    not isinstance(value["curation_attempt_corpus_path"], str)
+                    or not value["curation_attempt_corpus_path"].startswith(
+                        "reports/evidence/phase03/"
+                    )
+                    or Path(value["curation_attempt_corpus_path"]).is_absolute()
+                    or ".." in Path(value["curation_attempt_corpus_path"]).parts
+                    or value["curation_attempt_horizons_request_count"] != 4
+                    or value["predecessor_curation_binding_commit"]
+                    != "aa33302999d874c58aed8ae258200943435b4727"
+                    or value["predecessor_curation_attestation_commit"]
+                    != "c163bd7363790fa13612c48e4a7a54b2ad232bd1"
                 )
             )
             or not isinstance(ledger, dict)
@@ -1124,18 +1169,37 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or ledger.get("most_requests") != 128
             or ledger.get("most_table_requests") != 0
             or ledger.get("ibe_requests") != 128
-            or ledger.get("horizons_requests") != (6 if version == 4 else 5 if version == 3 else 0)
+            or ledger.get("horizons_requests")
+            != (10 if version == 5 else 6 if version == 4 else 5 if version == 3 else 0)
             or ledger.get("total_logical_requests")
-            != (264 if version == 4 else 263 if version == 3 else 258)
-            or ledger.get("attempts") != (264 if version == 4 else 263 if version == 3 else 258)
+            != (268 if version == 5 else 264 if version == 4 else 263 if version == 3 else 258)
+            or ledger.get("attempts")
+            != (268 if version == 5 else 264 if version == 4 else 263 if version == 3 else 258)
             or ledger.get("response_bytes")
-            != (12311322 if version == 4 else 12296609 if version == 3 else 12295879)
+            != (
+                12367449
+                if version == 5
+                else 12311322
+                if version == 4
+                else 12296609
+                if version == 3
+                else 12295879
+            )
             or type(ledger.get("active_seconds")) not in (int, float)
             or not math.isfinite(ledger["active_seconds"])
             or ledger["active_seconds"]
-            < (3400.0 if version == 4 else 3387.0 if version == 3 else 3382.0567272200715)
-            or ledger.get("archive_products") != (1 if version == 4 else 0)
-            or ledger.get("archive_product_bytes") != (37872380 if version == 4 else 0)
+            < (
+                3517.4349938820815
+                if version == 5
+                else 3400.0
+                if version == 4
+                else 3387.0
+                if version == 3
+                else 3382.0567272200715
+            )
+            or ledger.get("archive_products") != (8 if version == 5 else 1 if version == 4 else 0)
+            or ledger.get("archive_product_bytes")
+            != (378745130 if version == 5 else 37872380 if version == 4 else 0)
         ):
             raise ValueError("discovery execution binding is invalid")
         for key in (
@@ -1144,7 +1208,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "corrected_discovery_artifact",
                 "failed_curation_artifact",
             )
-            if version == 4
+            if version in (4, 5)
             else ("failed_discovery_artifact", "corrected_discovery_artifact")
         ):
             _artifact(value[key])

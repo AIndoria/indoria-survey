@@ -296,7 +296,9 @@ def _anchor_screen(path: Path, preliminary: list[dict], times: list[Time]) -> di
         if included
         else 0.0
     )
-    passed = len(included) >= 4 and span_minutes >= 20.0
+    # Astropy's TimeDelta conversion can return a NumPy scalar bool here.
+    # Inventory records must contain plain JSON-compatible Python booleans.
+    passed = bool(len(included) >= 4 and span_minutes >= 20.0)
     return {
         "status": "passed" if passed else "outside_padded_screening_square_or_insufficient_span",
         "inspection": inspection,
