@@ -447,6 +447,12 @@ for _object_aware_schema in ("benchmark_inventory", "benchmark_freeze"):
         "discovery_execution_binding",
         "discovery_execution_attestation",
     }
+SCHEMA_V2_FIELDS["discovery_execution_binding", 2] = SCHEMAS["discovery_execution_binding"] | {
+    "predecessor_discovery_binding_sha256",
+    "predecessor_discovery_attestation_sha256",
+    "predecessor_discovery_binding_commit",
+    "predecessor_discovery_code_head",
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -998,6 +1004,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "plan_commit",
             "authorized_code_head",
         )
+        if version == 2:
+            hashes += (
+                "predecessor_discovery_binding_sha256",
+                "predecessor_discovery_attestation_sha256",
+            )
+            commits += (
+                "predecessor_discovery_binding_commit",
+                "predecessor_discovery_code_head",
+            )
         ledger = value["cumulative_source_ledger"]
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
@@ -1012,7 +1027,12 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or not re.fullmatch(r"[0-9a-f]{40,64}", value["discovery_code_head"])
             or value["source_requests_unchanged"] is not True
             or value["offline_reparse_only"] is not True
-            or value["reason"] != "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"
+            or value["reason"]
+            != (
+                "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"
+                if version == 1
+                else "current_head_most_binding_verification_call_corrected_after_no_request_failure"
+            )
             or not isinstance(ledger, dict)
             or set(ledger)
             != {

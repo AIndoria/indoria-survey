@@ -159,6 +159,25 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     )
 
     assert validate_record(binding, "discovery_execution_binding") == binding
+    successor = {
+        **binding,
+        "schema_version": 2,
+        "predecessor_discovery_binding_sha256": "d" * 64,
+        "predecessor_discovery_attestation_sha256": "e" * 64,
+        "predecessor_discovery_binding_commit": "f" * 40,
+        "predecessor_discovery_code_head": "0" * 40,
+        "reason": "current_head_most_binding_verification_call_corrected_after_no_request_failure",
+    }
+    successor = seal_record(successor)
+    assert validate_record(successor, "discovery_execution_binding") == successor
+
+    invalid_successor = {
+        **successor,
+        "predecessor_discovery_binding_sha256": "not-a-hash",
+    }
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_successor)
+
     invalid_ledger = {
         **binding,
         "cumulative_source_ledger": dict(binding["cumulative_source_ledger"]),

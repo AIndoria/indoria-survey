@@ -8,8 +8,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from indoria.benchmark.discovery_binding import (
-    DISCOVERY_ATTESTATION_PATH,
-    DISCOVERY_BINDING_PATH,
     PLANNING_DISCOVERY_BINDING_PATH,
 )
 from indoria.benchmark.schemas import seal_record, validate_record
@@ -23,6 +21,9 @@ def main() -> int:
     parser.add_argument("--binding", type=Path, required=True)
     parser.add_argument("--binding-commit", required=True)
     parser.add_argument("--code-head", required=True)
+    parser.add_argument("--local-binding-output", type=Path, required=True)
+    parser.add_argument("--local-attestation-output", type=Path, required=True)
+    parser.add_argument("--planning-binding-path", default=PLANNING_DISCOVERY_BINDING_PATH)
     args = parser.parse_args()
     root = args.root.resolve()
     planning_binding = args.binding.resolve(strict=True)
@@ -32,7 +33,8 @@ def main() -> int:
     binding_digest = sha256_file(planning_binding)[0]
     if binding["authorized_code_head"] != args.code_head:
         raise ValueError("discovery execution binding code identity mismatch")
-    local_binding = root / DISCOVERY_BINDING_PATH
+    local_binding = (root / args.local_binding_output).resolve()
+    local_binding.relative_to(root)
     local_binding.parent.mkdir(parents=True, exist_ok=True)
     if local_binding.exists() and sha256_file(local_binding)[0] != binding_digest:
         raise ValueError("local discovery execution binding conflicts with pushed bytes")
@@ -48,7 +50,7 @@ def main() -> int:
             "campaign_id": "phase03-object-aware-v1",
             "status": "verified_pushed",
             "binding_sha256": binding_digest,
-            "binding_path": PLANNING_DISCOVERY_BINDING_PATH,
+            "binding_path": args.planning_binding_path,
             "binding_commit": args.binding_commit,
             "code_head": args.code_head,
             "plan_sha256": binding["plan_sha256"],
@@ -58,7 +60,8 @@ def main() -> int:
             "repository_private": True,
         }
     )
-    local_attestation = root / DISCOVERY_ATTESTATION_PATH
+    local_attestation = (root / args.local_attestation_output).resolve()
+    local_attestation.relative_to(root)
     if (
         local_attestation.exists()
         and local_attestation.read_bytes()
@@ -70,9 +73,9 @@ def main() -> int:
     print(
         json.dumps(
             {
-                "binding_path": DISCOVERY_BINDING_PATH.as_posix(),
+                "binding_path": local_binding.relative_to(root).as_posix(),
                 "binding_sha256": binding_digest,
-                "attestation_path": DISCOVERY_ATTESTATION_PATH.as_posix(),
+                "attestation_path": local_attestation.relative_to(root).as_posix(),
                 "attestation_sha256": sha256_file(local_attestation)[0],
             },
             sort_keys=True,

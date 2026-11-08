@@ -58,13 +58,19 @@ MOST_ATTESTATION_PATH = Path(
     "data/derived/phase03-object-aware-v1/discovery/most-corpus-execution-attestation.json"
 )
 DISCOVERY_BINDING_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding-v2.json"
 )
 DISCOVERY_ATTESTATION_PATH = Path(
-    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation.json"
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation-v2.json"
 )
 BUDGET_PATH = Path("data/derived/phase03-object-aware-v1/campaign-budget.json")
-PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding.json"
+PREDECESSOR_DISCOVERY_BINDING_PATH = Path(
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-binding.json"
+)
+PREDECESSOR_DISCOVERY_ATTESTATION_PATH = Path(
+    "data/derived/phase03-object-aware-v1/discovery/discovery-execution-attestation.json"
+)
+PLANNING_DISCOVERY_BINDING_PATH = "reports/evidence/phase03/discovery-execution-binding-v2.json"
 
 
 def _artifact(root: Path, path: Path, kind: str) -> dict:
@@ -95,6 +101,16 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
     discovery = validate_record(
         json.loads(discovery_path.read_text("utf-8")), "benchmark_discovery"
     )
+    predecessor_binding_path = root / PREDECESSOR_DISCOVERY_BINDING_PATH
+    predecessor_attestation_path = root / PREDECESSOR_DISCOVERY_ATTESTATION_PATH
+    predecessor_binding = validate_record(
+        json.loads(predecessor_binding_path.read_text("utf-8")),
+        "discovery_execution_binding",
+    )
+    predecessor_attestation = validate_record(
+        json.loads(predecessor_attestation_path.read_text("utf-8")),
+        "discovery_execution_attestation",
+    )
     if (
         discovery.get("schema_version") != 3
         or discovery["status"] != "success"
@@ -105,6 +121,15 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
         != {"horizons": 0, "ibe": 128, "most": 128, "most_table": 0, "sbdb": 2}
         or discovery["resources"]["attempts_charged"] != 258
         or discovery["resources"]["source_response_bytes"] != 12295879
+        or predecessor_binding["schema_version"] != 1
+        or sha256_file(predecessor_binding_path)[0]
+        != "2674d0d63d77e528d82eb07ae2f7e5c4979fed191781a51ff7e4ef1787600037"
+        or sha256_file(predecessor_attestation_path)[0]
+        != "c4917212ec3d690319048c004ec252cac80b320fc30d3ceb859a5c9ff01eaf8c"
+        or predecessor_binding["authorized_code_head"] != "4a1ccdf4067b0ff447a0b740530271b064e125ba"
+        or predecessor_attestation["binding_commit"] != "c846997d9267b66bd30b527ac5fe2f802fc6387f"
+        or predecessor_binding["corrected_discovery_artifact"]["sha256"]
+        != sha256_file(discovery_path)[0]
     ):
         raise DiscoveryContractError("discovery_binding_corrected_artifact_identity_mismatch")
     if (
@@ -213,7 +238,7 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
     record = seal_record(
         {
             "schema_name": "discovery_execution_binding",
-            "schema_version": 1,
+            "schema_version": 2,
             "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "campaign_id": "phase03-object-aware-v1",
             "status": "success",
@@ -251,8 +276,14 @@ def create_discovery_execution_binding(root: Path, *, output_path: Path | None =
             "authorized_code_head": source["git_head"],
             "source_requests_unchanged": True,
             "offline_reparse_only": True,
+            "predecessor_discovery_binding_sha256": sha256_file(predecessor_binding_path)[0],
+            "predecessor_discovery_attestation_sha256": sha256_file(predecessor_attestation_path)[
+                0
+            ],
+            "predecessor_discovery_binding_commit": predecessor_attestation["binding_commit"],
+            "predecessor_discovery_code_head": predecessor_binding["authorized_code_head"],
             "cumulative_source_ledger": expected_ledger,
-            "reason": "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect",
+            "reason": "current_head_most_binding_verification_call_corrected_after_no_request_failure",
         }
     )
     if (
@@ -330,10 +361,18 @@ def verify_discovery_execution_binding(
         or binding["config_sha256"] != config_sha256
         or binding["original_plan_sha256"] != ORIGINAL_PLAN_SHA256
         or binding["original_plan_commit"] != ORIGINAL_PLAN_COMMIT
+        or binding["schema_version"] != 2
         or binding["plan_sha256"] != AMENDED_PLAN_SHA256
         or binding["plan_commit"] != AMENDED_PLAN_COMMIT
         or discovery.get("schema_version") != 3
         or binding["corrected_discovery_artifact"]["sha256"] != sha256_file(discovery_path)[0]
+        or binding["predecessor_discovery_binding_sha256"]
+        != sha256_file(root / PREDECESSOR_DISCOVERY_BINDING_PATH)[0]
+        or binding["predecessor_discovery_attestation_sha256"]
+        != sha256_file(root / PREDECESSOR_DISCOVERY_ATTESTATION_PATH)[0]
+        or binding["predecessor_discovery_binding_commit"]
+        != "c846997d9267b66bd30b527ac5fe2f802fc6387f"
+        or binding["predecessor_discovery_code_head"] != "4a1ccdf4067b0ff447a0b740530271b064e125ba"
         or binding["predecessor_freeze_sha256"] != discovery["pool_freeze"]["sha256"]
         or discovery["code_head"] != binding["discovery_code_head"]
         or len(discovery["requests"]) != 128
@@ -341,7 +380,7 @@ def verify_discovery_execution_binding(
         or attestation["binding_sha256"] != sha256_file(binding_path)[0]
         or attestation["code_head"] != code_head
         or attestation["plan_sha256"] != AMENDED_PLAN_SHA256
-        or attestation["binding_path"] != PLANNING_DISCOVERY_BINDING_PATH
+        or attestation["binding_path"] != f"reports/evidence/phase03/{binding_path.name}"
         or attestation["remote_ref"] != "refs/heads/main"
         or source_ledger["sbdb_requests"] != budget["logical_requests"]["sbdb"]
         or source_ledger["most_requests"] != budget["logical_requests"]["most"]
