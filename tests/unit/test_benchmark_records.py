@@ -178,6 +178,20 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
     )
     assert validate_record(second_successor_reason, "discovery_execution_binding")
 
+    endpoint_successor = seal_record(
+        {
+            **successor,
+            "schema_version": 3,
+            "horizons_failure_corpus_path": "reports/evidence/phase03/failure-corpus.json",
+            "horizons_failure_corpus_file_sha256": "1" * 64,
+            "horizons_failure_corpus_manifest_sha256": "2" * 64,
+            "horizons_failure_corpus_commit": "3" * 40,
+            "horizons_failure_request_count": 5,
+            "reason": "horizons_endpoint_corrected_after_sealed_http_404_corpus",
+        }
+    )
+    assert validate_record(endpoint_successor, "discovery_execution_binding")
+
     invalid_successor = {
         **successor,
         "predecessor_discovery_binding_sha256": "not-a-hash",

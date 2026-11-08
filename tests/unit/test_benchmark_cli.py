@@ -5,7 +5,7 @@ import pytest
 from indoria.benchmark.sandbox import SandboxError
 from indoria.benchmark.truth_client import TruthRequestError
 from indoria.cli import benchmark
-from indoria.cli.main import main
+from indoria.cli.main import _parser, main
 
 
 def _error_from_main(capsys, argv):
@@ -19,6 +19,24 @@ def test_benchmark_argument_errors_are_structured(capsys):
     assert code == 2
     assert error["status"] == "failed"
     assert error["error"] == "configuration_error"
+
+
+def test_object_aware_curate_accepts_distinct_inventory_output_path():
+    args = _parser().parse_args(
+        [
+            "benchmark",
+            "curate",
+            "--discovery",
+            "runs/discovery.json",
+            "--discovery-execution-binding",
+            "runs/binding.json",
+            "--discovery-execution-attestation",
+            "runs/attestation.json",
+            "--output",
+            "runs/phase03/inventory-endpoint-corrected.json",
+        ]
+    )
+    assert args.output.as_posix() == "runs/phase03/inventory-endpoint-corrected.json"
 
 
 def test_benchmark_score_requires_commitment_attestation(capsys):

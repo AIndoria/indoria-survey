@@ -453,6 +453,15 @@ SCHEMA_V2_FIELDS["discovery_execution_binding", 2] = SCHEMAS["discovery_executio
     "predecessor_discovery_binding_commit",
     "predecessor_discovery_code_head",
 }
+SCHEMA_V2_FIELDS["discovery_execution_binding", 3] = SCHEMA_V2_FIELDS[
+    "discovery_execution_binding", 2
+] | {
+    "horizons_failure_corpus_path",
+    "horizons_failure_corpus_file_sha256",
+    "horizons_failure_corpus_manifest_sha256",
+    "horizons_failure_corpus_commit",
+    "horizons_failure_request_count",
+}
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1013,6 +1022,18 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 "predecessor_discovery_binding_commit",
                 "predecessor_discovery_code_head",
             )
+        elif version == 3:
+            hashes += (
+                "predecessor_discovery_binding_sha256",
+                "predecessor_discovery_attestation_sha256",
+                "horizons_failure_corpus_file_sha256",
+                "horizons_failure_corpus_manifest_sha256",
+            )
+            commits += (
+                "predecessor_discovery_binding_commit",
+                "predecessor_discovery_code_head",
+                "horizons_failure_corpus_commit",
+            )
         ledger = value["cumulative_source_ledger"]
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
@@ -1031,10 +1052,26 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             not in (
                 {"sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"}
                 if version == 1
-                else {
-                    "current_head_most_binding_verification_call_corrected_after_no_request_failure",
-                    "curation_source_corpus_payload_key_corrected_after_no_request_failure",
-                }
+                else (
+                    {
+                        "current_head_most_binding_verification_call_corrected_after_no_request_failure",
+                        "curation_source_corpus_payload_key_corrected_after_no_request_failure",
+                    }
+                    if version == 2
+                    else {"horizons_endpoint_corrected_after_sealed_http_404_corpus"}
+                )
+            )
+            or (
+                version == 3
+                and (
+                    not isinstance(value["horizons_failure_corpus_path"], str)
+                    or not value["horizons_failure_corpus_path"].startswith(
+                        "reports/evidence/phase03/"
+                    )
+                    or Path(value["horizons_failure_corpus_path"]).is_absolute()
+                    or ".." in Path(value["horizons_failure_corpus_path"]).parts
+                    or value["horizons_failure_request_count"] != 5
+                )
             )
             or not isinstance(ledger, dict)
             or set(ledger)

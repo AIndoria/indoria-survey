@@ -21,7 +21,7 @@ from indoria.provenance.hashing import sha256_file
 from indoria.provenance.storage import atomic_json, publish
 
 SBDB_URL = "https://ssd-api.jpl.nasa.gov/sbdb_query.api"
-HORIZONS_URL = "https://ssd-api.jpl.nasa.gov/api/horizons.api"
+HORIZONS_URL = "https://ssd.jpl.nasa.gov/api/horizons.api"
 MOST_URL = "https://irsa.ipac.caltech.edu/cgi-bin/MOST/nph-most"
 IBE_SEARCH_URL = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
@@ -36,7 +36,7 @@ RETRYABLE_ERROR_NAMES = {
 }
 _ENDPOINTS = {
     "sbdb": ("ssd-api.jpl.nasa.gov", "/sbdb_query.api"),
-    "horizons": ("ssd-api.jpl.nasa.gov", "/api/horizons.api"),
+    "horizons": ("ssd.jpl.nasa.gov", "/api/horizons.api"),
     "most": ("irsa.ipac.caltech.edu", "/cgi-bin/MOST/nph-most"),
     "ibe": ("irsa.ipac.caltech.edu", "/ibe/search/ztf/products/sci"),
 }

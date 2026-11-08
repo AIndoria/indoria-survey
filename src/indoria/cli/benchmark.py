@@ -137,6 +137,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
                 _root_path(root, args.discovery),
                 discovery_binding_path=_root_path(root, args.discovery_execution_binding),
                 discovery_attestation_path=_root_path(root, args.discovery_execution_attestation),
+                output_path=_root_path(root, args.output) if args.output is not None else None,
                 archive_transport=archive_transport,
                 truth_transport=truth_transport,
             )

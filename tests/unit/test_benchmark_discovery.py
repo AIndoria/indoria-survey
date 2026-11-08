@@ -34,6 +34,25 @@ def _config():
     return load_config(PROJECT / "configs/phase03/object-aware.toml", PROJECT)
 
 
+def test_horizons_endpoint_matches_frozen_plan_and_old_domain_is_rejected(tmp_path):
+    assert HORIZONS_URL == "https://ssd.jpl.nasa.gov/api/horizons.api"
+    budget = CampaignBudget(tmp_path, _config())
+    client = DiscoveryClient(
+        tmp_path,
+        _config(),
+        transport=httpx.MockTransport(lambda _request: pytest.fail("no network expected")),
+        budget=budget,
+    )
+    try:
+        assert client._service(HORIZONS_URL) == "horizons"
+        with pytest.raises(DiscoveryRequestError, match="endpoint_not_allowlisted"):
+            client._service("https://ssd-api.jpl.nasa.gov/api/horizons.api")
+        assert budget.state["logical_requests"]["horizons"] == 0
+    finally:
+        client.close()
+        budget.close()
+
+
 def test_ibe_request_evidence_is_adapted_to_archive_artifact_contract():
     params = ibe_group_params((571, 11, 4, "zg", "2018-06-21"))
     evidence = {

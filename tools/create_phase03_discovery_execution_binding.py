@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -10,7 +11,12 @@ from indoria.benchmark.discovery_binding import (
 from indoria.provenance.hashing import sha256_file
 
 root = Path(__file__).resolve().parents[1]
-record = create_discovery_execution_binding(root)
+parser = argparse.ArgumentParser()
+parser.add_argument("--horizons-failure-corpus", type=Path, required=True)
+args = parser.parse_args()
+record = create_discovery_execution_binding(
+    root, horizons_failure_corpus_path=args.horizons_failure_corpus
+)
 path = root / DISCOVERY_BINDING_PATH
 print(
     json.dumps(

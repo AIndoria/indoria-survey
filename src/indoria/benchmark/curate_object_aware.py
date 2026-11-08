@@ -407,6 +407,7 @@ def curate_object_aware(
     *,
     discovery_binding_path: Path,
     discovery_attestation_path: Path,
+    output_path: Path | None = None,
     archive_transport=None,
     truth_transport=None,
 ) -> dict:
@@ -1477,7 +1478,9 @@ def curate_object_aware(
                 "source_inventory": source["source_inventory"],
             }
         )
-        inventory_path = root / "runs/phase03/object-aware-v1/inventory.json"
+        inventory_path = output_path or (root / "runs/phase03/object-aware-v1/inventory.json")
+        inventory_path = inventory_path.resolve()
+        inventory_path.relative_to(root)
         if inventory_path.exists():
             prior = validate_record(
                 json.loads(inventory_path.read_text("utf-8")), "benchmark_inventory"
