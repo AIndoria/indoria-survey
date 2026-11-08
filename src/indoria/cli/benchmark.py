@@ -160,6 +160,14 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             config,
             _root_path(root, args.pool_freeze),
             _root_path(root, args.pool_commitment),
+            execution_binding_path=(
+                _root_path(root, args.execution_binding) if args.execution_binding else None
+            ),
+            execution_binding_commitment_path=(
+                _root_path(root, args.execution_binding_commitment)
+                if args.execution_binding_commitment
+                else None
+            ),
             transport=truth_transport,
         )
     if args.benchmark_command == "retained-diagnostic":

@@ -74,6 +74,31 @@ SCHEMAS = {
         "exposure_exclusion_identity_count",
         "exposure_exclusion_identity_set_sha256",
     },
+    "freeze_a_execution_binding": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "predecessor_freeze_sha256",
+        "predecessor_pool_sha256",
+        "predecessor_commitment_sha256",
+        "predecessor_planning_commit_sha",
+        "sbdb_info_sha256",
+        "sbdb_snapshot_sha256",
+        "original_plan_sha256",
+        "original_plan_commit",
+        "amended_plan_sha256",
+        "amended_plan_commit",
+        "original_config_sha256",
+        "scientific_pool_sha256",
+        "equivalence_proof_sha256",
+        "equivalence_proof_artifact",
+        "authorized_code_head",
+        "membership_order_unchanged",
+        "reason",
+    },
     "benchmark_discovery": {
         "schema_name",
         "schema_version",
@@ -653,6 +678,41 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         ):
             raise ValueError("object-pool freeze evidence is incomplete")
         _validate_object_pool_rows(value["selected_objects"], freeze=True)
+    elif name == "freeze_a_execution_binding":
+        _utc(value["created_at_utc"])
+        hashes = (
+            "predecessor_freeze_sha256",
+            "predecessor_pool_sha256",
+            "predecessor_commitment_sha256",
+            "sbdb_info_sha256",
+            "sbdb_snapshot_sha256",
+            "original_plan_sha256",
+            "amended_plan_sha256",
+            "original_config_sha256",
+            "scientific_pool_sha256",
+            "equivalence_proof_sha256",
+        )
+        commits = (
+            "predecessor_planning_commit_sha",
+            "original_plan_commit",
+            "amended_plan_commit",
+            "authorized_code_head",
+        )
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "success"
+            or any(not HASH.fullmatch(value[key]) for key in hashes)
+            or any(
+                not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
+                for key in commits
+            )
+            or value["membership_order_unchanged"] is not True
+            or value["reason"] != "authorized_pre_discovery_execution_code_rebind"
+        ):
+            raise ValueError("Freeze A execution binding is invalid")
+        _artifact(value["equivalence_proof_artifact"])
+        if value["equivalence_proof_artifact"]["sha256"] != value["equivalence_proof_sha256"]:
+            raise ValueError("Freeze A equivalence proof artifact mismatch")
     elif name == "benchmark_discovery":
         _utc(value["created_at_utc"])
         if (

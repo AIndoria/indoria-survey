@@ -517,6 +517,8 @@ def run_object_discovery(
     pool_freeze_path: Path,
     pool_commitment_path: Path,
     *,
+    execution_binding_path: Path | None = None,
+    execution_binding_commitment_path: Path | None = None,
     transport=None,
 ) -> dict:
     """Complete bounded MOST/IBE discovery and persist the ordered proposal inventory."""
@@ -575,8 +577,38 @@ def run_object_discovery(
     from indoria.experiments.provenance import source_identity
 
     source = source_identity(root)
-    if source["git_dirty"] is not False or source["git_head"] != freeze["code_head"]:
-        raise DiscoveryContractError("object_discovery_requires_pool_freeze_code_revision")
+    if execution_binding_path is None or execution_binding_commitment_path is None:
+        if source["git_dirty"] is not False or source["git_head"] != freeze["code_head"]:
+            raise DiscoveryContractError("object_discovery_requires_pool_freeze_code_revision")
+    else:
+        binding_path = execution_binding_path.resolve(strict=True)
+        binding_path.relative_to(root)
+        binding = validate_record(
+            json.loads(binding_path.read_text("utf-8")), "freeze_a_execution_binding"
+        )
+        binding_commit_path = execution_binding_commitment_path.resolve(strict=True)
+        binding_commit_path.relative_to(root)
+        binding_commit = validate_record(
+            json.loads(binding_commit_path.read_text("utf-8")), "phase03_commitment"
+        )
+        proof_path = root / binding["equivalence_proof_artifact"]["path"]
+        if (
+            source["git_dirty"] is not False
+            or source["git_head"] != binding["authorized_code_head"]
+            or binding["predecessor_freeze_sha256"] != sha256_file(freeze_path)[0]
+            or binding["predecessor_pool_sha256"] != freeze["pool_record_sha256"]
+            or binding["predecessor_commitment_sha256"] != sha256_file(commitment_path)[0]
+            or binding["original_config_sha256"] != config.sha256
+            or binding["original_plan_sha256"] != config.raw["plan"]["sha256"]
+            or sha256_file(proof_path)[0] != binding["equivalence_proof_sha256"]
+            or binding_commit["freeze_kind"] != "freeze_a_execution_binding"
+            or binding_commit["freeze_sha256"] != sha256_file(binding_path)[0]
+            or binding_commit["code_head"] != source["git_head"]
+            or binding_commit["plan_sha256"] != binding["amended_plan_sha256"]
+            or binding_commit["repository_private"] is not True
+            or binding_commit["planning_remote_head"] != binding_commit["planning_commit_sha"]
+        ):
+            raise DiscoveryContractError("freeze_a_execution_binding_verification_failed")
     budget = CampaignBudget(root, config)
     client = DiscoveryClient(root, config, transport=transport, budget=budget)
     block_rows: list[dict] = []

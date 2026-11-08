@@ -84,6 +84,8 @@ def _parser() -> argparse.ArgumentParser:
     discovery.add_argument("--config", type=Path, default=Path("configs/phase03/object-aware.toml"))
     discovery.add_argument("--pool-freeze", type=Path, required=True)
     discovery.add_argument("--pool-commitment", type=Path, required=True)
+    discovery.add_argument("--execution-binding", type=Path)
+    discovery.add_argument("--execution-binding-commitment", type=Path)
     retained_diagnostic = benchmark_sub.add_parser("retained-diagnostic")
     retained_diagnostic.add_argument("--census", type=Path, required=True)
     retained_retry = benchmark_sub.add_parser("retained-diagnostic-retry")
