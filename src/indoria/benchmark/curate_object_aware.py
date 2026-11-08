@@ -28,6 +28,7 @@ from indoria.benchmark.curate import (
     _truth_times,
     _utc,
 )
+from indoria.benchmark.discovery_binding import verify_discovery_execution_binding
 from indoria.benchmark.discovery_client import (
     HORIZONS_URL,
     CampaignBudget,
@@ -404,6 +405,8 @@ def curate_object_aware(
     config: BenchmarkConfig,
     discovery_path: Path,
     *,
+    discovery_binding_path: Path,
+    discovery_attestation_path: Path,
     archive_transport=None,
     truth_transport=None,
 ) -> dict:
@@ -424,9 +427,44 @@ def curate_object_aware(
         or discovery["config_sha256"] != config.sha256
     ):
         raise ObjectAwareCurationError("object_aware_discovery_is_not_complete")
+    if discovery.get("schema_version") != 3:
+        raise ObjectAwareCurationError("object_aware_discovery_lacks_ibe_corpus_reparse_binding")
+    discovery_binding_path = discovery_binding_path.resolve(strict=True)
+    discovery_attestation_path = discovery_attestation_path.resolve(strict=True)
+    discovery_binding_path.relative_to(root)
+    discovery_attestation_path.relative_to(root)
+    source_head = source_identity(root)["git_head"]
+    if not isinstance(source_head, str):
+        raise ObjectAwareCurationError("object_aware_code_head_missing")
+    discovery_execution_binding, _discovery_execution_attestation = (
+        verify_discovery_execution_binding(
+            root,
+            discovery_path,
+            discovery_binding_path,
+            discovery_attestation_path,
+            config_sha256=config.sha256,
+            code_head=source_head,
+        )
+    )
+    discovery_binding_artifact = {
+        "path": discovery_binding_path.relative_to(root).as_posix(),
+        "sha256": sha256_file(discovery_binding_path)[0],
+        "size_bytes": discovery_binding_path.stat().st_size,
+        "kind": "discovery_execution_binding",
+        "media_type": "application/json",
+    }
+    discovery_attestation_artifact = {
+        "path": discovery_attestation_path.relative_to(root).as_posix(),
+        "sha256": sha256_file(discovery_attestation_path)[0],
+        "size_bytes": discovery_attestation_path.stat().st_size,
+        "kind": "discovery_execution_attestation",
+        "media_type": "application/json",
+    }
+    verify_artifact(root, discovery_binding_artifact)
+    verify_artifact(root, discovery_attestation_artifact)
     for descriptor in (discovery["pool_freeze"], discovery["pool_commitment"]):
         verify_artifact(root, descriptor)
-    if discovery.get("schema_version") == 2:
+    if discovery.get("schema_version") in {2, 3}:
         from indoria.benchmark.corpus_binding import verify_most_corpus_binding
 
         for descriptor in (
@@ -441,6 +479,7 @@ def curate_object_aware(
             root / discovery["execution_attestation"]["path"],
             config_sha256=config.sha256,
             code_head=discovery["code_head"],
+            allow_descendant_code=True,
         )
         if (
             discovery["most_source_corpus"]["sha256"]
@@ -484,7 +523,10 @@ def curate_object_aware(
     ):
         raise ObjectAwareCurationError("object_aware_pool_freeze_parent_mismatch")
     source = source_identity(root)
-    if source["git_dirty"] is not False or source["git_head"] != discovery["code_head"]:
+    if (
+        source["git_dirty"] is not False
+        or source["git_head"] != discovery_execution_binding["authorized_code_head"]
+    ):
         raise ObjectAwareCurationError("object_aware_curation_requires_frozen_discovery_code")
     phase00 = load_phase00_config(root / "configs/phase00.toml", root)
     phase02 = load_phase02_config(root / config.raw["engine"]["config_path"], root)
@@ -1380,7 +1422,7 @@ def curate_object_aware(
         inventory = seal_record(
             {
                 "schema_name": "benchmark_inventory",
-                "schema_version": 2,
+                "schema_version": 3,
                 "plan_id": "phase-03",
                 "plan_sha256": config.raw["plan"]["sha256"],
                 "created_at_utc": _utc(),
@@ -1388,6 +1430,8 @@ def curate_object_aware(
                 "curation_mode": "object_aware_v1",
                 "pool_freeze": pool_artifact,
                 "discovery": discovery_artifact,
+                "discovery_execution_binding": discovery_binding_artifact,
+                "discovery_execution_attestation": discovery_attestation_artifact,
                 "exposure_exclusion_list": exclusion_artifact,
                 "selection_policy": {
                     "fixed_pool_and_discovery_parent": True,
@@ -1452,7 +1496,7 @@ def curate_object_aware(
             freeze = seal_record(
                 {
                     "schema_name": "benchmark_freeze",
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "status": "success",
                     "created_at_utc": _utc(),
                     "plan_id": "phase-03",
@@ -1460,6 +1504,8 @@ def curate_object_aware(
                     "curation_mode": "object_aware_v1",
                     "pool_freeze": pool_artifact,
                     "discovery": discovery_artifact,
+                    "discovery_execution_binding": discovery_binding_artifact,
+                    "discovery_execution_attestation": discovery_attestation_artifact,
                     "exposure_exclusion_list": exclusion_artifact,
                     "code_head": source["git_head"],
                     "code_dirty": source["git_dirty"],

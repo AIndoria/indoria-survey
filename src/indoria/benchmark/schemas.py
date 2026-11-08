@@ -172,6 +172,57 @@ SCHEMAS = {
         "binding_commit_is_ancestor",
         "repository_private",
     },
+    "discovery_execution_binding": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "target_code_repository",
+        "predecessor_freeze_sha256",
+        "predecessor_freeze_a_binding_sha256",
+        "predecessor_most_corpus_binding_sha256",
+        "predecessor_most_corpus_attestation_sha256",
+        "most_corpus_commitment_sha256",
+        "most_corpus_manifest_sha256",
+        "ibe_corpus_commitment_sha256",
+        "ibe_corpus_manifest_sha256",
+        "ibe_corpus_commitment_commit",
+        "ibe_corpus_attestation_sha256",
+        "ibe_corpus_attestation_commit",
+        "failed_discovery_artifact",
+        "corrected_discovery_artifact",
+        "pool_scientific_sha256",
+        "config_sha256",
+        "original_plan_sha256",
+        "original_plan_commit",
+        "plan_sha256",
+        "plan_commit",
+        "discovery_code_head",
+        "authorized_code_head",
+        "source_requests_unchanged",
+        "offline_reparse_only",
+        "cumulative_source_ledger",
+        "reason",
+    },
+    "discovery_execution_attestation": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "binding_sha256",
+        "binding_path",
+        "binding_commit",
+        "code_head",
+        "plan_sha256",
+        "remote_ref",
+        "remote_head",
+        "binding_commit_is_ancestor",
+        "repository_private",
+    },
     "benchmark_discovery": {
         "schema_name",
         "schema_version",
@@ -391,6 +442,11 @@ SCHEMA_V2_FIELDS["benchmark_discovery", 3] = SCHEMAS["benchmark_discovery"] | {
     "ibe_source_corpus",
     "ibe_source_corpus_attestation",
 }
+for _object_aware_schema in ("benchmark_inventory", "benchmark_freeze"):
+    SCHEMA_V2_FIELDS[_object_aware_schema, 3] = SCHEMA_V2_FIELDS[_object_aware_schema, 2] | {
+        "discovery_execution_binding",
+        "discovery_execution_attestation",
+    }
 HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -918,6 +974,100 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or value["repository_private"] is not True
         ):
             raise ValueError("MOST corpus execution attestation is invalid")
+    elif name == "discovery_execution_binding":
+        _utc(value["created_at_utc"])
+        hashes = (
+            "predecessor_freeze_sha256",
+            "predecessor_freeze_a_binding_sha256",
+            "predecessor_most_corpus_binding_sha256",
+            "predecessor_most_corpus_attestation_sha256",
+            "most_corpus_commitment_sha256",
+            "most_corpus_manifest_sha256",
+            "ibe_corpus_commitment_sha256",
+            "ibe_corpus_manifest_sha256",
+            "ibe_corpus_attestation_sha256",
+            "pool_scientific_sha256",
+            "config_sha256",
+            "original_plan_sha256",
+            "plan_sha256",
+        )
+        commits = (
+            "original_plan_commit",
+            "ibe_corpus_commitment_commit",
+            "ibe_corpus_attestation_commit",
+            "plan_commit",
+            "authorized_code_head",
+        )
+        ledger = value["cumulative_source_ledger"]
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "success"
+            or value["target_code_repository"] != "AIndoria/indoria-survey"
+            or any(not HASH.fullmatch(value[key]) for key in hashes)
+            or any(
+                not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
+                for key in commits
+            )
+            or not isinstance(value["discovery_code_head"], str)
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["discovery_code_head"])
+            or value["source_requests_unchanged"] is not True
+            or value["offline_reparse_only"] is not True
+            or value["reason"] != "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect"
+            or not isinstance(ledger, dict)
+            or set(ledger)
+            != {
+                "sbdb_requests",
+                "most_requests",
+                "most_table_requests",
+                "ibe_requests",
+                "horizons_requests",
+                "total_logical_requests",
+                "attempts",
+                "response_bytes",
+                "active_seconds",
+                "archive_products",
+                "archive_product_bytes",
+            }
+            or ledger.get("sbdb_requests") != 2
+            or ledger.get("most_requests") != 128
+            or ledger.get("most_table_requests") != 0
+            or ledger.get("ibe_requests") != 128
+            or ledger.get("horizons_requests") != 0
+            or ledger.get("total_logical_requests") != 258
+            or ledger.get("attempts") != 258
+            or ledger.get("response_bytes") != 12295879
+            or type(ledger.get("active_seconds")) not in (int, float)
+            or not math.isfinite(ledger["active_seconds"])
+            or ledger["active_seconds"] < 3382.0567272200715
+            or ledger.get("archive_products") != 0
+            or ledger.get("archive_product_bytes") != 0
+        ):
+            raise ValueError("discovery execution binding is invalid")
+        for key in ("failed_discovery_artifact", "corrected_discovery_artifact"):
+            _artifact(value[key])
+        if (
+            value["failed_discovery_artifact"]["sha256"]
+            != "8282f80704099217665098c0ac320d6e1b2a871268d3406b632279d9b2bb6f5b"
+            or value["corrected_discovery_artifact"]["kind"] != "benchmark_discovery"
+        ):
+            raise ValueError("discovery execution binding artifact identity is invalid")
+    elif name == "discovery_execution_attestation":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "verified_pushed"
+            or not HASH.fullmatch(value["binding_sha256"])
+            or not isinstance(value["binding_path"], str)
+            or not value["binding_path"].startswith("reports/evidence/phase03/")
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["binding_commit"])
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+            or not HASH.fullmatch(value["plan_sha256"])
+            or value["remote_ref"] != "refs/heads/main"
+            or value["remote_head"] != value["binding_commit"]
+            or value["binding_commit_is_ancestor"] is not True
+            or value["repository_private"] is not True
+        ):
+            raise ValueError("discovery execution attestation is invalid")
     elif name == "benchmark_discovery":
         _utc(value["created_at_utc"])
         if (
@@ -1117,7 +1267,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             for item in value[field]
         ):
             raise ValueError("inventory entries must be objects")
-    elif name == "benchmark_inventory" and version == 2:
+    elif name == "benchmark_inventory" and version in {2, 3}:
         _utc(value["created_at_utc"])
         if (
             value["plan_id"] != "phase-03"
@@ -1148,6 +1298,14 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("object-aware inventory truth artifact kind is invalid")
         if any(not isinstance(item, dict) for item in value["inventory"]):
             raise ValueError("object-aware inventory rows must be objects")
+        if version == 3:
+            for key, kind in (
+                ("discovery_execution_binding", "discovery_execution_binding"),
+                ("discovery_execution_attestation", "discovery_execution_attestation"),
+            ):
+                _artifact(value[key])
+                if value[key]["kind"] != kind:
+                    raise ValueError("object-aware inventory execution-binding parent is invalid")
     elif name == "benchmark_truth":
         number = value["object_number"]
         if (
@@ -1354,7 +1512,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("frozen case artifact kinds are invalid")
         if len(case_ids) != len(set(case_ids)):
             raise ValueError("duplicate case ID in benchmark freeze")
-    elif name == "benchmark_freeze" and version == 2:
+    elif name == "benchmark_freeze" and version in {2, 3}:
         _utc(value["created_at_utc"])
         if (
             value["status"] != "success"
@@ -1394,6 +1552,14 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("object-aware freeze provenance is incomplete")
         _validate_object_aware_resource_counters(value["resource_counters"])
         _validate_object_freeze_case_fields(value["cases"])
+        if version == 3:
+            for key, kind in (
+                ("discovery_execution_binding", "discovery_execution_binding"),
+                ("discovery_execution_attestation", "discovery_execution_attestation"),
+            ):
+                _artifact(value[key])
+                if value[key]["kind"] != kind:
+                    raise ValueError("object-aware freeze execution-binding parent is invalid")
     elif name == "blind_bundle":
         forbidden = {
             "object_number",

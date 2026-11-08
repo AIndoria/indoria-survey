@@ -122,12 +122,21 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
                 raise ValueError(
                     "object-aware curation requires the completed --discovery inventory"
                 )
+            if (
+                args.discovery_execution_binding is None
+                or args.discovery_execution_attestation is None
+            ):
+                raise ValueError(
+                    "object-aware curation requires the verified discovery execution binding"
+                )
             from indoria.benchmark.curate_object_aware import curate_object_aware
 
             return curate_object_aware(
                 root,
                 config,
                 _root_path(root, args.discovery),
+                discovery_binding_path=_root_path(root, args.discovery_execution_binding),
+                discovery_attestation_path=_root_path(root, args.discovery_execution_attestation),
                 archive_transport=archive_transport,
                 truth_transport=truth_transport,
             )

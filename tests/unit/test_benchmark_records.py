@@ -95,6 +95,83 @@ def test_freeze_a_binding_uses_its_own_schema_fields():
     assert validate_record(binding, "freeze_a_execution_binding") == binding
 
 
+def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
+    failed_discovery = {
+        "path": "data/derived/failed-discovery.json",
+        "sha256": "8282f80704099217665098c0ac320d6e1b2a871268d3406b632279d9b2bb6f5b",
+        "size_bytes": 10,
+        "kind": "benchmark_discovery",
+        "media_type": "application/json",
+    }
+    corrected_discovery = {
+        "path": "data/derived/corrected-discovery.json",
+        "sha256": "b" * 64,
+        "size_bytes": 20,
+        "kind": "benchmark_discovery",
+        "media_type": "application/json",
+    }
+    binding = seal_record(
+        {
+            "schema_name": "discovery_execution_binding",
+            "schema_version": 1,
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "campaign_id": "phase03-object-aware-v1",
+            "status": "success",
+            "target_code_repository": "AIndoria/indoria-survey",
+            "predecessor_freeze_sha256": "c" * 64,
+            "predecessor_freeze_a_binding_sha256": "d" * 64,
+            "predecessor_most_corpus_binding_sha256": "e" * 64,
+            "predecessor_most_corpus_attestation_sha256": "f" * 64,
+            "most_corpus_commitment_sha256": "0" * 64,
+            "most_corpus_manifest_sha256": "1" * 64,
+            "ibe_corpus_commitment_sha256": "2" * 64,
+            "ibe_corpus_manifest_sha256": "3" * 64,
+            "ibe_corpus_commitment_commit": "4" * 40,
+            "ibe_corpus_attestation_sha256": "5" * 64,
+            "ibe_corpus_attestation_commit": "6" * 40,
+            "failed_discovery_artifact": failed_discovery,
+            "corrected_discovery_artifact": corrected_discovery,
+            "pool_scientific_sha256": "7" * 64,
+            "config_sha256": "8" * 64,
+            "original_plan_sha256": "d" * 64,
+            "original_plan_commit": "e" * 40,
+            "plan_sha256": "9" * 64,
+            "plan_commit": "a" * 40,
+            "discovery_code_head": "b" * 40,
+            "authorized_code_head": "c" * 40,
+            "source_requests_unchanged": True,
+            "offline_reparse_only": True,
+            "cumulative_source_ledger": {
+                "sbdb_requests": 2,
+                "most_requests": 128,
+                "most_table_requests": 0,
+                "ibe_requests": 128,
+                "horizons_requests": 0,
+                "total_logical_requests": 258,
+                "attempts": 258,
+                "response_bytes": 12295879,
+                "active_seconds": 3382.1,
+                "archive_products": 0,
+                "archive_product_bytes": 0,
+            },
+            "reason": "sealed_ibe_evidence_reparsed_after_provenance_adapter_defect",
+        }
+    )
+
+    assert validate_record(binding, "discovery_execution_binding") == binding
+    invalid_ledger = {
+        **binding,
+        "cumulative_source_ledger": dict(binding["cumulative_source_ledger"]),
+    }
+    invalid_ledger["cumulative_source_ledger"]["most_requests"] = 127
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_ledger)
+
+    invalid_head = {**binding, "authorized_code_head": "not-a-commit"}
+    with pytest.raises(ValueError, match="discovery execution binding is invalid"):
+        seal_record(invalid_head)
+
+
 def test_most_corpus_binding_requires_contained_planning_paths():
     artifact = {
         "path": "discovery.json",
