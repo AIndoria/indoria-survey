@@ -1092,13 +1092,13 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or ledger.get("most_requests") != 128
             or ledger.get("most_table_requests") != 0
             or ledger.get("ibe_requests") != 128
-            or ledger.get("horizons_requests") != 0
-            or ledger.get("total_logical_requests") != 258
-            or ledger.get("attempts") != 258
-            or ledger.get("response_bytes") != 12295879
+            or ledger.get("horizons_requests") != (5 if version == 3 else 0)
+            or ledger.get("total_logical_requests") != (263 if version == 3 else 258)
+            or ledger.get("attempts") != (263 if version == 3 else 258)
+            or ledger.get("response_bytes") != (12296609 if version == 3 else 12295879)
             or type(ledger.get("active_seconds")) not in (int, float)
             or not math.isfinite(ledger["active_seconds"])
-            or ledger["active_seconds"] < 3382.0567272200715
+            or ledger["active_seconds"] < (3387.0 if version == 3 else 3382.0567272200715)
             or ledger.get("archive_products") != 0
             or ledger.get("archive_product_bytes") != 0
         ):

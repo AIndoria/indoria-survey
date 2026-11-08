@@ -187,6 +187,14 @@ def test_discovery_execution_binding_is_strict_and_preserves_source_ledger():
             "horizons_failure_corpus_manifest_sha256": "2" * 64,
             "horizons_failure_corpus_commit": "3" * 40,
             "horizons_failure_request_count": 5,
+            "cumulative_source_ledger": {
+                **successor["cumulative_source_ledger"],
+                "horizons_requests": 5,
+                "total_logical_requests": 263,
+                "attempts": 263,
+                "response_bytes": 12296609,
+                "active_seconds": 3387.4028078910196,
+            },
             "reason": "horizons_endpoint_corrected_after_sealed_http_404_corpus",
         }
     )
