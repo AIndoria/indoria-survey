@@ -780,26 +780,13 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "amended_plan_commit",
             "authorized_code_head",
         )
-        planning_paths = (
-            "predecessor_pool_commitment_path",
-            "predecessor_freeze_a_binding_path",
-            "predecessor_freeze_a_attestation_path",
-            "source_corpus_commitment_path",
-        )
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
             or value["status"] != "success"
-            or value["target_code_repository"] != "AIndoria/indoria-survey"
             or any(not HASH.fullmatch(value[key]) for key in hashes)
             or any(
                 not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
                 for key in commits
-            )
-            or any(
-                not isinstance(value[key], str)
-                or Path(value[key]).is_absolute()
-                or ".." in Path(value[key]).parts
-                for key in planning_paths
             )
             or value["membership_order_unchanged"] is not True
             or value["reason"] != "authorized_pre_discovery_execution_code_rebind"
@@ -851,14 +838,27 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "amended_plan_commit",
             "authorized_code_head",
         )
+        planning_paths = (
+            "predecessor_pool_commitment_path",
+            "predecessor_freeze_a_binding_path",
+            "predecessor_freeze_a_attestation_path",
+            "source_corpus_commitment_path",
+        )
         ledger = value["cumulative_source_ledger"]
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
             or value["status"] != "success"
+            or value["target_code_repository"] != "AIndoria/indoria-survey"
             or any(not HASH.fullmatch(value[key]) for key in hashes)
             or any(
                 not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
                 for key in commits
+            )
+            or any(
+                not isinstance(value[key], str)
+                or Path(value[key]).is_absolute()
+                or ".." in Path(value[key]).parts
+                for key in planning_paths
             )
             or value["source_requests_unchanged"] is not True
             or value["pool_membership_order_unchanged"] is not True

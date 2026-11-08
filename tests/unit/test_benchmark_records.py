@@ -58,6 +58,106 @@ def test_phase03_schema_rejects_missing_and_unknown_fields():
         validate_record({k: v for k, v in base.items() if k != "failures"})
 
 
+def test_freeze_a_binding_uses_its_own_schema_fields():
+    artifact = {
+        "path": "equivalence.json",
+        "sha256": "a" * 64,
+        "size_bytes": 10,
+        "kind": "phase03_pool_equivalence_proof",
+        "media_type": "application/json",
+    }
+    binding = seal_record(
+        {
+            "schema_name": "freeze_a_execution_binding",
+            "schema_version": 1,
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "campaign_id": "phase03-object-aware-v1",
+            "status": "success",
+            "predecessor_freeze_sha256": "b" * 64,
+            "predecessor_pool_sha256": "c" * 64,
+            "predecessor_commitment_sha256": "d" * 64,
+            "predecessor_planning_commit_sha": "1" * 40,
+            "sbdb_info_sha256": "e" * 64,
+            "sbdb_snapshot_sha256": "f" * 64,
+            "original_plan_sha256": "0" * 64,
+            "original_plan_commit": "2" * 40,
+            "amended_plan_sha256": "3" * 64,
+            "amended_plan_commit": "4" * 40,
+            "original_config_sha256": "5" * 64,
+            "scientific_pool_sha256": "6" * 64,
+            "equivalence_proof_sha256": artifact["sha256"],
+            "equivalence_proof_artifact": artifact,
+            "authorized_code_head": "7" * 40,
+            "membership_order_unchanged": True,
+            "reason": "authorized_pre_discovery_execution_code_rebind",
+        }
+    )
+    assert validate_record(binding, "freeze_a_execution_binding") == binding
+
+
+def test_most_corpus_binding_requires_contained_planning_paths():
+    artifact = {
+        "path": "discovery.json",
+        "sha256": "a" * 64,
+        "size_bytes": 10,
+        "kind": "phase03_corrected_most_discovery",
+        "media_type": "application/json",
+    }
+    binding = {
+        "schema_name": "most_corpus_execution_binding",
+        "schema_version": 1,
+        "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "campaign_id": "phase03-object-aware-v1",
+        "status": "success",
+        "predecessor_freeze_sha256": "b" * 64,
+        "predecessor_pool_sha256": "c" * 64,
+        "predecessor_pool_commitment_sha256": "d" * 64,
+        "predecessor_pool_commitment_commit": "1" * 40,
+        "predecessor_pool_commitment_path": "reports/evidence/phase03/pool.json",
+        "predecessor_freeze_a_binding_sha256": "e" * 64,
+        "predecessor_freeze_a_binding_commit": "2" * 40,
+        "predecessor_freeze_a_binding_path": "reports/evidence/phase03/freeze-a-binding.json",
+        "predecessor_freeze_a_attestation_sha256": "f" * 64,
+        "predecessor_freeze_a_attestation_commit": "3" * 40,
+        "predecessor_freeze_a_attestation_path": "reports/evidence/phase03/freeze-a-attestation.json",
+        "scientific_pool_sha256": "0" * 64,
+        "source_corpus_commitment_sha256": "4" * 64,
+        "source_corpus_commitment_commit": "5" * 40,
+        "source_corpus_commitment_path": "reports/evidence/phase03/corpus.json",
+        "source_corpus_manifest_sha256": "6" * 64,
+        "sbdb_info_sha256": "7" * 64,
+        "sbdb_snapshot_sha256": "8" * 64,
+        "historical_discovery_sha256": "9" * 64,
+        "corrected_discovery_artifact": artifact,
+        "original_plan_sha256": "a" * 64,
+        "original_plan_commit": "a" * 40,
+        "amended_plan_sha256": "b" * 64,
+        "amended_plan_commit": "b" * 40,
+        "original_config_sha256": "c" * 64,
+        "target_code_repository": "AIndoria/indoria-survey",
+        "authorized_code_head": "c" * 40,
+        "source_requests_unchanged": True,
+        "pool_membership_order_unchanged": True,
+        "cumulative_source_ledger": {
+            "sbdb_requests": 2,
+            "most_requests": 128,
+            "total_logical_requests": 130,
+            "attempts": 130,
+            "response_bytes": 12263577,
+            "active_seconds": 1639.807637793012,
+            "ibe_requests_before_binding": 0,
+            "horizons_requests_before_binding": 0,
+            "archive_products_before_binding": 0,
+        },
+        "reason": "authorized_pre_freeze_b_immutable_most_parser_correction",
+    }
+    assert validate_record(seal_record(binding), "most_corpus_execution_binding")
+    invalid = dict(binding)
+    invalid["predecessor_freeze_a_binding_path"] = "../outside.json"
+    with pytest.raises(ValueError):
+        seal_record(invalid)
+
+
 def test_inventory_schema_preserves_uncertain_budget_carryover_accounting():
     artifact = {
         "path": "carryover.json",
