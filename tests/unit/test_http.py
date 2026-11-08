@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from indoria.archive.http import ArchiveClient, safe_url
+from indoria.archive.http import ArchiveClient, request_key, safe_url
 from indoria.errors import ArchiveError, IntegrityError
 
 
@@ -111,7 +111,42 @@ def test_remaining_phase03_budget_is_checked_before_body_transfer(tmp_path):
         "imgtypecode": "o",
     }
     identity = observation_identity(row)
-    parent = {"sha256": "a" * 64, "relative_path": "metadata.csv"}
+    metadata_url = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
+    metadata_params = {"ct": "csv"}
+    parent = {
+        "artifact_id": "sha256:" + "a" * 64,
+        "sha256": "a" * 64,
+        "size_bytes": 12,
+        "relative_path": "metadata.csv",
+        "kind": "metadata_csv",
+        "media_type": "text/csv",
+        "source_service": "irsa_ztf",
+        "request_url": metadata_url,
+        "request_params": metadata_params,
+        "retrieved_at_utc": "2026-11-08T00:00:00Z",
+        "request_evidence": {
+            "request_url": metadata_url,
+            "canonical_params": metadata_params,
+            "request_key": request_key(metadata_url, metadata_params),
+            "cache_hit": True,
+            "source_service": "irsa_ztf",
+            "response_url": metadata_url + "?ct=csv",
+            "status": 200,
+            "response_headers": {"content-type": "text/csv"},
+            "retrieved_at_utc": "2026-11-08T00:00:00Z",
+            "attempts": [
+                {
+                    "attempt": 1,
+                    "status": 200,
+                    "bytes": 12,
+                    "elapsed_seconds": 0.1,
+                    "url": metadata_url + "?ct=csv",
+                }
+            ],
+        },
+        "selected_row_identity": None,
+        "parent_artifact_ids": [],
+    }
     phase00 = SimpleNamespace(
         raw=tmp_path / "raw",
         cache=tmp_path / "cache",
