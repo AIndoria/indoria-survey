@@ -46,12 +46,72 @@ def _within(root: Path, value: str) -> Path:
     return resolved
 
 
+def _validate_campaign_budget(
+    budget_state: dict,
+    *,
+    later_campaign_ledger: dict | None,
+) -> None:
+    """Validate the IBE snapshot's campaign prefix or a sealed later suffix.
+
+    The IBE corpus was sealed before the five wrong-endpoint Horizons requests.
+    Those later requests are acceptable only when their separately sealed
+    corpus is supplied by the caller.  The discovery-binding verifier checks
+    every request and the complete current ledger against that corpus.
+    """
+    baseline_requests = {"sbdb": 2, "most": 128, "most_table": 0, "ibe": 128}
+    logical = budget_state.get("logical_requests")
+    if not isinstance(logical, dict) or any(
+        logical.get(service) != count for service, count in baseline_requests.items()
+    ):
+        raise DiscoveryContractError("ibe_corpus_campaign_budget_mismatch")
+
+    if later_campaign_ledger is None:
+        valid = (
+            logical.get("horizons") == 0
+            and budget_state.get("attempts_charged") == 258
+            and budget_state.get("response_bytes_charged") == 12295879
+            and budget_state.get("active_seconds_charged", 0) >= 3382.0567272200715
+            and budget_state.get("archive_product_bytes_charged") == 0
+        )
+    else:
+        later_horizons = later_campaign_ledger.get("horizons_requests")
+        expected_logical = {
+            **baseline_requests,
+            "horizons": later_horizons,
+        }
+        valid = (
+            type(later_horizons) is int
+            and later_horizons > 0
+            and logical == expected_logical
+            and later_campaign_ledger.get("sbdb_requests") == 2
+            and later_campaign_ledger.get("most_requests") == 128
+            and later_campaign_ledger.get("most_table_requests") == 0
+            and later_campaign_ledger.get("ibe_requests") == 128
+            and later_campaign_ledger.get("total_logical_requests")
+            == sum(expected_logical.values())
+            and later_campaign_ledger.get("attempts") == 258 + later_horizons
+            and later_campaign_ledger.get("response_bytes", 0) >= 12295879
+            and later_campaign_ledger.get("active_seconds", 0) >= 3382.0567272200715
+            and budget_state.get("attempts_charged") == later_campaign_ledger.get("attempts")
+            and budget_state.get("response_bytes_charged")
+            == later_campaign_ledger.get("response_bytes")
+            and budget_state.get("active_seconds_charged")
+            == later_campaign_ledger.get("active_seconds")
+            and budget_state.get("archive_product_bytes_charged")
+            == later_campaign_ledger.get("archive_product_bytes")
+            and later_campaign_ledger.get("archive_products") == 0
+        )
+    if not valid:
+        raise DiscoveryContractError("ibe_corpus_campaign_budget_mismatch")
+
+
 def verify_ibe_response_corpus(
     root: Path,
     commitment_path: Path,
     attestation_path: Path,
     *,
     budget_state: dict,
+    later_campaign_ledger: dict | None = None,
 ) -> tuple[dict, dict]:
     """Verify every response body and bind the sealed evidence to campaign state."""
     root = root.resolve()
@@ -145,13 +205,8 @@ def verify_ibe_response_corpus(
         response_bytes += artifact["size_bytes"]
     if response_bytes != 32302 or len(seen) != 128:
         raise DiscoveryContractError("ibe_corpus_response_totals_mismatch")
-    if (
-        budget_state.get("logical_requests")
-        != {"sbdb": 2, "most": 128, "most_table": 0, "ibe": 128, "horizons": 0}
-        or budget_state.get("attempts_charged") != 258
-        or budget_state.get("response_bytes_charged") != 12295879
-        or budget_state.get("active_seconds_charged") < 3382.0567272200715
-        or budget_state.get("archive_product_bytes_charged") != 0
-    ):
-        raise DiscoveryContractError("ibe_corpus_campaign_budget_mismatch")
+    _validate_campaign_budget(
+        budget_state,
+        later_campaign_ledger=later_campaign_ledger,
+    )
     return corpus, attestation

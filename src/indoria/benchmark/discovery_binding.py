@@ -230,6 +230,7 @@ def create_discovery_execution_binding(
         root / IBE_COMMITMENT_PATH,
         root / IBE_ATTESTATION_PATH,
         budget_state=budget,
+        later_campaign_ledger=failure_ledger,
     )
     sealed_ibe_requests = {item["request_key"]: item for item in ibe_corpus["requests"]}
     if set(sealed_ibe_requests) != {item.get("request_key") for item in discovery["requests"]}:
@@ -422,6 +423,7 @@ def verify_discovery_execution_binding(
         root / IBE_COMMITMENT_PATH,
         root / IBE_ATTESTATION_PATH,
         budget_state=budget,
+        later_campaign_ledger=binding["cumulative_source_ledger"],
     )
     sealed_ibe_requests = {item["request_key"]: item for item in ibe_corpus["requests"]}
     if set(sealed_ibe_requests) != {item.get("request_key") for item in discovery["requests"]}:
