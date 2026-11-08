@@ -96,6 +96,26 @@ def _parser() -> argparse.ArgumentParser:
     discovery.add_argument("--ibe-corpus-attestation", type=Path)
     discovery.add_argument("--offline-ibe-reparse", action="store_true")
     discovery.add_argument("--output", type=Path)
+    tranche2_binding = benchmark_sub.add_parser("bind-ibe-tranche2")
+    tranche2_binding.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase03-object-aware-v1/ibe-tranche2-execution-binding.json"),
+    )
+    tranche2_attest = benchmark_sub.add_parser("attest-ibe-tranche2")
+    tranche2_attest.add_argument("--planning-binding", type=Path, required=True)
+    tranche2_attest.add_argument("--binding-commit", required=True)
+    tranche2_discovery = benchmark_sub.add_parser("discover-ibe-tranche2")
+    tranche2_discovery.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/object-aware.toml")
+    )
+    tranche2_discovery.add_argument(
+        "--output",
+        type=Path,
+        default=Path(
+            "data/derived/phase03-object-aware-v1/discovery/benchmark-discovery-ibe-tranche2.json"
+        ),
+    )
     retained_diagnostic = benchmark_sub.add_parser("retained-diagnostic")
     retained_diagnostic.add_argument("--census", type=Path, required=True)
     retained_retry = benchmark_sub.add_parser("retained-diagnostic-retry")

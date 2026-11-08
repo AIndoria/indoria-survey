@@ -43,6 +43,33 @@ caps or refresh a frozen source response. If the minimum inventory gate fails,
 retain the full attempted inventory and report the availability blocker; do
 not export or run an underfilled real benchmark.
 
+The reviewed single IBE continuation is limited to physical-group queue indices
+128–383. After the implementation commit is clean, create
+`ibe-tranche2-execution-binding.json`, copy that exact file to the private
+planning repository at `reports/evidence/phase03/`, and push/verify its remote
+bytes before using `attest-ibe-tranche2`. Then run only the dedicated command
+below; it does not issue new SBDB/MOST requests, revisit indices 0–127, or
+continue at index 384. It writes a new cumulative discovery record and leaves
+the earlier r6 inventory immutable.
+
+```sh
+uv run --locked indoria --workspace . benchmark bind-ibe-tranche2
+uv run --locked indoria --workspace . benchmark attest-ibe-tranche2 \
+  --planning-binding /path/to/indoria-survey-plans/reports/evidence/phase03/ibe-tranche2-execution-binding.json \
+  --binding-commit PLANNING_COMMIT_SHA
+uv run --locked indoria --workspace . benchmark discover-ibe-tranche2
+uv run --locked indoria --workspace . benchmark curate \
+  --config configs/phase03/object-aware.toml \
+  --discovery data/derived/phase03-object-aware-v1/discovery/benchmark-discovery-ibe-tranche2.json \
+  --discovery-execution-binding data/derived/phase03-object-aware-v1/ibe-tranche2-execution-binding.json \
+  --discovery-execution-attestation data/derived/phase03-object-aware-v1/ibe-tranche2-execution-attestation.json \
+  --output runs/phase03/object-aware-v1/inventory-ibe-tranche2.json
+```
+
+The resulting inventory identifies tranche-1 and tranche-2 provenance and
+parents the immutable r6 artifact. The 384-query ceiling is campaign-wide; the
+other resource caps and the existing case-diversity minimums are unchanged.
+
 The curate command writes a private inventory and, only if all minimums pass,
 sanitized blind bundles plus Freeze B. Publish the Freeze B commitment to the
 private planning repository and verify the exact remote bytes before exporting

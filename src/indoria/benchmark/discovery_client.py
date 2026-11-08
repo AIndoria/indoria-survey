@@ -81,9 +81,21 @@ def _retry_after(value: str | None) -> float | None:
 class CampaignBudget:
     """Crash-conservative, persisted single-campaign resource accounting."""
 
-    def __init__(self, root: Path, config: BenchmarkConfig):
+    def __init__(
+        self,
+        root: Path,
+        config: BenchmarkConfig,
+        *,
+        ibe_tranche2_authorized: bool = False,
+    ):
         self.root = root.resolve()
         self.config = config
+        if ibe_tranche2_authorized and (
+            config.raw["discovery"]["max_ibe_requests"] != 128
+            or config.raw["selection"]["max_group_queries"] != 128
+        ):
+            raise DiscoveryRequestError("ibe_tranche2_requires_frozen_base_configuration")
+        self.ibe_tranche2_authorized = ibe_tranche2_authorized
         self.path = self.root / "data/derived/phase03-object-aware-v1/campaign-budget.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock_file = (self.path.parent / "campaign.lock").open("a+b")
@@ -366,7 +378,9 @@ class CampaignBudget:
             "sbdb": self.config.raw["object_pool"]["max_sbdb_requests"],
             "most": self.config.raw["discovery"]["max_most_requests"],
             "most_table": self.config.raw["discovery"]["max_most_table_retrievals"],
-            "ibe": self.config.raw["discovery"]["max_ibe_requests"],
+            "ibe": 384
+            if self.ibe_tranche2_authorized
+            else self.config.raw["discovery"]["max_ibe_requests"],
             "horizons": self.config.raw["truth"]["max_horizons_requests"],
         }
         if service not in caps:

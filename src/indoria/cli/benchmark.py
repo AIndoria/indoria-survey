@@ -201,6 +201,45 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             output_path=_root_path(root, args.output) if args.output else None,
             transport=truth_transport,
         )
+    if args.benchmark_command == "bind-ibe-tranche2":
+        from indoria.benchmark.ibe_tranche2 import build_ibe_tranche2_binding
+
+        output = _root_path(root, args.output)
+        if output.exists():
+            raise ValueError("tranche-two execution binding already exists")
+        record = build_ibe_tranche2_binding(root)
+        atomic_json(output, record)
+        return {
+            "binding": {
+                "path": output.relative_to(root).as_posix(),
+                "sha256": sha256_file(output)[0],
+                "size_bytes": output.stat().st_size,
+            },
+            "authorized_code_head": record["authorized_code_head"],
+            "plan_sha256": record["plan_sha256"],
+            "queue": record["authorized_ibe_queue"],
+        }
+    if args.benchmark_command == "attest-ibe-tranche2":
+        from indoria.benchmark.ibe_tranche2 import install_ibe_tranche2_attestation
+
+        planning_binding = args.planning_binding
+        if not planning_binding.is_absolute():
+            planning_binding = root / planning_binding
+        return install_ibe_tranche2_attestation(
+            root,
+            planning_binding,
+            binding_commit=args.binding_commit,
+        )
+    if args.benchmark_command == "discover-ibe-tranche2":
+        config = load_config(_root_path(root, args.config), root)
+        from indoria.benchmark.ibe_tranche2 import run_ibe_tranche2_discovery
+
+        return run_ibe_tranche2_discovery(
+            root,
+            config,
+            output_path=_root_path(root, args.output),
+            transport=truth_transport,
+        )
     if args.benchmark_command == "retained-diagnostic":
         from indoria.benchmark.retained_diagnostic import run_retained_domain_diagnostic
 

@@ -442,10 +442,24 @@ SCHEMA_V2_FIELDS["benchmark_discovery", 3] = SCHEMAS["benchmark_discovery"] | {
     "ibe_source_corpus",
     "ibe_source_corpus_attestation",
 }
+SCHEMA_V2_FIELDS["benchmark_discovery", 4] = SCHEMA_V2_FIELDS["benchmark_discovery", 3] | {
+    "discovery_execution_binding",
+    "discovery_execution_attestation",
+    "previous_discovery",
+    "previous_inventory",
+    "tranche2_binding",
+    "tranche2_attestation",
+    "tranche2",
+}
 for _object_aware_schema in ("benchmark_inventory", "benchmark_freeze"):
     SCHEMA_V2_FIELDS[_object_aware_schema, 3] = SCHEMA_V2_FIELDS[_object_aware_schema, 2] | {
         "discovery_execution_binding",
         "discovery_execution_attestation",
+    }
+for _object_aware_schema in ("benchmark_inventory", "benchmark_freeze"):
+    SCHEMA_V2_FIELDS[_object_aware_schema, 4] = SCHEMA_V2_FIELDS[_object_aware_schema, 3] | {
+        "previous_inventory",
+        "tranche_provenance",
     }
 SCHEMA_V2_FIELDS["discovery_execution_binding", 2] = SCHEMAS["discovery_execution_binding"] | {
     "predecessor_discovery_binding_sha256",
@@ -1449,7 +1463,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("benchmark discovery record is malformed")
         _artifact(value["pool_freeze"])
         _artifact(value["pool_commitment"])
-        if value.get("schema_version") in {2, 3}:
+        if value.get("schema_version") in {2, 3, 4}:
             for key in ("most_source_corpus", "execution_binding", "execution_attestation"):
                 _artifact(value[key])
             if (
@@ -1458,7 +1472,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 or value["execution_attestation"]["kind"] != "most_corpus_execution_attestation"
             ):
                 raise ValueError("discovery source-corpus provenance parents are invalid")
-        if value.get("schema_version") == 3:
+        if value.get("schema_version") in {3, 4}:
             for key in ("ibe_source_corpus", "ibe_source_corpus_attestation"):
                 _artifact(value[key])
             if (
@@ -1467,6 +1481,71 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 != "phase03_source_corpus_push_attestation"
             ):
                 raise ValueError("discovery IBE corpus provenance parents are invalid")
+        if value.get("schema_version") == 4:
+            for key, kind in (
+                ("discovery_execution_binding", "phase03_ibe_tranche2_execution_binding"),
+                ("discovery_execution_attestation", "phase03_ibe_tranche2_execution_attestation"),
+                ("previous_discovery", "benchmark_discovery"),
+                ("previous_inventory", "benchmark_inventory"),
+                ("tranche2_binding", "phase03_ibe_tranche2_execution_binding"),
+                ("tranche2_attestation", "phase03_ibe_tranche2_execution_attestation"),
+            ):
+                _artifact(value[key])
+                if value[key]["kind"] != kind:
+                    raise ValueError("benchmark discovery tranche provenance parent is invalid")
+            tranche = value["tranche2"]
+            if (
+                not isinstance(tranche, dict)
+                or tranche.get("start_index_inclusive") != 128
+                or tranche.get("end_index_exclusive") != 384
+                or tranche.get("max_new_ibe_requests") != 256
+                or type(tranche.get("new_ibe_requests")) is not int
+                or not 0 <= tranche["new_ibe_requests"] <= 256
+                or type(tranche.get("queried_groups")) is not int
+                or not 0 <= tranche["queried_groups"] <= 256
+                or type(tranche.get("logical_requests_issued")) is not int
+                or tranche["logical_requests_issued"] != tranche["new_ibe_requests"]
+                or type(tranche.get("complete_groups")) is not int
+                or type(tranche.get("failed_groups")) is not int
+                or type(tranche.get("unqueried_after_resource_stop")) is not int
+                or min(
+                    tranche["complete_groups"],
+                    tranche["failed_groups"],
+                    tranche["unqueried_after_resource_stop"],
+                )
+                < 0
+                or tranche["complete_groups"] + tranche["failed_groups"]
+                != tranche["queried_groups"]
+                or tranche["queried_groups"] + tranche["unqueried_after_resource_stop"] != 256
+                or type(tranche.get("first_tranche_horizon_screened")) is not int
+                or tranche["first_tranche_horizon_screened"] != 5
+                or type(tranche.get("new_horizon_screened")) is not int
+                or not 0 <= tranche["new_horizon_screened"] <= 91
+                or type(tranche.get("cumulative_horizon_screened")) is not int
+                or tranche["cumulative_horizon_screened"]
+                != tranche["first_tranche_horizon_screened"] + tranche["new_horizon_screened"]
+                or tranche["cumulative_horizon_screened"] > 96
+            ):
+                raise ValueError("benchmark discovery tranche summary is invalid")
+            if len(value["groups"]) != 5054 or any(
+                row.get("queue_index") != index for index, row in enumerate(value["groups"])
+            ):
+                raise ValueError("benchmark discovery tranche queue identity is invalid")
+            if any(row.get("tranche") != "tranche2" for row in value["groups"][128:384]) or any(
+                row.get("tranche") != "not_authorized" for row in value["groups"][384:]
+            ):
+                raise ValueError("benchmark discovery tranche scope is invalid")
+            for proposal in value["proposals"]:
+                index = proposal.get("queue_index")
+                expected_origin = (
+                    "tranche1"
+                    if type(index) is int and index < 128
+                    else "tranche2"
+                    if type(index) is int and index < 384
+                    else "not_authorized"
+                )
+                if proposal.get("tranche_origin") != expected_origin:
+                    raise ValueError("benchmark discovery proposal tranche provenance is invalid")
         _artifact(value["exposure_exclusion_list"])
         if (
             value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"
@@ -1628,7 +1707,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             for item in value[field]
         ):
             raise ValueError("inventory entries must be objects")
-    elif name == "benchmark_inventory" and version in {2, 3}:
+    elif name == "benchmark_inventory" and version in {2, 3, 4}:
         _utc(value["created_at_utc"])
         if (
             value["plan_id"] != "phase-03"
@@ -1659,14 +1738,39 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("object-aware inventory truth artifact kind is invalid")
         if any(not isinstance(item, dict) for item in value["inventory"]):
             raise ValueError("object-aware inventory rows must be objects")
-        if version == 3:
+        if version in {3, 4}:
+            binding_kind = (
+                "phase03_ibe_tranche2_execution_binding"
+                if version == 4
+                else "discovery_execution_binding"
+            )
+            attestation_kind = (
+                "phase03_ibe_tranche2_execution_attestation"
+                if version == 4
+                else "discovery_execution_attestation"
+            )
             for key, kind in (
-                ("discovery_execution_binding", "discovery_execution_binding"),
-                ("discovery_execution_attestation", "discovery_execution_attestation"),
+                ("discovery_execution_binding", binding_kind),
+                ("discovery_execution_attestation", attestation_kind),
             ):
                 _artifact(value[key])
                 if value[key]["kind"] != kind:
                     raise ValueError("object-aware inventory execution-binding parent is invalid")
+        if version == 4:
+            _artifact(value["previous_inventory"])
+            if (
+                value["previous_inventory"]["kind"] != "benchmark_inventory"
+                or not isinstance(value["tranche_provenance"], dict)
+                or value["tranche_provenance"].get("tranche1_queue") != [0, 127]
+                or value["tranche_provenance"].get("tranche2_queue") != [128, 383]
+                or value["tranche_provenance"].get("historical_r6_immutable") is not True
+            ):
+                raise ValueError("object-aware cumulative tranche provenance is invalid")
+            for row in value["inventory"]:
+                if row.get("tranche_origin") not in {"tranche1", "tranche2", "not_authorized"}:
+                    raise ValueError("object-aware inventory row lacks tranche provenance")
+                if "window" in row and row["tranche_origin"] == "not_authorized":
+                    raise ValueError("unqueried physical window cannot be labeled prepared")
     elif name == "benchmark_truth":
         number = value["object_number"]
         if (
@@ -1873,7 +1977,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("frozen case artifact kinds are invalid")
         if len(case_ids) != len(set(case_ids)):
             raise ValueError("duplicate case ID in benchmark freeze")
-    elif name == "benchmark_freeze" and version in {2, 3}:
+    elif name == "benchmark_freeze" and version in {2, 3, 4}:
         _utc(value["created_at_utc"])
         if (
             value["status"] != "success"
@@ -1913,14 +2017,34 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("object-aware freeze provenance is incomplete")
         _validate_object_aware_resource_counters(value["resource_counters"])
         _validate_object_freeze_case_fields(value["cases"])
-        if version == 3:
+        if version in {3, 4}:
+            binding_kind = (
+                "phase03_ibe_tranche2_execution_binding"
+                if version == 4
+                else "discovery_execution_binding"
+            )
+            attestation_kind = (
+                "phase03_ibe_tranche2_execution_attestation"
+                if version == 4
+                else "discovery_execution_attestation"
+            )
             for key, kind in (
-                ("discovery_execution_binding", "discovery_execution_binding"),
-                ("discovery_execution_attestation", "discovery_execution_attestation"),
+                ("discovery_execution_binding", binding_kind),
+                ("discovery_execution_attestation", attestation_kind),
             ):
                 _artifact(value[key])
                 if value[key]["kind"] != kind:
                     raise ValueError("object-aware freeze execution-binding parent is invalid")
+        if version == 4:
+            _artifact(value["previous_inventory"])
+            if (
+                value["previous_inventory"]["kind"] != "benchmark_inventory"
+                or not isinstance(value["tranche_provenance"], dict)
+                or value["tranche_provenance"].get("tranche1_queue") != [0, 127]
+                or value["tranche_provenance"].get("tranche2_queue") != [128, 383]
+                or value["tranche_provenance"].get("historical_r6_immutable") is not True
+            ):
+                raise ValueError("object-aware freeze tranche provenance is invalid")
     elif name == "blind_bundle":
         forbidden = {
             "object_number",

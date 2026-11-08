@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+from datetime import UTC
 from pathlib import Path
 
 import astropy.units as u
@@ -120,6 +121,86 @@ def _proposal_rows(proposal: dict, rows_by_identity: dict[tuple, dict]) -> list[
             raise ObjectAwareCurationError("discovery_proposal_row_not_in_ibe_parent")
         result.append(row)
     return result
+
+
+def _tranche1_candidates(
+    root: Path,
+    previous_inventory: dict,
+    rows_by_identity: dict[tuple, dict],
+    pool_ranks: dict[int, str],
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Load the two immutable r6 eligible cases without rewriting their evidence."""
+    windows = {
+        item["window"]["window_id"]: item["window"]
+        for item in previous_inventory["inventory"]
+        if isinstance(item, dict) and isinstance(item.get("window"), dict)
+    }
+    truth_artifacts = list(previous_inventory["truth_records"])
+    candidates = []
+    selected_windows = []
+    seen_case_ids = set()
+    for artifact in truth_artifacts:
+        truth_path = verify_artifact(root, artifact)
+        truth = validate_record(json.loads(truth_path.read_text("utf-8")), "benchmark_truth")
+        if truth["case_id"] in seen_case_ids:
+            raise ObjectAwareCurationError("tranche1_truth_case_duplicate")
+        seen_case_ids.add(truth["case_id"])
+        window = windows.get(truth["window_id"])
+        if window is None or window.get("status") != "prepared":
+            raise ObjectAwareCurationError("tranche1_eligible_window_missing_or_unprepared")
+        if not any(
+            item.get("object_number") == truth["object_number"]
+            and item.get("status") == "eligible_pending_crowding"
+            for item in window.get("cases", [])
+        ):
+            raise ObjectAwareCurationError("tranche1_eligible_case_not_in_original_window")
+        product_tuple = [list(row) for row in window["ordered_product_identities"]]
+        identities = [tuple(row) for row in product_tuple]
+        try:
+            first_row = rows_by_identity[identities[0]]
+        except KeyError as error:
+            raise ObjectAwareCurationError("tranche1_metadata_identity_missing") from error
+        group = [
+            int(first_row["field"]),
+            int(first_row["ccdid"]),
+            int(first_row["qid"]),
+            first_row["filtercode"],
+            Time(float(first_row["obsjd"]), format="jd", scale="utc")
+            .to_datetime(timezone=UTC)
+            .date()
+            .isoformat(),
+        ]
+        candidate = {
+            "case_id": truth["case_id"],
+            "window_id": truth["window_id"],
+            "physical_window_id": truth["window_id"],
+            "product_tuple": product_tuple,
+            "exposure_identities": product_tuple,
+            "detector_filter_night_group": group,
+            "utc_night": group[4],
+            "window_start_utc": truth["exposures"][0]["start_utc"],
+            "pool_hash_rank": pool_ranks[truth["object_number"]],
+            "object_number": truth["object_number"],
+            "predicted_v": truth["eligibility"].get("predicted_v"),
+            "speed_arcsec_min": truth["eligibility"].get("speed_arcsec_min"),
+            "usable_frames": truth["eligibility"].get("unmasked_frames"),
+            "missed_frames": truth["eligibility"].get("missed_frames", 0),
+            "geometric_frames": truth["eligibility"].get("geometric_frames"),
+            "crowded": "crowded" in truth["strata"],
+            "crowding_fraction": truth["eligibility"].get("crowding_fraction_window"),
+            "strata": list(truth["strata"]),
+            "eligibility": truth["eligibility"],
+            "observation_set": window["observation_set"],
+            "truth_artifact": artifact,
+            "tranche_origin": "tranche1",
+        }
+        if not candidate["strata"] or candidate["eligibility"].get("eligibility_reasons"):
+            raise ObjectAwareCurationError("tranche1_parent_case_is_not_eligible")
+        candidates.append(candidate)
+        selected_windows.append(window)
+    if len(candidates) != 2 or len({item["object_number"] for item in candidates}) != 2:
+        raise ObjectAwareCurationError("tranche1_eligible_parent_count_mismatch")
+    return candidates, selected_windows, truth_artifacts
 
 
 def _case_id(window: list[dict]) -> str:
@@ -422,6 +503,7 @@ def curate_object_aware(
     discovery = validate_record(
         json.loads(discovery_path.read_text("utf-8")), "benchmark_discovery"
     )
+    tranche2_mode = discovery.get("schema_version") == 4
     discovery_hash = sha256_file(discovery_path)[0]
     if (
         discovery["status"] != "success"
@@ -430,8 +512,8 @@ def curate_object_aware(
         or discovery["config_sha256"] != config.sha256
     ):
         raise ObjectAwareCurationError("object_aware_discovery_is_not_complete")
-    if discovery.get("schema_version") != 3:
-        raise ObjectAwareCurationError("object_aware_discovery_lacks_ibe_corpus_reparse_binding")
+    if discovery.get("schema_version") not in {3, 4}:
+        raise ObjectAwareCurationError("object_aware_discovery_lacks_supported_source_binding")
     discovery_binding_path = discovery_binding_path.resolve(strict=True)
     discovery_attestation_path = discovery_attestation_path.resolve(strict=True)
     discovery_binding_path.relative_to(root)
@@ -439,35 +521,70 @@ def curate_object_aware(
     source_head = source_identity(root)["git_head"]
     if not isinstance(source_head, str):
         raise ObjectAwareCurationError("object_aware_code_head_missing")
-    discovery_execution_binding, _discovery_execution_attestation = (
-        verify_discovery_execution_binding(
-            root,
-            discovery_path,
-            discovery_binding_path,
-            discovery_attestation_path,
-            config_sha256=config.sha256,
-            code_head=source_head,
+    if discovery["schema_version"] == 4:
+        from indoria.benchmark.ibe_tranche2 import (
+            validate_ibe_tranche2_attestation,
+            validate_ibe_tranche2_binding,
         )
-    )
+
+        discovery_execution_binding = validate_ibe_tranche2_binding(
+            json.loads(discovery_binding_path.read_text("utf-8"))
+        )
+        _discovery_execution_attestation = validate_ibe_tranche2_attestation(
+            discovery_execution_binding,
+            json.loads(discovery_attestation_path.read_text("utf-8")),
+        )
+        if (
+            discovery_execution_binding["authorized_code_head"] != source_head
+            or discovery_binding_path != root / discovery["discovery_execution_binding"]["path"]
+            or discovery_attestation_path
+            != root / discovery["discovery_execution_attestation"]["path"]
+            or sha256_file(discovery_binding_path)[0]
+            != discovery["discovery_execution_binding"]["sha256"]
+            or sha256_file(discovery_attestation_path)[0]
+            != discovery["discovery_execution_attestation"]["sha256"]
+            or _discovery_execution_attestation["binding_sha256"]
+            != discovery["discovery_execution_binding"]["sha256"]
+        ):
+            raise ObjectAwareCurationError("ibe_tranche2_discovery_binding_parent_mismatch")
+    else:
+        discovery_execution_binding, _discovery_execution_attestation = (
+            verify_discovery_execution_binding(
+                root,
+                discovery_path,
+                discovery_binding_path,
+                discovery_attestation_path,
+                config_sha256=config.sha256,
+                code_head=source_head,
+            )
+        )
     discovery_binding_artifact = {
         "path": discovery_binding_path.relative_to(root).as_posix(),
         "sha256": sha256_file(discovery_binding_path)[0],
         "size_bytes": discovery_binding_path.stat().st_size,
-        "kind": "discovery_execution_binding",
+        "kind": (
+            "phase03_ibe_tranche2_execution_binding"
+            if discovery["schema_version"] == 4
+            else "discovery_execution_binding"
+        ),
         "media_type": "application/json",
     }
     discovery_attestation_artifact = {
         "path": discovery_attestation_path.relative_to(root).as_posix(),
         "sha256": sha256_file(discovery_attestation_path)[0],
         "size_bytes": discovery_attestation_path.stat().st_size,
-        "kind": "discovery_execution_attestation",
+        "kind": (
+            "phase03_ibe_tranche2_execution_attestation"
+            if discovery["schema_version"] == 4
+            else "discovery_execution_attestation"
+        ),
         "media_type": "application/json",
     }
     verify_artifact(root, discovery_binding_artifact)
     verify_artifact(root, discovery_attestation_artifact)
     for descriptor in (discovery["pool_freeze"], discovery["pool_commitment"]):
         verify_artifact(root, descriptor)
-    if discovery.get("schema_version") in {2, 3}:
+    if discovery.get("schema_version") in {2, 3, 4}:
         from indoria.benchmark.corpus_binding import verify_most_corpus_binding
 
         for descriptor in (
@@ -525,6 +642,31 @@ def curate_object_aware(
         != config.raw["exposure_exclusions"]["identity_set_sha256"]
     ):
         raise ObjectAwareCurationError("object_aware_pool_freeze_parent_mismatch")
+    previous_inventory = None
+    previous_inventory_artifact = None
+    tranche1_candidates = []
+    tranche1_windows = []
+    tranche1_truth_artifacts = []
+    if tranche2_mode:
+        previous_inventory_artifact = discovery["previous_inventory"]
+        previous_inventory_path = _contained_path(root, previous_inventory_artifact["path"])
+        if sha256_file(previous_inventory_path) != (
+            previous_inventory_artifact["sha256"],
+            previous_inventory_artifact["size_bytes"],
+        ):
+            raise ObjectAwareCurationError("tranche1_inventory_artifact_mismatch")
+        previous_inventory = validate_record(
+            json.loads(previous_inventory_path.read_text("utf-8")), "benchmark_inventory"
+        )
+        from indoria.benchmark.ibe_tranche2 import R6_INVENTORY_SHA256
+
+        if (
+            previous_inventory_artifact["sha256"] != R6_INVENTORY_SHA256
+            or previous_inventory["status"] != "incomplete"
+            or previous_inventory["resource_counters"]["ibe_requests"] != 128
+            or len(previous_inventory["truth_records"]) != 2
+        ):
+            raise ObjectAwareCurationError("tranche1_inventory_gate_parent_mismatch")
     source = source_identity(root)
     if (
         source["git_dirty"] is not False
@@ -572,6 +714,12 @@ def curate_object_aware(
             or proposal.get("pool_hash_rank") != pool_ranks[proposal["object_number"]]
         ):
             raise ObjectAwareCurationError("discovery_proposal_pool_identity_mismatch")
+    if tranche2_mode:
+        tranche1_candidates, tranche1_windows, tranche1_truth_artifacts = _tranche1_candidates(
+            root, previous_inventory, rows_by_identity, pool_ranks
+        )
+        if len(tranche1_candidates) != 2:
+            raise ObjectAwareCurationError("tranche1_eligible_case_count_invalid")
     screen_queue = [
         item
         for item in proposals
@@ -896,9 +1044,9 @@ def curate_object_aware(
             window_id = proposal["window_id"]
             if window_id not in full_window_order:
                 full_window_order.append(window_id)
-        selected_full_windows = full_window_order[
-            : int(config.raw["selection"]["max_full_windows"])
-        ]
+        full_window_cap = int(config.raw["selection"]["max_full_windows"])
+        remaining_full_window_cap = max(0, full_window_cap - len(tranche1_windows))
+        selected_full_windows = full_window_order[:remaining_full_window_cap]
         for proposal in anchor_passes:
             proposal["full_window_status"] = (
                 "selected_for_full_preparation"
@@ -908,7 +1056,9 @@ def curate_object_aware(
         full_window_inventory = []
         candidates = []
         truth_records = []
-        for candidate_index, window_id in enumerate(selected_full_windows, start=1):
+        for candidate_index, window_id in enumerate(
+            selected_full_windows, start=len(tranche1_windows) + 1
+        ):
             window_proposals = [
                 item for item in anchor_passes if item.get("window_id") == window_id
             ]
@@ -923,6 +1073,7 @@ def curate_object_aware(
             record = {
                 "window_id": window_id,
                 "candidate_index": candidate_index,
+                "tranche_origin": "tranche2" if tranche2_mode else "tranche1",
                 "ordered_product_identities": [list(observation_identity(row)) for row in window],
                 "proposal_indices": [item["proposal_index"] for item in window_proposals],
                 "status": "pending",
@@ -1133,6 +1284,9 @@ def curate_object_aware(
                         "window_start_utc": utc_time_stamp(starts[0], milliseconds=True) + "Z",
                         "pool_hash_rank": proposal["pool_hash_rank"],
                         "object_number": proposal["object_number"],
+                        "tranche_origin": proposal.get(
+                            "tranche_origin", "tranche2" if tranche2_mode else "tranche1"
+                        ),
                         "predicted_v": predicted_v,
                         "speed_arcsec_min": geometry["speed_arcsec_min"],
                         "usable_frames": geometry["unmasked_frames"],
@@ -1329,7 +1483,10 @@ def curate_object_aware(
             }
             truth_records.append(candidate["truth_artifact"])
 
-        eligible = [item for item in candidates if item["strata"]]
+        if tranche2_mode:
+            truth_records = [*tranche1_truth_artifacts, *truth_records]
+        all_candidates = [*tranche1_candidates, *candidates]
+        eligible = [item for item in all_candidates if item["strata"]]
         selected = select_object_aware_cases(
             eligible,
             target_cases=config.raw["selection"]["target_cases"],
@@ -1357,6 +1514,7 @@ def curate_object_aware(
         )
         minimums_met = inventory_complete and bool(selected["minimums_met"])
         selected_cases = selected["cases"] if minimums_met else []
+        cumulative_full_window_inventory = [*tranche1_windows, *full_window_inventory]
         bundle_root = root / "runs/phase03/object-aware-v1/blind-bundles"
         bundle_root.mkdir(parents=True, exist_ok=True)
         for candidate in selected_cases:
@@ -1399,6 +1557,12 @@ def curate_object_aware(
             "minimums_met": minimums_met,
             "quota_reasons": selected["quota_reasons"],
         }
+        if tranche2_mode:
+            selection_summary["tranche1_eligible_parent_cases"] = len(tranche1_candidates)
+            selection_summary["tranche2_eligible_cases"] = sum(
+                bool(item["strata"]) for item in candidates
+            )
+            selection_summary["selection_applied_to_cumulative_inventory"] = True
         for proposal in proposal_inventory:
             proposal.pop("ordered_rows", None)
         resources = {
@@ -1422,71 +1586,108 @@ def curate_object_aware(
                 for item in budget.state["archive_product_identities"]
             ),
             "object_window_proposals": len(proposals),
-            "anchor_wcs_windows": len(anchor_cache),
-            "full_windows": len(full_window_inventory),
+            "anchor_wcs_windows": len(anchor_cache) + (5 if tranche2_mode else 0),
+            "full_windows": len(cumulative_full_window_inventory),
             "combined_active_seconds": budget.state["active_seconds_charged"]
             + (time.monotonic() - budget.run_started),
             "blind_wall_seconds": 0.0,
         }
         inventory_status = "success" if minimums_met else "incomplete"
-        inventory = seal_record(
-            {
-                "schema_name": "benchmark_inventory",
-                "schema_version": 3,
-                "plan_id": "phase-03",
-                "plan_sha256": config.raw["plan"]["sha256"],
-                "created_at_utc": _utc(),
-                "status": inventory_status,
-                "curation_mode": "object_aware_v1",
-                "pool_freeze": pool_artifact,
-                "discovery": discovery_artifact,
-                "discovery_execution_binding": discovery_binding_artifact,
-                "discovery_execution_attestation": discovery_attestation_artifact,
-                "exposure_exclusion_list": exclusion_artifact,
-                "selection_policy": {
-                    "fixed_pool_and_discovery_parent": True,
-                    "horizons_proposals_considered": len(screen_queue),
-                    "anchor_screened_proposals": sum(
-                        bool(item.get("anchor_screen")) for item in screen_queue
+        inventory_body = {
+            "schema_name": "benchmark_inventory",
+            "schema_version": 4 if tranche2_mode else 3,
+            "plan_id": "phase-03",
+            "plan_sha256": config.raw["plan"]["sha256"],
+            "created_at_utc": _utc(),
+            "status": inventory_status,
+            "curation_mode": "object_aware_v1",
+            "pool_freeze": pool_artifact,
+            "discovery": discovery_artifact,
+            "discovery_execution_binding": discovery_binding_artifact,
+            "discovery_execution_attestation": discovery_attestation_artifact,
+            "exposure_exclusion_list": exclusion_artifact,
+            "selection_policy": {
+                "fixed_pool_and_discovery_parent": True,
+                "horizons_proposals_considered": len(screen_queue) + (5 if tranche2_mode else 0),
+                "anchor_screened_proposals": sum(
+                    bool(item.get("anchor_screen")) for item in screen_queue
+                )
+                + (5 if tranche2_mode else 0),
+                "full_window_cap": config.raw["selection"]["max_full_windows"],
+                "crowding_upper_quartile_cut": crowd_cut,
+                "crowding_statistic_window_ids": [item["window_id"] for item in prepared_records],
+                "crowding_statistic_window_count": len(prepared_records),
+                "tranche1_crowding_upper_quartile_cut": (
+                    previous_inventory["selection_policy"]["crowding_upper_quartile_cut"]
+                    if tranche2_mode
+                    else None
+                ),
+                "tranche1_crowding_statistic_window_ids": (
+                    previous_inventory["selection_policy"]["crowding_statistic_window_ids"]
+                    if tranche2_mode
+                    else []
+                ),
+                "tranche2_crowding_upper_quartile_cut": crowd_cut,
+                "detection_results_consulted": False,
+                "target_source_flux_inspected": False,
+                "candidate_inventory_complete": inventory_complete,
+                "candidate_inventory_stop_reason": hard_truth_blocker,
+                "selection": selection_summary,
+                "known_object_predictions_used_to_define_discovery": False,
+                "scoring_constants_unchanged": True,
+            },
+            "inventory": [
+                {
+                    "window": item,
+                    "tranche_origin": "tranche1",
+                }
+                for item in tranche1_windows
+            ]
+            + [
+                {
+                    "window": item,
+                    "tranche_origin": item.get(
+                        "tranche_origin", "tranche2" if tranche2_mode else "tranche1"
                     ),
-                    "full_window_cap": config.raw["selection"]["max_full_windows"],
-                    "crowding_upper_quartile_cut": crowd_cut,
-                    "crowding_statistic_window_ids": [
-                        item["window_id"] for item in prepared_records
-                    ],
-                    "crowding_statistic_window_count": len(prepared_records),
-                    "detection_results_consulted": False,
-                    "target_source_flux_inspected": False,
-                    "candidate_inventory_complete": inventory_complete,
-                    "candidate_inventory_stop_reason": hard_truth_blocker,
-                    "selection": selection_summary,
-                    "known_object_predictions_used_to_define_discovery": False,
-                    "scoring_constants_unchanged": True,
-                },
-                "inventory": [{"window": item} for item in full_window_inventory]
-                + [
-                    {
-                        "proposal": item,
-                        "selection_reason": next(
-                            (
-                                reason["reason"]
-                                for reason in selected["quota_reasons"]
-                                if (
-                                    reason["case_id"] == item.get("case_id")
-                                    and reason["object_number"] == item.get("object_number")
-                                    and reason["window_id"] == item.get("window_id")
-                                )
-                            ),
-                            "not_eligible_or_not_selected",
+                }
+                for item in full_window_inventory
+            ]
+            + [
+                {
+                    "proposal": item,
+                    "tranche_origin": item.get(
+                        "tranche_origin", "tranche2" if tranche2_mode else "tranche1"
+                    ),
+                    "selection_reason": next(
+                        (
+                            reason["reason"]
+                            for reason in selected["quota_reasons"]
+                            if (
+                                reason["case_id"] == item.get("case_id")
+                                and reason["object_number"] == item.get("object_number")
+                                and reason["window_id"] == item.get("window_id")
+                            )
                         ),
-                    }
-                    for item in proposal_inventory
-                ],
-                "truth_records": truth_records,
-                "resource_counters": resources,
-                "source_inventory": source["source_inventory"],
+                        "not_eligible_or_not_selected",
+                    ),
+                }
+                for item in proposal_inventory
+            ],
+            "truth_records": truth_records,
+            "resource_counters": resources,
+            "source_inventory": source["source_inventory"],
+        }
+        if tranche2_mode:
+            inventory_body["previous_inventory"] = previous_inventory_artifact
+            inventory_body["tranche_provenance"] = {
+                "tranche1_queue": [0, 127],
+                "tranche2_queue": [128, 383],
+                "historical_r6_immutable": True,
+                "tranche1_eligible_cases_carried_forward": len(tranche1_candidates),
+                "tranche2_full_windows_prepared": len(full_window_inventory),
+                "cumulative_full_window_cap": int(config.raw["selection"]["max_full_windows"]),
             }
-        )
+        inventory = seal_record(inventory_body)
         inventory_path = output_path or (root / "runs/phase03/object-aware-v1/inventory.json")
         inventory_path = inventory_path.resolve()
         inventory_path.relative_to(root)
@@ -1505,44 +1706,53 @@ def curate_object_aware(
             input_hash = canonical_sha256(
                 sorted(item["bundle"]["sha256"] for item in selected_cases)
             )
-            freeze = seal_record(
-                {
-                    "schema_name": "benchmark_freeze",
-                    "schema_version": 3,
-                    "status": "success",
-                    "created_at_utc": _utc(),
-                    "plan_id": "phase-03",
-                    "plan_sha256": config.raw["plan"]["sha256"],
-                    "curation_mode": "object_aware_v1",
-                    "pool_freeze": pool_artifact,
-                    "discovery": discovery_artifact,
-                    "discovery_execution_binding": discovery_binding_artifact,
-                    "discovery_execution_attestation": discovery_attestation_artifact,
-                    "exposure_exclusion_list": exclusion_artifact,
-                    "code_head": source["git_head"],
-                    "code_dirty": source["git_dirty"],
-                    "source_inventory": source["source_inventory"],
-                    "environment": environment_identity(root),
-                    "config_sha256": config.sha256,
-                    "engine_config_sha256": phase02.source_sha256,
-                    "cases": [
-                        {
-                            "case_id": item["case_id"],
-                            "window_id": item["window_id"],
-                            "bundle": item["bundle"],
-                            "truth": item["truth_artifact"],
-                            "object_number": item["object_number"],
-                            "strata": item["strata"],
-                        }
-                        for item in selected_cases
-                    ],
-                    "truth_sha256": truth_hash,
-                    "input_sha256": input_hash,
-                    "minimums_met": True,
-                    "selection_counts": selection_summary,
-                    "resource_counters": resources,
+            freeze_body = {
+                "schema_name": "benchmark_freeze",
+                "schema_version": 4 if tranche2_mode else 3,
+                "status": "success",
+                "created_at_utc": _utc(),
+                "plan_id": "phase-03",
+                "plan_sha256": config.raw["plan"]["sha256"],
+                "curation_mode": "object_aware_v1",
+                "pool_freeze": pool_artifact,
+                "discovery": discovery_artifact,
+                "discovery_execution_binding": discovery_binding_artifact,
+                "discovery_execution_attestation": discovery_attestation_artifact,
+                "exposure_exclusion_list": exclusion_artifact,
+                "code_head": source["git_head"],
+                "code_dirty": source["git_dirty"],
+                "source_inventory": source["source_inventory"],
+                "environment": environment_identity(root),
+                "config_sha256": config.sha256,
+                "engine_config_sha256": phase02.source_sha256,
+                "cases": [
+                    {
+                        "case_id": item["case_id"],
+                        "window_id": item["window_id"],
+                        "bundle": item["bundle"],
+                        "truth": item["truth_artifact"],
+                        "object_number": item["object_number"],
+                        "strata": item["strata"],
+                    }
+                    for item in selected_cases
+                ],
+                "truth_sha256": truth_hash,
+                "input_sha256": input_hash,
+                "minimums_met": True,
+                "selection_counts": selection_summary,
+                "resource_counters": resources,
+            }
+            if tranche2_mode:
+                freeze_body["previous_inventory"] = previous_inventory_artifact
+                freeze_body["tranche_provenance"] = {
+                    "tranche1_queue": [0, 127],
+                    "tranche2_queue": [128, 383],
+                    "historical_r6_immutable": True,
+                    "tranche1_eligible_cases_carried_forward": len(tranche1_candidates),
+                    "tranche2_full_windows_prepared": len(full_window_inventory),
+                    "cumulative_full_window_cap": int(config.raw["selection"]["max_full_windows"]),
                 }
-            )
+            freeze = seal_record(freeze_body)
             freeze_path = root / "runs/phase03/object-aware-v1/freeze.json"
             if freeze_path.exists():
                 prior = validate_record(
