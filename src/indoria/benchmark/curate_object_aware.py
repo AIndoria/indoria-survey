@@ -478,7 +478,7 @@ def curate_object_aware(
             root / discovery["execution_binding"]["path"],
             root / discovery["execution_attestation"]["path"],
             config_sha256=config.sha256,
-            code_head=discovery["code_head"],
+            code_head=source_head,
             allow_descendant_code=True,
         )
         if (
