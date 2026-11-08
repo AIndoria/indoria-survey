@@ -116,6 +116,62 @@ SCHEMAS = {
         "binding_commit_is_ancestor",
         "repository_private",
     },
+    "most_corpus_execution_binding": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "predecessor_freeze_sha256",
+        "predecessor_pool_sha256",
+        "predecessor_pool_commitment_sha256",
+        "predecessor_pool_commitment_commit",
+        "predecessor_pool_commitment_path",
+        "predecessor_freeze_a_binding_sha256",
+        "predecessor_freeze_a_binding_commit",
+        "predecessor_freeze_a_binding_path",
+        "predecessor_freeze_a_attestation_sha256",
+        "predecessor_freeze_a_attestation_commit",
+        "predecessor_freeze_a_attestation_path",
+        "scientific_pool_sha256",
+        "source_corpus_commitment_sha256",
+        "source_corpus_commitment_commit",
+        "source_corpus_commitment_path",
+        "source_corpus_manifest_sha256",
+        "sbdb_info_sha256",
+        "sbdb_snapshot_sha256",
+        "historical_discovery_sha256",
+        "corrected_discovery_artifact",
+        "original_plan_sha256",
+        "original_plan_commit",
+        "amended_plan_sha256",
+        "amended_plan_commit",
+        "original_config_sha256",
+        "target_code_repository",
+        "authorized_code_head",
+        "source_requests_unchanged",
+        "pool_membership_order_unchanged",
+        "cumulative_source_ledger",
+        "reason",
+    },
+    "most_corpus_execution_attestation": {
+        "schema_name",
+        "schema_version",
+        "record_id",
+        "created_at_utc",
+        "campaign_id",
+        "status",
+        "binding_sha256",
+        "binding_path",
+        "binding_commit",
+        "code_head",
+        "plan_sha256",
+        "remote_ref",
+        "remote_head",
+        "binding_commit_is_ancestor",
+        "repository_private",
+    },
     "benchmark_discovery": {
         "schema_name",
         "schema_version",
@@ -275,6 +331,15 @@ SCHEMAS = {
 }
 
 SCHEMA_V2_FIELDS = {
+    (
+        "benchmark_discovery",
+        2,
+    ): SCHEMAS["benchmark_discovery"]
+    | {
+        "most_source_corpus",
+        "execution_binding",
+        "execution_attestation",
+    },
     ("benchmark_inventory", 2): {
         "schema_name",
         "schema_version",
@@ -715,13 +780,26 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "amended_plan_commit",
             "authorized_code_head",
         )
+        planning_paths = (
+            "predecessor_pool_commitment_path",
+            "predecessor_freeze_a_binding_path",
+            "predecessor_freeze_a_attestation_path",
+            "source_corpus_commitment_path",
+        )
         if (
             value["campaign_id"] != "phase03-object-aware-v1"
             or value["status"] != "success"
+            or value["target_code_repository"] != "AIndoria/indoria-survey"
             or any(not HASH.fullmatch(value[key]) for key in hashes)
             or any(
                 not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
                 for key in commits
+            )
+            or any(
+                not isinstance(value[key], str)
+                or Path(value[key]).is_absolute()
+                or ".." in Path(value[key]).parts
+                for key in planning_paths
             )
             or value["membership_order_unchanged"] is not True
             or value["reason"] != "authorized_pre_discovery_execution_code_rebind"
@@ -746,6 +824,91 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             or value["repository_private"] is not True
         ):
             raise ValueError("Freeze A execution attestation is invalid")
+    elif name == "most_corpus_execution_binding":
+        _utc(value["created_at_utc"])
+        hashes = (
+            "predecessor_freeze_sha256",
+            "predecessor_pool_sha256",
+            "predecessor_pool_commitment_sha256",
+            "source_corpus_commitment_sha256",
+            "predecessor_freeze_a_binding_sha256",
+            "predecessor_freeze_a_attestation_sha256",
+            "scientific_pool_sha256",
+            "source_corpus_manifest_sha256",
+            "sbdb_info_sha256",
+            "sbdb_snapshot_sha256",
+            "historical_discovery_sha256",
+            "original_plan_sha256",
+            "amended_plan_sha256",
+            "original_config_sha256",
+        )
+        commits = (
+            "predecessor_pool_commitment_commit",
+            "predecessor_freeze_a_binding_commit",
+            "predecessor_freeze_a_attestation_commit",
+            "source_corpus_commitment_commit",
+            "original_plan_commit",
+            "amended_plan_commit",
+            "authorized_code_head",
+        )
+        ledger = value["cumulative_source_ledger"]
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "success"
+            or any(not HASH.fullmatch(value[key]) for key in hashes)
+            or any(
+                not isinstance(value[key], str) or not re.fullmatch(r"[0-9a-f]{40,64}", value[key])
+                for key in commits
+            )
+            or value["source_requests_unchanged"] is not True
+            or value["pool_membership_order_unchanged"] is not True
+            or value["reason"] != "authorized_pre_freeze_b_immutable_most_parser_correction"
+            or not isinstance(ledger, dict)
+            or set(ledger)
+            != {
+                "sbdb_requests",
+                "most_requests",
+                "total_logical_requests",
+                "attempts",
+                "response_bytes",
+                "active_seconds",
+                "ibe_requests_before_binding",
+                "horizons_requests_before_binding",
+                "archive_products_before_binding",
+            }
+            or ledger.get("sbdb_requests") != 2
+            or ledger.get("most_requests") != 128
+            or ledger.get("total_logical_requests") != 130
+            or ledger.get("attempts") != 130
+            or ledger.get("response_bytes") != 12263577
+            or ledger.get("ibe_requests_before_binding") != 0
+            or ledger.get("horizons_requests_before_binding") != 0
+            or ledger.get("archive_products_before_binding") != 0
+            or type(ledger.get("active_seconds")) not in (int, float)
+            or not math.isfinite(ledger["active_seconds"])
+            or ledger["active_seconds"] < 1639.807637793012
+        ):
+            raise ValueError("MOST corpus execution binding is invalid")
+        _artifact(value["corrected_discovery_artifact"])
+        if value["corrected_discovery_artifact"]["kind"] != "phase03_corrected_most_discovery":
+            raise ValueError("MOST corpus binding corrected artifact kind mismatch")
+    elif name == "most_corpus_execution_attestation":
+        _utc(value["created_at_utc"])
+        if (
+            value["campaign_id"] != "phase03-object-aware-v1"
+            or value["status"] != "verified_pushed"
+            or not HASH.fullmatch(value["binding_sha256"])
+            or not isinstance(value["binding_path"], str)
+            or not value["binding_path"].startswith("reports/evidence/phase03/")
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["binding_commit"])
+            or not re.fullmatch(r"[0-9a-f]{40,64}", value["code_head"])
+            or not HASH.fullmatch(value["plan_sha256"])
+            or value["remote_ref"] != "refs/heads/main"
+            or value["remote_head"] != value["binding_commit"]
+            or value["binding_commit_is_ancestor"] is not True
+            or value["repository_private"] is not True
+        ):
+            raise ValueError("MOST corpus execution attestation is invalid")
     elif name == "benchmark_discovery":
         _utc(value["created_at_utc"])
         if (
@@ -766,6 +929,15 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             raise ValueError("benchmark discovery record is malformed")
         _artifact(value["pool_freeze"])
         _artifact(value["pool_commitment"])
+        if value.get("schema_version") == 2:
+            for key in ("most_source_corpus", "execution_binding", "execution_attestation"):
+                _artifact(value[key])
+            if (
+                value["most_source_corpus"]["kind"] != "phase03_corrected_most_discovery"
+                or value["execution_binding"]["kind"] != "most_corpus_execution_binding"
+                or value["execution_attestation"]["kind"] != "most_corpus_execution_attestation"
+            ):
+                raise ValueError("discovery source-corpus provenance parents are invalid")
         _artifact(value["exposure_exclusion_list"])
         if (
             value["exposure_exclusion_list"]["kind"] != "phase03_exposure_exclusion_list"

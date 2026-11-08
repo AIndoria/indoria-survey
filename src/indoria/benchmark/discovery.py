@@ -168,23 +168,204 @@ def _rows_from_html(body: bytes) -> tuple[list[dict] | None, str | None]:
     return None, None
 
 
-def _parse_ipac_or_ascii(body: bytes) -> list[dict] | None:
+def _parse_ipac_or_ascii(body: bytes) -> list[dict] | dict | None:
     try:
         text = body.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise DiscoveryContractError("most_table_encoding_invalid") from error
     lines = [line.rstrip("\r\n") for line in text.splitlines()]
+    fixlen_lines = [line for line in lines if line.lstrip().casefold().startswith("\\fixlen")]
+    fixlen_match = (
+        re.fullmatch(r"\\fixlen\s*=\s*([TF])", fixlen_lines[0].strip(), re.IGNORECASE)
+        if fixlen_lines
+        else None
+    )
+    if len(fixlen_lines) > 1 or (fixlen_lines and fixlen_match is None):
+        raise DiscoveryContractError("most_ipac_fixlen_metadata_invalid")
+    fixed_marker = bool(fixlen_match and fixlen_match.group(1).upper() == "T")
+    null_lines = [line for line in lines if line.lstrip().casefold().startswith("\\null")]
+    null_match = (
+        re.fullmatch(r"\\null\s*=\s*\"?(.*?)\"?", null_lines[0].strip(), re.IGNORECASE)
+        if null_lines
+        else None
+    )
+    if len(null_lines) > 1 or (null_lines and null_match is None):
+        raise DiscoveryContractError("most_ipac_null_metadata_invalid")
+    null_value = null_match.group(1).strip().strip('"') if null_match else None
+    if null_value == "":
+        raise DiscoveryContractError("most_ipac_null_metadata_invalid")
     # MOST Brief may return an IPAC-style table. Pipe-delimited column headers
-    # are authoritative; type/unit rows and separator rows are not data.
+    # are authoritative. In fixlen mode they also define exact byte/character
+    # slices for following non-pipe records.
     pipe_lines = [line for line in lines if line.lstrip().startswith("|")]
+    if fixed_marker and not pipe_lines:
+        raise DiscoveryContractError("most_ipac_fixed_header_missing")
     for index, line in enumerate(pipe_lines):
         columns = _table_columns([part.strip() for part in line.strip().strip("|").split("|")])
+        if len(set(columns)) != len(columns) or any(not column for column in columns):
+            raise DiscoveryContractError("most_ipac_column_names_invalid")
         if not {"field", "ccdid", "qid", "filtercode"}.issubset(columns):
             continue
         if not (set(columns) & {"pid", "filefracday"}):
             continue
         if not (set(columns) & {"obsjd", "mjd_obs", "obsdate"}):
             continue
+        if fixed_marker:
+            header_line = line
+            boundaries = [i for i, char in enumerate(header_line) if char == "|"]
+            if (
+                len(boundaries) != len(columns) + 1
+                or boundaries[0] != len(header_line) - len(header_line.lstrip())
+                or boundaries[-1] != len(header_line.rstrip()) - 1
+            ):
+                raise DiscoveryContractError("most_ipac_fixed_header_boundaries_invalid")
+            if any(ord(character) > 127 for character in header_line):
+                raise DiscoveryContractError("most_ipac_fixed_width_non_ascii_header")
+            fixed_boundaries = tuple(boundaries)
+            fixed_width = len(header_line)
+
+            def slices(
+                record: str,
+                error_code: str,
+                *,
+                delimiter: str = "space",
+                record_width: int = fixed_width,
+                positions: tuple[int, ...] = fixed_boundaries,
+            ) -> list[str]:
+                if len(record) != record_width:
+                    raise DiscoveryContractError(error_code)
+                if not record.isascii():
+                    raise DiscoveryContractError("most_ipac_fixed_width_non_ascii")
+                expected = "|" if delimiter == "pipe" else " "
+                if any(record[position] != expected for position in positions):
+                    raise DiscoveryContractError(error_code)
+                return [record[a + 1 : b].strip() for a, b in itertools.pairwise(positions)]
+
+            all_lines = [line.rstrip("\r\n") for line in text.splitlines()]
+            actual_header = next(
+                i for i, candidate in enumerate(all_lines) if candidate == header_line
+            )
+            cursor = actual_header + 1
+            if cursor >= len(all_lines) or not all_lines[cursor].lstrip().startswith("|"):
+                raise DiscoveryContractError("most_ipac_fixed_type_row_missing")
+            type_line = all_lines[cursor]
+            if [i for i, char in enumerate(type_line) if char == "|"] != boundaries:
+                raise DiscoveryContractError("most_ipac_fixed_metadata_boundaries_mismatch")
+            types = [
+                value.casefold()
+                for value in slices(
+                    type_line, "most_ipac_fixed_type_row_width_mismatch", delimiter="pipe"
+                )
+            ]
+            allowed_types = {
+                "int",
+                "integer",
+                "long",
+                "short",
+                "byte",
+                "double",
+                "float",
+                "real",
+                "char",
+                "string",
+                "date",
+                "boolean",
+            }
+            if any(value.casefold() not in allowed_types for value in types):
+                raise DiscoveryContractError("most_ipac_fixed_type_invalid")
+            type_by_column = dict(zip(columns, types, strict=True))
+            if any(
+                type_by_column.get(name) not in {"int", "integer", "long", "short", "byte"}
+                for name in ("field", "ccdid", "qid")
+            ):
+                raise DiscoveryContractError("most_ipac_fixed_identity_type_invalid")
+            if type_by_column.get("filtercode") not in {"char", "string"}:
+                raise DiscoveryContractError("most_ipac_fixed_filter_type_invalid")
+            if "pid" in type_by_column and type_by_column["pid"] not in {"int", "integer", "long"}:
+                raise DiscoveryContractError("most_ipac_fixed_pid_type_invalid")
+            if "filefracday" in type_by_column and type_by_column["filefracday"] not in {
+                "int",
+                "integer",
+                "long",
+                "char",
+                "string",
+            }:
+                raise DiscoveryContractError("most_ipac_fixed_filefracday_type_invalid")
+            time_columns = [
+                name for name in ("obsjd", "mjd_obs", "obsdate") if name in type_by_column
+            ]
+            if not time_columns or any(
+                type_by_column[name]
+                not in (
+                    {"double", "float", "real"} if name != "obsdate" else {"char", "string", "date"}
+                )
+                for name in time_columns
+            ):
+                raise DiscoveryContractError("most_ipac_fixed_time_type_invalid")
+            metadata = {
+                "columns": columns,
+                "types": types,
+                "units": None,
+                "null_value": null_value,
+                "fixed_width": True,
+            }
+            cursor += 1
+            if cursor < len(all_lines) and all_lines[cursor].lstrip().startswith("|"):
+                unit_line = all_lines[cursor]
+                if [i for i, char in enumerate(unit_line) if char == "|"] != boundaries:
+                    raise DiscoveryContractError("most_ipac_fixed_metadata_boundaries_mismatch")
+                metadata["units"] = slices(
+                    unit_line, "most_ipac_fixed_unit_row_width_mismatch", delimiter="pipe"
+                )
+                cursor += 1
+            result = []
+            data_started = False
+            for record in all_lines[cursor:]:
+                if not record.strip() or record.lstrip().startswith(("\\", "#")):
+                    if data_started and record.lstrip().startswith(("|", "\\")):
+                        raise DiscoveryContractError("most_ipac_fixed_metadata_after_data")
+                    continue
+                if record.lstrip().startswith("|"):
+                    raise DiscoveryContractError("most_ipac_fixed_unexpected_pipe_row")
+                values = slices(record, "most_ipac_fixed_data_row_width_mismatch")
+                if all(value == "" for value in values):
+                    raise DiscoveryContractError("most_ipac_fixed_blank_data_record")
+                row = {}
+                for name, kind, value in zip(columns, types, values, strict=True):
+                    if null_value is not None and value == null_value:
+                        value = ""
+                    if value:
+                        try:
+                            if kind in {"int", "integer", "long", "short", "byte"}:
+                                int(value)
+                            elif kind in {"double", "float", "real"}:
+                                number = float(value)
+                                if not math.isfinite(number):
+                                    raise ValueError
+                            elif kind == "boolean" and value.casefold() not in {
+                                "t",
+                                "f",
+                                "true",
+                                "false",
+                                "1",
+                                "0",
+                            }:
+                                raise ValueError
+                        except ValueError as error:
+                            raise DiscoveryContractError(
+                                "most_ipac_fixed_value_type_invalid"
+                            ) from error
+                    row[name] = value
+                result.append(row)
+                data_started = True
+            return {"rows": result, "metadata": metadata}
+
+        actual_header = next(i for i, candidate in enumerate(lines) if candidate == line)
+        if any(
+            row.strip() and not row.lstrip().startswith(("|", "#", "\\"))
+            for row in lines[actual_header + 1 :]
+        ):
+            raise DiscoveryContractError("most_ipac_unmarked_fixed_width_rows")
         result = []
         for row_line in pipe_lines[index + 1 :]:
             parts = [part.strip() for part in row_line.strip().strip("|").split("|")]
@@ -199,7 +380,16 @@ def _parse_ipac_or_ascii(body: bytes) -> list[dict] | None:
             if len(parts) != len(columns):
                 raise DiscoveryContractError("most_ipac_table_row_fields_mismatch")
             result.append(dict(zip(columns, parts, strict=True)))
-        return result
+        return {
+            "rows": result,
+            "metadata": {
+                "columns": columns,
+                "types": None,
+                "units": None,
+                "null_value": null_value,
+                "fixed_width": False,
+            },
+        }
     nonempty = [
         line.strip() for line in lines if line.strip() and not line.lstrip().startswith(("#", "\\"))
     ]
@@ -384,13 +574,23 @@ def parse_most_response(body: bytes, *, max_rows: int = 100000) -> dict:
                 "metadata_table_url": auxiliary_url,
             }
         raise DiscoveryContractError("most_html_has_no_complete_metadata_table")
-    rows = _parse_ipac_or_ascii(body)
-    if rows is None:
+    parsed_table = _parse_ipac_or_ascii(body)
+    if parsed_table is None:
         raise DiscoveryContractError("most_response_is_not_a_recognized_complete_table")
+    if isinstance(parsed_table, dict):
+        rows = parsed_table["rows"]
+        column_metadata = parsed_table["metadata"]
+    else:
+        rows = parsed_table
+        column_metadata = None
     if len(rows) >= max_rows:
         raise DiscoveryContractError("most_row_limit_or_overflow")
     normalized = normalize_most_rows(rows)
-    return {"status": "complete_nonempty" if normalized else "complete_empty", "rows": normalized}
+    return {
+        "status": "complete_nonempty" if normalized else "complete_empty",
+        "rows": normalized,
+        "column_metadata": column_metadata,
+    }
 
 
 def most_params(number: int, block: tuple[datetime, datetime]) -> list[tuple[str, str]]:
@@ -511,6 +711,111 @@ def _round_robin_object_groups(
     return result
 
 
+def _corrected_corpus_inputs(
+    pool_objects: list[dict], corpus: dict
+) -> tuple[list[dict], list[dict]]:
+    """Rebuild the deterministic object/block inputs from a sealed offline parse."""
+    requests = corpus.get("requests")
+    if not isinstance(requests, list) or len(requests) != len(pool_objects) * len(DATE_BLOCKS):
+        raise DiscoveryContractError("corrected_most_corpus_request_count_invalid")
+    object_by_rank = {rank: item for rank, item in enumerate(pool_objects)}
+    block_by_identity = {
+        (
+            block[0].isoformat().replace("+00:00", "Z"),
+            block[1].isoformat().replace("+00:00", "Z"),
+        ): (index, block)
+        for index, block in enumerate(DATE_BLOCKS)
+    }
+    block_rows: list[dict] = []
+    statuses = []
+    for entry in requests:
+        object_index = entry["pool_rank"]
+        obj = object_by_rank.get(object_index)
+        block_identity = tuple(entry["date_block"])
+        block_info = block_by_identity.get(block_identity)
+        if (
+            obj is None
+            or obj["number"] != entry["object_number"]
+            or block_info is None
+            or entry["ordinal"] != len(statuses) + 1
+        ):
+            raise DiscoveryContractError("corrected_most_corpus_pool_or_order_mismatch")
+        expected_object_index = (entry["ordinal"] - 1) // len(DATE_BLOCKS)
+        expected_block_index = (entry["ordinal"] - 1) % len(DATE_BLOCKS)
+        if object_index != expected_object_index:
+            raise DiscoveryContractError("corrected_most_corpus_object_order_mismatch")
+        block_index, (start, end) = block_info
+        if block_index != expected_block_index:
+            raise DiscoveryContractError("corrected_most_corpus_block_order_mismatch")
+        status = entry["status"]
+        request_parent = {
+            "source_corpus_manifest_sha256": corpus["source_corpus_manifest_sha256"],
+            "ordinal": entry["ordinal"],
+            "request_sha256": entry["request_sha256"],
+            "http_status": entry["http_status"],
+            "response_sha256": entry["response_sha256"],
+            "response_size_bytes": entry["response_size_bytes"],
+            "attempt_count": 1,
+        }
+        if status == "unavailable_ambiguous_400":
+            if (
+                entry["object_number"] != 2015
+                or entry["rows"] is not None
+                or entry["http_status"] != 400
+            ):
+                raise DiscoveryContractError("corrected_most_ambiguous_entry_invalid")
+            request_parent["interpretation"] = (
+                "frozen_numeric_asteroid_target_ambiguity_unavailable"
+            )
+            statuses.append(
+                {
+                    "object_number": obj["number"],
+                    "pool_order": object_index,
+                    "block_index": block_index,
+                    "date_block": list(block_identity),
+                    "status": status,
+                    "raw_result_count": None,
+                    "in_half_open_year_count": None,
+                    "request": request_parent,
+                }
+            )
+            continue
+        if (
+            status not in {"complete_nonempty", "complete_empty"}
+            or entry["http_status"] != 200
+            or not isinstance(entry["rows"], list)
+        ):
+            raise DiscoveryContractError("corrected_most_corpus_complete_status_invalid")
+        accepted = []
+        for hit in entry["rows"]:
+            hit_time = datetime.fromisoformat(hit["hit_time_utc"])
+            if start <= hit_time < end:
+                accepted.append(hit)
+        block_rows.extend(
+            {
+                "object_number": obj["number"],
+                "pool_order": object_index,
+                "block_index": block_index,
+                **hit,
+            }
+            for hit in accepted
+        )
+        statuses.append(
+            {
+                "object_number": obj["number"],
+                "pool_order": object_index,
+                "block_index": block_index,
+                "date_block": list(block_identity),
+                "status": status,
+                "raw_result_count": len(entry["rows"]),
+                "in_half_open_year_count": len(accepted),
+                "column_metadata": entry["column_metadata"],
+                "request": request_parent,
+            }
+        )
+    return block_rows, statuses
+
+
 def run_object_discovery(
     root: Path,
     config: BenchmarkConfig,
@@ -519,9 +824,16 @@ def run_object_discovery(
     *,
     execution_binding_path: Path | None = None,
     execution_binding_commitment_path: Path | None = None,
+    most_corpus_path: Path | None = None,
+    corpus_execution_binding_path: Path | None = None,
+    corpus_execution_attestation_path: Path | None = None,
     transport=None,
 ) -> dict:
-    """Complete bounded MOST/IBE discovery and persist the ordered proposal inventory."""
+    """Complete bounded MOST/IBE discovery and persist the ordered proposal inventory.
+
+    A supplied corrected MOST corpus is an offline source parent. In that mode
+    no MOST request is issued; only the already-authorized IBE stage runs.
+    """
     root = root.resolve()
     if config.curation_mode != "object_aware_v1":
         raise DiscoveryContractError("discovery_requires_object_aware_config")
@@ -577,6 +889,8 @@ def run_object_discovery(
     from indoria.experiments.provenance import source_identity
 
     source = source_identity(root)
+    old_execution_binding = None
+    old_execution_attestation = None
     if execution_binding_path is None or execution_binding_commitment_path is None:
         if source["git_dirty"] is not False or source["git_head"] != freeze["code_head"]:
             raise DiscoveryContractError("object_discovery_requires_pool_freeze_code_revision")
@@ -594,7 +908,7 @@ def run_object_discovery(
         proof_path = root / binding["equivalence_proof_artifact"]["path"]
         if (
             source["git_dirty"] is not False
-            or source["git_head"] != binding["authorized_code_head"]
+            or (most_corpus_path is None and source["git_head"] != binding["authorized_code_head"])
             or binding["predecessor_freeze_sha256"] != sha256_file(freeze_path)[0]
             or binding["predecessor_pool_sha256"] != freeze["pool_record_sha256"]
             or binding["predecessor_commitment_sha256"] != sha256_file(commitment_path)[0]
@@ -603,18 +917,85 @@ def run_object_discovery(
             or sha256_file(proof_path)[0] != binding["equivalence_proof_sha256"]
             or binding_commit["binding_sha256"] != sha256_file(binding_path)[0]
             or binding_commit["binding_path"] != binding_path.relative_to(root).as_posix()
-            or binding_commit["code_head"] != source["git_head"]
+            or binding_commit["code_head"] != binding["authorized_code_head"]
             or binding_commit["plan_sha256"] != binding["amended_plan_sha256"]
         ):
             raise DiscoveryContractError("freeze_a_execution_binding_verification_failed")
+        old_execution_binding = binding
+        old_execution_attestation = binding_commit
+    source_corpus_artifact = None
+    corpus_binding_artifact = None
+    corpus_attestation_artifact = None
+    corrected_corpus = None
+    if most_corpus_path is not None:
+        if (
+            corpus_execution_binding_path is None
+            or corpus_execution_attestation_path is None
+            or old_execution_binding is None
+            or old_execution_attestation is None
+        ):
+            raise DiscoveryContractError("most_corpus_requires_successor_and_predecessor_bindings")
+        from indoria.benchmark.corpus_binding import verify_most_corpus_binding
+
+        most_corpus_path = most_corpus_path.resolve(strict=True)
+        most_corpus_path.relative_to(root)
+        corpus_binding_path = corpus_execution_binding_path.resolve(strict=True)
+        corpus_attestation_path = corpus_execution_attestation_path.resolve(strict=True)
+        corpus_binding, _corpus_attestation, corrected_corpus = verify_most_corpus_binding(
+            root,
+            corpus_binding_path,
+            corpus_attestation_path,
+            config_sha256=config.sha256,
+            code_head=source["git_head"],
+        )
+        if (
+            corpus_binding["predecessor_freeze_sha256"] != freeze_digest
+            or corpus_binding["predecessor_pool_sha256"] != freeze["pool_record_sha256"]
+            or corpus_binding["predecessor_freeze_a_binding_sha256"]
+            != sha256_file(execution_binding_path.resolve(strict=True))[0]
+            or corpus_binding["predecessor_freeze_a_attestation_sha256"]
+            != sha256_file(execution_binding_commitment_path.resolve(strict=True))[0]
+            or corpus_binding["source_corpus_commitment_sha256"]
+            != corrected_corpus["source_corpus_file_sha256"]
+            or corpus_binding["source_corpus_manifest_sha256"]
+            != corrected_corpus["source_corpus_manifest_sha256"]
+            or sha256_file(most_corpus_path)[0]
+            != corpus_binding["corrected_discovery_artifact"]["sha256"]
+        ):
+            raise DiscoveryContractError("most_corpus_successor_lineage_mismatch")
+        source_corpus_artifact = {
+            "path": most_corpus_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(most_corpus_path)[0],
+            "size_bytes": most_corpus_path.stat().st_size,
+            "kind": "phase03_corrected_most_discovery",
+            "media_type": "application/json",
+        }
+        corpus_binding_artifact = {
+            "path": corpus_binding_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(corpus_binding_path)[0],
+            "size_bytes": corpus_binding_path.stat().st_size,
+            "kind": "most_corpus_execution_binding",
+            "media_type": "application/json",
+        }
+        corpus_attestation_artifact = {
+            "path": corpus_attestation_path.relative_to(root).as_posix(),
+            "sha256": sha256_file(corpus_attestation_path)[0],
+            "size_bytes": corpus_attestation_path.stat().st_size,
+            "kind": "most_corpus_execution_attestation",
+            "media_type": "application/json",
+        }
     budget = CampaignBudget(root, config)
     client = DiscoveryClient(root, config, transport=transport, budget=budget)
     block_rows: list[dict] = []
     object_block_statuses = []
     service_contract_blocker = None
+    if corrected_corpus is not None:
+        block_rows, object_block_statuses = _corrected_corpus_inputs(
+            pool["objects"], corrected_corpus
+        )
     try:
         # Object-major, hash-pool order; each object searches the two fixed blocks.
-        for object_index, obj in enumerate(pool["objects"]):
+        for object_index, obj in () if corrected_corpus is not None else enumerate(pool["objects"]):
             for block_index, block in enumerate(DATE_BLOCKS):
                 if service_contract_blocker is not None:
                     object_block_statuses.append(
@@ -678,6 +1059,7 @@ def run_object_discovery(
                             "status": parsed["status"],
                             "raw_result_count": len(parsed["rows"]),
                             "in_half_open_year_count": len(accepted),
+                            "column_metadata": parsed.get("column_metadata"),
                             "request": evidence,
                         }
                     )
@@ -1041,7 +1423,7 @@ def run_object_discovery(
                 item["proposal_status"] = item["status"]
             proposal_queue[index] = item
         scheduled_most_complete = len(object_block_statuses) == len(pool["objects"]) * 2 and all(
-            item["status"] in {"complete_empty", "complete_nonempty"}
+            item["status"] in {"complete_empty", "complete_nonempty", "unavailable_ambiguous_400"}
             for item in object_block_statuses
         )
         scheduled_groups = min(len(unique_physical_groups), max_groups)
@@ -1061,13 +1443,22 @@ def run_object_discovery(
         record = seal_record(
             {
                 "schema_name": "benchmark_discovery",
-                "schema_version": 1,
+                "schema_version": 2 if corrected_corpus is not None else 1,
                 "campaign_id": "phase03-object-aware-v1",
                 "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 "plan_sha256": config.raw["plan"]["sha256"],
                 "status": "success" if inventory_complete else "incomplete",
                 "pool_freeze": pool_artifact,
                 "pool_commitment": commitment_artifact,
+                **(
+                    {
+                        "most_source_corpus": source_corpus_artifact,
+                        "execution_binding": corpus_binding_artifact,
+                        "execution_attestation": corpus_attestation_artifact,
+                    }
+                    if corrected_corpus is not None
+                    else {}
+                ),
                 "exposure_exclusion_list": exclusion_artifact,
                 "exposure_exclusion_identity_count": len(excluded_exposures),
                 "exposure_exclusion_identity_set_sha256": config.raw["exposure_exclusions"][
@@ -1135,7 +1526,11 @@ def run_object_discovery(
         )
         directory = root / "data/derived/phase03-object-aware-v1/discovery"
         directory.mkdir(parents=True, exist_ok=True)
-        output_path = directory / "benchmark-discovery.json"
+        output_path = directory / (
+            "benchmark-discovery-corrected.json"
+            if corrected_corpus is not None
+            else "benchmark-discovery.json"
+        )
         if output_path.exists():
             raise DiscoveryContractError("object_discovery_record_already_exists")
         atomic_json(output_path, record)

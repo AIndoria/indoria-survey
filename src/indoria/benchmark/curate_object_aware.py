@@ -426,6 +426,32 @@ def curate_object_aware(
         raise ObjectAwareCurationError("object_aware_discovery_is_not_complete")
     for descriptor in (discovery["pool_freeze"], discovery["pool_commitment"]):
         verify_artifact(root, descriptor)
+    if discovery.get("schema_version") == 2:
+        from indoria.benchmark.corpus_binding import verify_most_corpus_binding
+
+        for descriptor in (
+            discovery["most_source_corpus"],
+            discovery["execution_binding"],
+            discovery["execution_attestation"],
+        ):
+            verify_artifact(root, descriptor)
+        binding, attestation, corrected_source = verify_most_corpus_binding(
+            root,
+            root / discovery["execution_binding"]["path"],
+            root / discovery["execution_attestation"]["path"],
+            config_sha256=config.sha256,
+            code_head=discovery["code_head"],
+        )
+        if (
+            discovery["most_source_corpus"]["sha256"]
+            != binding["corrected_discovery_artifact"]["sha256"]
+            or discovery["most_source_corpus"]["sha256"]
+            != sha256_file(root / discovery["most_source_corpus"]["path"])[0]
+            or corrected_source["source_corpus_commitment_sha256"]
+            != binding["source_corpus_commitment_sha256"]
+            or attestation["binding_sha256"] != discovery["execution_binding"]["sha256"]
+        ):
+            raise ObjectAwareCurationError("most_corpus_discovery_binding_parent_mismatch")
     pool_freeze_path = root / discovery["pool_freeze"]["path"]
     pool_freeze = validate_record(
         json.loads(pool_freeze_path.read_text("utf-8")), "object_pool_freeze"
@@ -437,7 +463,10 @@ def curate_object_aware(
     excluded_exposures, exclusion_artifact = load_exposure_exclusions(root, config)
     if (
         not pool_freeze["minimums_met"]
-        or discovery["code_head"] != pool_freeze["code_head"]
+        or (
+            discovery.get("schema_version") == 1
+            and discovery["code_head"] != pool_freeze["code_head"]
+        )
         or discovery["pool_freeze"]["sha256"] != sha256_file(pool_freeze_path)[0]
         or pool_commitment["freeze_kind"] != "object_pool_freeze"
         or pool_commitment["freeze_sha256"] != sha256_file(pool_freeze_path)[0]

@@ -168,6 +168,17 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
                 if args.execution_binding_commitment
                 else None
             ),
+            most_corpus_path=(_root_path(root, args.most_corpus) if args.most_corpus else None),
+            corpus_execution_binding_path=(
+                _root_path(root, args.corpus_execution_binding)
+                if args.corpus_execution_binding
+                else None
+            ),
+            corpus_execution_attestation_path=(
+                _root_path(root, args.corpus_execution_attestation)
+                if args.corpus_execution_attestation
+                else None
+            ),
             transport=truth_transport,
         )
     if args.benchmark_command == "retained-diagnostic":
