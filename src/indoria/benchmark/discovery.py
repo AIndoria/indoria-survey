@@ -74,6 +74,33 @@ class DiscoveryContractError(ValueError):
     """An upstream response is not complete or does not preserve source identity."""
 
 
+def _ibe_archive_request_evidence(evidence: dict, params: list[tuple[str, str]]) -> dict:
+    """Adapt DiscoveryClient evidence to the Phase 00 artifact provenance contract."""
+    attempts = evidence.get("attempts")
+    if (
+        evidence.get("service") != "ibe"
+        or evidence.get("response_status") != 200
+        or not isinstance(attempts, list)
+        or not attempts
+        or not isinstance(attempts[-1], dict)
+        or attempts[-1].get("status") != 200
+        or not isinstance(attempts[-1].get("url"), str)
+    ):
+        raise DiscoveryContractError("ibe_request_evidence_incomplete")
+    return {
+        "request_url": evidence.get("request_url"),
+        "canonical_params": dict(params),
+        "request_key": evidence.get("request_key"),
+        "cache_hit": evidence.get("cache_hit"),
+        "source_service": "irsa_ztf",
+        "url": attempts[-1]["url"],
+        "status": evidence["response_status"],
+        "response_headers": evidence.get("response_headers"),
+        "retrieved_at_utc": evidence.get("retrieved_at_utc"),
+        "attempts": attempts,
+    }
+
+
 def _canonical_column(value: str) -> str:
     key = "_".join(value.strip().strip("|").lower().replace("-", " ").split())
     return ALIASES.get(key, key)
@@ -1196,7 +1223,7 @@ def run_object_discovery(
                     request_url=IBE_SEARCH_URL,
                     request_params=dict(params),
                     retrieved_at_utc=evidence["retrieved_at_utc"],
-                    request_evidence=evidence,
+                    request_evidence=_ibe_archive_request_evidence(evidence, params),
                 )
                 all_rows.extend(rows)
                 rows_by_pid: dict[tuple, list] = defaultdict(list)

@@ -13,6 +13,7 @@ from indoria.benchmark.discovery import (
     DATE_BLOCKS,
     DiscoveryContractError,
     _corrected_corpus_inputs,
+    _ibe_archive_request_evidence,
     ibe_group_params,
     most_params,
     parse_most_response,
@@ -30,6 +31,35 @@ PROJECT = Path(__file__).resolve().parents[2]
 
 def _config():
     return load_config(PROJECT / "configs/phase03/object-aware.toml", PROJECT)
+
+
+def test_ibe_request_evidence_is_adapted_to_archive_artifact_contract():
+    params = ibe_group_params((571, 11, 4, "zg", "2018-06-21"))
+    evidence = {
+        "service": "ibe",
+        "request_url": "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci",
+        "request_key": "a" * 64,
+        "request_params": [list(pair) for pair in params],
+        "cache_hit": True,
+        "response_status": 200,
+        "response_headers": {"content-type": "text/csv"},
+        "retrieved_at_utc": "2026-11-08T04:58:40Z",
+        "attempts": [
+            {
+                "attempt": 1,
+                "status": 200,
+                "url": "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci?ct=csv",
+            }
+        ],
+    }
+    adapted = _ibe_archive_request_evidence(evidence, params)
+    assert adapted["source_service"] == "irsa_ztf"
+    assert adapted["canonical_params"] == dict(params)
+    assert adapted["request_key"] == "a" * 64
+    assert adapted["url"] == evidence["attempts"][-1]["url"]
+    assert adapted["status"] == 200
+    with pytest.raises(DiscoveryContractError, match="ibe_request_evidence_incomplete"):
+        _ibe_archive_request_evidence({**evidence, "response_status": None}, params)
 
 
 def _most_csv(rows):
