@@ -118,8 +118,8 @@ def _validate_r4_corpus(root: Path, corpus_path: Path, budget: dict) -> tuple[di
         or sha256_file(path)[0] != ATTEMPT_R4_FILE_SHA256
         or envelope.get("canonical_manifest_sha256") != ATTEMPT_R4_MANIFEST_SHA256
         or canonical_sha256(manifest) != ATTEMPT_R4_MANIFEST_SHA256
-        or manifest.get("schema_name") != "phase03_pre_freeze_curation_attempt_corpus"
-        or manifest.get("schema_version") != 1
+        or manifest.get("schema_name") != "phase03_pre_freeze_curation_attempt_source_corpus"
+        or manifest.get("schema_version") != 3
         or manifest.get("status")
         != "sealed_before_class_a_phase02_artifact_evidence_projection_correction"
         or manifest.get("campaign_id") != "phase03-object-aware-v1"
