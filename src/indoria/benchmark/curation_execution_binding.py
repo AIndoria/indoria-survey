@@ -947,11 +947,18 @@ def create_curation_execution_binding_v5(
     pool = validate_record(
         json.loads((root / POOL_RECORD_PATH).read_text("utf-8")), "benchmark_object_pool"
     )
+    pool_science = {
+        "objects": pool["objects"],
+        "population": pool["sampling"]["population"],
+    }
     if (
         len(pool["objects"]) != 64
         or pool_freeze["selected_object_count"] != 64
         or pool_freeze["selected_neo_count"] != 28
-        or pool_freeze["scientific_pool_sha256"] != POOL_SCIENTIFIC_SHA256
+        or pool_freeze["pool_record_sha256"]
+        != "2ce7bc059ec7ed1b1cc0c658a329d0a882069cc11a361a12bf65000af512d785"
+        or sum(item["neo"] == "Y" for item in pool["objects"]) != 28
+        or canonical_sha256(pool_science) != POOL_SCIENTIFIC_SHA256
     ):
         raise DiscoveryContractError("curation_binding_pool_identity_mismatch")
 
