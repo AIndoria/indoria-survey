@@ -417,7 +417,7 @@ def validate_ibe_tranche2_attestation(binding: dict, attestation: dict) -> dict:
         or attestation["remote_ref"] != "refs/heads/main"
         or attestation["remote_head"] != attestation["binding_commit"]
         or not isinstance(attestation["binding_commit"], str)
-        or not HASH_RE.fullmatch(attestation["binding_commit"])
+        or not re.fullmatch(r"[0-9a-f]{40,64}", attestation["binding_commit"])
         or attestation["binding_commit_is_ancestor"] is not True
         or attestation["repository_private"] is not True
     ):

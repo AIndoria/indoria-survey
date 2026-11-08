@@ -18,6 +18,7 @@ from indoria.benchmark.ibe_tranche2 import (
     PLAN_SHA256,
     START_INDEX,
     TOTAL_IBE_CAP,
+    validate_ibe_tranche2_attestation,
     validate_ibe_tranche2_binding,
 )
 from indoria.benchmark.schemas import canonical_sha256, seal_record, validate_record
@@ -191,6 +192,30 @@ def test_binding_validates_every_parent_and_rejects_unknown_ledger_fields():
     changed = _seal_local(changed)
     with pytest.raises(DiscoveryContractError, match="resource_baseline_invalid"):
         validate_ibe_tranche2_binding(changed)
+
+
+def test_push_attestation_accepts_a_git_commit_sha_and_binds_its_parents():
+    binding = _binding()
+    commit = "c" * 40
+    attestation = _seal_local(
+        {
+            "schema_name": "phase03_ibe_tranche2_execution_attestation",
+            "schema_version": 1,
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "campaign_id": "phase03-object-aware-v1",
+            "status": "verified_pushed",
+            "binding_sha256": "b" * 64,
+            "binding_path": "reports/evidence/phase03/ibe-tranche2-execution-binding.json",
+            "binding_commit": commit,
+            "code_head": binding["authorized_code_head"],
+            "plan_sha256": PLAN_SHA256,
+            "remote_ref": "refs/heads/main",
+            "remote_head": commit,
+            "binding_commit_is_ancestor": True,
+            "repository_private": True,
+        }
+    )
+    assert validate_ibe_tranche2_attestation(binding, attestation) is attestation
 
 
 def test_cumulative_discovery_schema_enforces_the_fixed_queue_indices():
