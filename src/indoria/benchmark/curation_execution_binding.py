@@ -359,7 +359,7 @@ def create_curation_execution_binding(
         len(pool["objects"]) != 64
         or freeze["selected_object_count"] != 64
         or freeze["selected_neo_count"] != 28
-        or discovery["plan_sha256"] != AMENDED_PLAN_SHA256
+        or discovery["plan_sha256"] != ORIGINAL_PLAN_SHA256
         or discovery["config_sha256"] != config.sha256
         or discovery["pool_freeze"]["sha256"] != sha256_file(root / POOL_FREEZE_PATH)[0]
         or POOL_SCIENTIFIC_SHA256
@@ -528,7 +528,7 @@ def verify_discovery_execution_binding_v4(
         or discovery.get("status") != "success"
         or discovery.get("inventory_complete") is not True
         or discovery.get("config_sha256") != config_sha256
-        or discovery.get("plan_sha256") != AMENDED_PLAN_SHA256
+        or discovery.get("plan_sha256") != ORIGINAL_PLAN_SHA256
         or binding["discovery_code_head"] != discovery["code_head"]
         or binding["corrected_discovery_artifact"]["path"]
         != discovery_path.relative_to(root).as_posix()
