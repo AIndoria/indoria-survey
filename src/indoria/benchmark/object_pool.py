@@ -218,14 +218,26 @@ def parse_sbdb_field_response(body: bytes) -> dict:
 
     visit(info["field"])
     missing = sorted(set(SBDB_FIELDS) - set(found))
-    if missing:
+    # The SBDB `info=field` response currently omits `kind`, although the
+    # official field table defines it and the exact query response returns it.
+    # Keep that source discrepancy explicit instead of inventing a descriptor.
+    if missing not in ([], ["kind"]):
         raise ObjectPoolError("sbdb_required_fields_missing:" + ",".join(missing))
-    # These fields are unitless identifiers/flags or magnitude/orbit codes.
-    if any(found[name] not in (None, "") for name in SBDB_FIELDS):
+    expected_units = {
+        "spkid": None,
+        "pdes": None,
+        "kind": None,
+        "neo": "Y/N",
+        "H": None,
+        "condition_code": None,
+        "class": None,
+    }
+    if any(found[name] != expected_units[name] for name in expected_units if name in found):
         raise ObjectPoolError("sbdb_unexpected_required_field_units")
     return {
         "signature": value["signature"],
-        "fields": {name: found[name] for name in SBDB_FIELDS},
+        "fields": {name: found[name] for name in SBDB_FIELDS if name in found},
+        "documented_fields_missing_from_info": missing,
     }
 
 
@@ -293,8 +305,18 @@ def parse_sbdb_snapshot(body: bytes, *, max_rows: int) -> dict:
             raise ObjectPoolError("sbdb_snapshot_row_invalid")
         item = dict(zip(SBDB_FIELDS, row, strict=True))
         spkid = item["spkid"]
-        if not isinstance(spkid, str) or not spkid.strip() or spkid != spkid.strip():
+        if type(spkid) is int and spkid > 0:
+            spkid = str(spkid)
+        elif (
+            isinstance(spkid, str)
+            and spkid.isdecimal()
+            and str(int(spkid)) == spkid
+            and int(spkid) > 0
+        ):
+            pass
+        else:
             raise ObjectPoolError("sbdb_snapshot_spkid_invalid")
+        item["spkid"] = spkid
         prior = by_spkid.get(spkid)
         if prior is not None:
             if prior != item:
@@ -472,6 +494,7 @@ def build_pool_records(
                 "field_artifact": fields_artifact,
                 "snapshot_artifact": data_artifact,
                 "field_names_and_units": info["fields"],
+                "field_documentation_gaps": info["documented_fields_missing_from_info"],
                 "snapshot_sha256": data_artifact["sha256"],
             },
             "sampling": {

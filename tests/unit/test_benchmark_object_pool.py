@@ -25,20 +25,26 @@ def _row(number, magnitude, *, neo="Y", spkid=None):
     return [str(spkid or number + 10000), str(number), "an", neo, magnitude, "0", "MBA"]
 
 
-def test_sbdb_fields_require_exact_unitless_field_contract():
+def test_sbdb_fields_require_documented_units_and_record_kind_info_gap():
     body = {
         "signature": _sig(),
         "info": {
             "field": {
                 "object": {
                     "field_label": "Object Fields",
-                    "list": [{"name": name, "units": None} for name in SBDB_FIELDS],
+                    "list": [
+                        {"name": name, "units": "Y/N" if name == "neo" else None}
+                        for name in SBDB_FIELDS
+                        if name != "kind"
+                    ],
                 }
             }
         },
     }
     parsed = parse_sbdb_field_response(json.dumps(body).encode())
-    assert set(parsed["fields"]) == set(SBDB_FIELDS)
+    assert set(parsed["fields"]) == set(SBDB_FIELDS) - {"kind"}
+    assert parsed["fields"]["neo"] == "Y/N"
+    assert parsed["documented_fields_missing_from_info"] == ["kind"]
 
     body["info"]["field"]["object"]["list"][0]["units"] = "km"
     with pytest.raises(ObjectPoolError, match="unexpected_required_field_units"):
@@ -64,6 +70,21 @@ def test_sbdb_snapshot_rejects_truncation_duplicates_and_field_drift():
 
     payload["fields"] = list(reversed(SBDB_FIELDS))
     with pytest.raises(ObjectPoolError, match="fields_drift"):
+        parse_sbdb_snapshot(json.dumps(payload).encode(), max_rows=10)
+
+
+def test_sbdb_snapshot_canonicalizes_numeric_spkid_values():
+    payload = {
+        "signature": _sig(),
+        "fields": list(SBDB_FIELDS),
+        "count": 1,
+        "data": [[20000001, "1", "an", "N", "3.34", "0", "MBA"]],
+    }
+    parsed = parse_sbdb_snapshot(json.dumps(payload).encode(), max_rows=10)
+    assert parsed["rows"][0]["spkid"] == "20000001"
+
+    payload["data"][0][0] = True
+    with pytest.raises(ObjectPoolError, match="spkid_invalid"):
         parse_sbdb_snapshot(json.dumps(payload).encode(), max_rows=10)
 
 

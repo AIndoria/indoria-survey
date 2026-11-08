@@ -523,6 +523,7 @@ def validate_record(value: Any, family: str | None = None) -> dict:
             "field_artifact",
             "snapshot_artifact",
             "field_names_and_units",
+            "field_documentation_gaps",
             "snapshot_sha256",
         }:
             raise ValueError("object-pool source provenance is incomplete")
@@ -536,13 +537,23 @@ def validate_record(value: Any, family: str | None = None) -> dict:
         for key in ("field_artifact", "snapshot_artifact"):
             _artifact(source[key])
         required_fields = ["spkid", "pdes", "kind", "neo", "H", "condition_code", "class"]
+        described_fields = {"spkid", "pdes", "neo", "H", "condition_code", "class"}
+        expected_units = {
+            "spkid": None,
+            "pdes": None,
+            "neo": "Y/N",
+            "H": None,
+            "condition_code": None,
+            "class": None,
+        }
         if (
             not isinstance(source["field_names_and_units"], dict)
-            or set(source["field_names_and_units"]) != set(required_fields)
+            or set(source["field_names_and_units"]) != described_fields
             or any(
-                source["field_names_and_units"][field] not in (None, "")
-                for field in required_fields
+                source["field_names_and_units"][field] != expected_units[field]
+                for field in described_fields
             )
+            or source["field_documentation_gaps"] not in ([], ["kind"])
             or source["field_artifact"]["kind"] != "sbdb_field_response"
             or source["snapshot_artifact"]["kind"] != "sbdb_snapshot_response"
             or source["snapshot_artifact"]["size_bytes"] > 25 * 1024**2

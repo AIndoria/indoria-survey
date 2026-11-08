@@ -60,7 +60,11 @@ def test_synthetic_sbdb_pool_to_committed_discovery_freeze(monkeypatch, tmp_path
                 "field": {
                     "object": {
                         "field_label": "Object Fields",
-                        "list": [{"name": name, "units": None} for name in SBDB_FIELDS],
+                        "list": [
+                            {"name": name, "units": "Y/N" if name == "neo" else None}
+                            for name in SBDB_FIELDS
+                            if name != "kind"
+                        ],
                     }
                 }
             },
