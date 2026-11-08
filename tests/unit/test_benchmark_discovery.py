@@ -17,6 +17,7 @@ from indoria.benchmark.discovery import (
 )
 from indoria.benchmark.discovery_client import (
     HORIZONS_URL,
+    MOST_URL,
     CampaignBudget,
     DiscoveryClient,
     DiscoveryRequestError,
@@ -124,6 +125,36 @@ def test_discovery_client_counts_retries_bytes_and_uses_jpl_contact_user_agent(t
     )
     client.close()
     budget.close()
+
+
+def test_discovery_client_preserves_html_for_strict_most_table_parser(tmp_path):
+    config = _config()
+    budget = CampaignBudget(tmp_path, config)
+    budget.interval = 0
+    budget.wait_request_start_sync = lambda: budget.mark_request_start()
+    body = (
+        b"<html><body><table><tr><th>pid</th><th>filefracday</th>"
+        b"<th>field</th><th>ccdid</th><th>qid</th><th>filtercode</th>"
+        b"<th>obsjd</th></tr></table></body></html>"
+    )
+    client = DiscoveryClient(
+        tmp_path,
+        config,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, content=body, headers={"Content-Type": "text/html"}, request=request
+            )
+        ),
+        budget=budget,
+    )
+    try:
+        path, evidence = client.get(MOST_URL, most_params(123, DATE_BLOCKS[0]))
+        assert path.read_bytes() == body
+        assert evidence["status"] == "success"
+        assert parse_most_response(path.read_bytes())["status"] == "complete_empty"
+    finally:
+        client.close()
+        budget.close()
 
 
 def test_discovery_client_replays_cached_response_without_network(tmp_path):

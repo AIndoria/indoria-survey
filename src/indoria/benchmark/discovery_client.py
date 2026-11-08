@@ -662,8 +662,11 @@ class DiscoveryClient:
                         evidence = self._evidence(key, request, status=f"http_{status}")
                         self.evidence.append(evidence)
                         raise DiscoveryRequestError(f"object_aware_http_{status}")
-                    if not body or body.lstrip().lower().startswith((b"<!doctype html", b"<html")):
-                        # Retain this exact response, but do not reinterpret HTML as no data.
+                    is_html = body.lstrip().lower().startswith((b"<!doctype html", b"<html"))
+                    if not body or (is_html and service not in {"most", "most_table"}):
+                        # MOST's strict parser must inspect HTML so it can accept
+                        # complete tables or the one advertised metadata table.
+                        # All other services fail closed on HTML payloads.
                         request["status"] = "failed"
                         request["failure_code"] = "html_or_empty_response"
                         request["response_status"] = status
