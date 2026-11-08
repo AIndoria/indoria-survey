@@ -112,6 +112,12 @@ def _canonical_sha256(value: object) -> str:
     ).hexdigest()
 
 
+def _seal_tranche2_record(value: dict) -> dict:
+    record = dict(value)
+    record["record_id"] = "sha256:" + _canonical_sha256(record)
+    return record
+
+
 def _valid_utc_timestamp(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -206,7 +212,7 @@ def build_ibe_tranche2_binding(root: Path, *, plan_commit: str = PLAN_COMMIT) ->
         }
     ibe_commitment = _load_json(root, IBE_COMMITMENT_PATH)
     artifacts["ibe_commitment"]["manifest_sha256"] = ibe_commitment.get("canonical_manifest_sha256")
-    record = seal_record(
+    record = _seal_tranche2_record(
         {
             "schema_name": "phase03_ibe_tranche2_execution_binding",
             "schema_version": 1,
@@ -445,7 +451,7 @@ def install_ibe_tranche2_attestation(
         raise DiscoveryContractError("ibe_tranche2_local_binding_conflict")
     if not local_binding.exists():
         atomic_json(local_binding, binding)
-    attestation = seal_record(
+    attestation = _seal_tranche2_record(
         {
             "schema_name": "phase03_ibe_tranche2_execution_attestation",
             "schema_version": 1,
