@@ -1,11 +1,14 @@
 from itertools import pairwise
 
+import pytest
+
 from indoria.archive.irsa import ScienceExposure
 from indoria.archive.observation_sets import (
     inherited_remote_failures,
     ordered_windows,
     retryable_terminal_request,
 )
+from indoria.experiments.schemas import _observation_selection_mode
 
 
 def _row(index, minute, *, field="700", ccd="1", qid="1", filtercode="zr"):
@@ -69,6 +72,22 @@ def test_dense_cadence_selection_is_deterministic_and_records_skippable_sequence
     ]
     assert all(2 <= gap <= 40 for gap in gaps)
     assert 20 <= (float(selected[-1]["obsjd"]) - float(selected[0]["obsjd"])) * 1440 <= 120
+
+
+def test_cadence_first_observation_selection_schema_is_supported_and_strict():
+    selection = {
+        "method": "cadence_first_predeclared_six_exposure_v1",
+        "member_count": 6,
+        "selected_identities": [],
+        "skipped_intervening": [],
+    }
+    assert _observation_selection_mode(selection) == "cadence_first_predeclared_six_exposure_v1"
+
+    selection["unapproved_field"] = True
+    with pytest.raises(ValueError, match="invalid temporal selection fields"):
+        _observation_selection_mode(selection)
+    with pytest.raises(ValueError, match="unsupported temporal selection method"):
+        _observation_selection_mode({**selection, "method": "unapproved_method"})
 
 
 def test_terminal_retryable_product_failures_are_run_local_classifiable_evidence():

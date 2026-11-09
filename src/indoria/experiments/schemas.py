@@ -929,8 +929,6 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
         if not isinstance(value["set_quality"], dict):
             raise ValueError("invalid observation-set quality evidence")
         selection = value["temporal_selection"]
-        if not isinstance(selection, dict):
-            raise ValueError("invalid temporal selection evidence")
         if value["set_quality"].get("synthetic_fixture") is True:
             if (
                 queries
@@ -940,23 +938,8 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
             ):
                 raise ValueError("invalid synthetic observation-set identity")
         else:
-            retained_mode = selection.get("method") == "retained_metadata_temporal_subsequence_v1"
-            object_mode = selection.get("method") == "object_aware_first_most_proximity_v1"
-            expected_selection = (
-                {
-                    "method",
-                    "candidate_index",
-                    "member_count",
-                    "selected_identities",
-                    "skipped_intervening",
-                    "source_census_path",
-                    "source_census_sha256",
-                }
-                if retained_mode
-                else {"method", "member_count", "selected_identities", "skipped_intervening"}
-            )
-            if set(selection) != expected_selection or not (retained_mode or object_mode):
-                raise ValueError("invalid temporal selection fields")
+            selection_mode = _observation_selection_mode(selection)
+            retained_mode = selection_mode == "retained_metadata_temporal_subsequence_v1"
             if (
                 selection["member_count"] != len(exposures)
                 or not isinstance(selection["selected_identities"], list)
@@ -1237,6 +1220,33 @@ def _finite_vector(value: object, length: int) -> None:
         or any(type(x) not in (int, float) or not math.isfinite(float(x)) for x in value)
     ):
         raise ValueError("invalid finite vector")
+
+
+def _observation_selection_mode(selection: object) -> str:
+    """Validate the exact temporal-selection shape used by a Phase 03 curator."""
+    if not isinstance(selection, dict):
+        raise TypeError("invalid temporal selection evidence")
+    method = selection.get("method")
+    if method == "retained_metadata_temporal_subsequence_v1":
+        expected = {
+            "method",
+            "candidate_index",
+            "member_count",
+            "selected_identities",
+            "skipped_intervening",
+            "source_census_path",
+            "source_census_sha256",
+        }
+    elif method in {
+        "object_aware_first_most_proximity_v1",
+        "cadence_first_predeclared_six_exposure_v1",
+    }:
+        expected = {"method", "member_count", "selected_identities", "skipped_intervening"}
+    else:
+        raise ValueError("unsupported temporal selection method")
+    if set(selection) != expected:
+        raise ValueError("invalid temporal selection fields")
+    return method
 
 
 def _finite_nullable_vector(value: object, length: int) -> None:
