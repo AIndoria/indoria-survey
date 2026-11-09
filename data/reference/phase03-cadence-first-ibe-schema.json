@@ -1,0 +1,27 @@
+{
+  "schema_name": "phase03_cadence_first_ibe_schema_observation",
+  "schema_version": 1,
+  "campaign_id": "phase03-cadence-first-v1",
+  "source": {
+    "service": "IRSA ZTF science exposure metadata",
+    "metadata_docs": "https://irsa.ipac.caltech.edu/docs/program_interface/ztf_metadata.html",
+    "schema_query": "https://irsa.ipac.caltech.edu/TAP/sync?format=html&query=select%20column_name%2Cdescription%2Cunit%2Cucd%2Cutype%2Cdatatype%2Cprincipal%2Cindexed%20from%20TAP_SCHEMA.columns%20where%20table_name%3D%27ztf.ztf_current_meta_sci%27%20order%20by%20column_index",
+    "table_name": "ztf.ztf_current_meta_sci",
+    "reviewed_on_utc_date": "2026-11-08",
+    "note": "The documented current science metadata schema exposes expid, filefracday, per-quadrant WCS and quality columns, but does not expose programid. ZTF DR4 documents inclusion of both private program IDs 2 and 3. The cadence-first workflow is blocked before archive acquisition until an authoritative program-2 membership check is approved."
+  },
+  "columns": [
+    "ra", "dec", "infobits", "field", "ccdid", "qid", "rcid", "fid", "filtercode", "pid",
+    "nid", "expid", "itid", "imgtype", "imgtypecode", "obsdate", "obsjd", "exptime",
+    "filefracday", "seeing", "airmass", "moonillf", "moonesb", "maglimit", "crpix1", "crpix2",
+    "crval1", "crval2", "cd11", "cd12", "cd21", "cd22", "ra1", "dec1", "ra2", "dec2",
+    "ra3", "dec3", "ra4", "dec4", "ipac_pub_date", "ipac_gid", "meta_id", "poly"
+  ],
+  "programid_exposed": false,
+  "dr4_program_membership": {
+    "source": "https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr04/src/dr04.html",
+    "public_products_program_id": 1,
+    "private_survey_program_ids": [2, 3],
+    "single_exposure_scope_mixed": true
+  }
+}

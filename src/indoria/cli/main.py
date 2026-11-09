@@ -120,6 +120,10 @@ def _parser() -> argparse.ArgumentParser:
     retained_diagnostic.add_argument("--census", type=Path, required=True)
     retained_retry = benchmark_sub.add_parser("retained-diagnostic-retry")
     retained_retry.add_argument("--census", type=Path, required=True)
+    cadence_preflight = benchmark_sub.add_parser("cadence-first-preflight")
+    cadence_preflight.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)

@@ -181,3 +181,29 @@ execution, and resource failures. Report selected-object recovery separately
 from field-wide completeness. Predicted visual magnitude is not a calibrated
 ZTF flux or signal-to-noise measurement. Real unmatched outputs remain
 unclassified because the selected truth list is incomplete.
+
+## Cadence-first-v1 source preflight
+
+The reviewed campaign `phase03-cadence-first-v1` starts with the complete 123
+date/field rows transcribed from Kupfer et al. Tables A1–A3, including the
+continuation. The paper's aggregate summary says 64 fields while the appendix
+rows contain 65 distinct IDs; the operational roster preserves all 123 rows
+and both counts. Its normalized roster and source-schema observation are
+hash-pinned under `data/reference/`.
+
+Before any IBE, SkyBoT, Horizons, or archive request, run:
+
+```sh
+uv run --locked indoria --workspace . benchmark cadence-first-preflight \
+  --config configs/phase03/cadence-first.toml
+```
+
+The adapter requires the documented IRSA science metadata schema to expose
+`programid`, because the frozen campaign contract requires client-verifiable
+membership in partnership program 2 and DR4 includes private programs 2 and
+3. The inspected schema does not expose that column. Preflight therefore
+returns `blocked_before_network`, records zero IBE/truth requests, and fails
+closed. Do not infer program membership, drop the program filter, or issue
+campaign queries until an authoritative source contract resolves this
+blocker. Historical object-aware-v1 evidence is kept separate and is not part
+of this cadence population.

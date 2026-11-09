@@ -1,0 +1,82 @@
+[campaign]
+id = "phase03-cadence-first-v1"
+
+[plan]
+sha256 = "29a9eef85ecc4e40cb1753bab2779534b96ff37b55286952bd71f88121c6b6c7"
+containing_commit = "9c958ed224813c2724366ee86b6bb987605b5ae2"
+
+[engine]
+accepted_code_base = "906cd066d4828eb50e0363e11c56095d121510f6"
+implementation_base = "b0412c9f4d61b8025f46be74600201be85db84f4"
+config_path = "configs/phase02/detect-link.toml"
+config_sha256 = "0642a5e8911c2c1f9b9fe027f332056a9b764badc1eb8f1a2bfea9d96050c521"
+
+[sources]
+ibe_url = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
+require_programid = 2
+require_filter = "zr"
+metadata_docs = "https://irsa.ipac.caltech.edu/docs/program_interface/ztf_metadata.html"
+dr4_release_docs = "https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr04/src/dr04.html"
+schema_evidence_path = "data/reference/phase03-cadence-first-ibe-schema.json"
+schema_evidence_sha256 = "f978ea61db36883441858d8403194896733f887b31241e2b307e72d8a8b0da83"
+object_domain = "Kupfer et al. 2021 Tables A1-A3, inclusive of continuation"
+truth_source_after_cadence_freeze = "Horizons/I41 only"
+
+[roster]
+path = "data/reference/phase03-cadence-first-roster.json"
+sha256 = "1b7eb4871bc03fc17d5465f2b755df8697f376016a0c07e752e2d628f6f425d3"
+key_count = 123
+tabulated_field_count = 65
+summary_reported_field_count = 64
+
+[network]
+max_ibe_logical_requests = 123
+max_source_bytes = 1073741824
+active_seconds = 43200
+max_attempts = 3
+timeout_seconds = 60
+request_interval_seconds = 1.0
+max_metadata_response_bytes = 16777216
+max_truth_requests = 1048
+max_skybot_requests = 123
+truth_response_bytes = 5242880
+
+[preparation]
+max_windows = 32
+max_exposure_pairs = 192
+max_product_identities = 384
+max_archive_bytes = 25769803776
+
+[cadence]
+selected_exposures = 6
+minimum_segment_exposures = 30
+dense_segment_gap_minutes = 5.0
+maximum_median_gap_seconds = 120.0
+slab_minutes = 60.0
+target_offsets_minutes = [0, 10, 20, 30, 40, 50]
+minimum_selected_gap_minutes = 2.0
+maximum_selected_gap_minutes = 40.0
+minimum_selected_span_minutes = 20.0
+maximum_selected_span_minutes = 120.0
+max_slots_per_group = 512
+max_quadrants_per_group = 64
+
+[selection]
+target_cases = 12
+minimum_cases = 8
+minimum_objects = 6
+minimum_windows = 6
+minimum_nights = 4
+minimum_strata = 3
+minimum_bright_clean = 2
+max_cases_per_object = 2
+max_cases_per_window = 1
+max_cases_per_night = 3
+central_roi_pixels = 1024
+central_roi_margin_pixels = 20
+minimum_usable_frames = 4
+minimum_span_minutes = 20.0
+minimum_speed_arcsec_min = 0.3
+maximum_speed_arcsec_min = 30.0
+maximum_v_magnitude = 21.5
+maximum_truth_3sigma_arcsec = 1.0

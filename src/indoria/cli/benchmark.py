@@ -111,6 +111,47 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
     root = root.resolve()
     source = root
     python = str(source / ".venv/bin/python")
+    if args.benchmark_command == "cadence-first-preflight":
+        from indoria.benchmark.cadence_first import (
+            CadenceSourceContractBlocked,
+            assert_live_metadata_source_ready,
+            load_campaign_config,
+            load_exclusions,
+            load_roster,
+            load_schema_evidence,
+        )
+
+        config, config_sha256 = load_campaign_config(root, args.config)
+        roster, roster_artifact = load_roster(root)
+        exclusions, exclusions_artifact = load_exclusions(root)
+        schema, schema_artifact = load_schema_evidence(root)
+        try:
+            assert_live_metadata_source_ready(schema)
+        except CadenceSourceContractBlocked as error:
+            return {
+                "campaign_id": config["campaign"]["id"],
+                "status": "blocked_before_network",
+                "blocker": str(error),
+                "ibe_requests": 0,
+                "truth_requests": 0,
+                "roster": roster_artifact,
+                "source_schema": schema_artifact,
+                "historical_exclusions": exclusions_artifact,
+                "excluded_product_identity_count": len(exclusions),
+                "config_sha256": config_sha256,
+                "double_transcription_counts": roster["counts"],
+            }
+        return {
+            "campaign_id": config["campaign"]["id"],
+            "status": "schema_ready_requires_campaign_execution_binding",
+            "ibe_requests": 0,
+            "truth_requests": 0,
+            "roster": roster_artifact,
+            "source_schema": schema_artifact,
+            "historical_exclusions": exclusions_artifact,
+            "excluded_product_identity_count": len(exclusions),
+            "config_sha256": config_sha256,
+        }
     if args.benchmark_command == "curate":
         config = load_config(_root_path(root, args.config), root)
         if config.curation_mode == "object_aware_v1":
