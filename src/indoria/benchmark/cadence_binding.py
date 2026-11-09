@@ -211,8 +211,7 @@ def freeze_cadence_population(
         or corpus.get("code_dirty") is not False
         or corpus.get("config_sha256") != config_sha
         or corpus.get("inventory_complete") is not True
-        or corpus.get("truth_requests") != 0
-        or corpus.get("detector_or_linker_executed") is True
+        or corpus.get("truth_or_detector_outputs_consulted") is not False
         or corpus.get("request_order")
         != [[key.utc_date, key.field_id] for key in roster_keys(roster)]
         or len(corpus.get("requests", [])) != ROSTER_QUERY_CAP
