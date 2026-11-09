@@ -568,5 +568,4 @@ def run_cadence_metadata(root: Path, config_path: Path, *, transport=None) -> di
             "detector_outputs_consulted": False,
         }
     finally:
-        client.close()
         ledger.close()
