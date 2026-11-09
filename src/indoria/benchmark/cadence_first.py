@@ -27,8 +27,9 @@ from astropy.time import Time
 from indoria.provenance.hashing import sha256_file
 
 CAMPAIGN_ID = "phase03-cadence-first-v1"
-PLAN_SHA256 = "29a9eef85ecc4e40cb1753bab2779534b96ff37b55286952bd71f88121c6b6c7"
-IMPLEMENTATION_BASE = "b0412c9f4d61b8025f46be74600201be85db84f4"
+PLAN_SHA256 = "df91db7ec85fd465d7f32df3d99380fe1072d68e771c09b050f3671854c75fae"
+PLAN_COMMIT = "7b59f58ecc4261945bf396952a18f73105ea8266"
+IMPLEMENTATION_BASE = "0acb608734e02439fb0990540d3deceee8327cda"
 ROSTER_PATH = Path("data/reference/phase03-cadence-first-roster.json")
 EXCLUSIONS_PATH = Path("data/reference/phase03-object-aware-exposure-exclusions.json")
 EXCLUSIONS_SHA256 = "eb0ed6acc1ced9e0bb939f160e64a5709bd84dc695ac2a0bee5aefcfa4c60097"
@@ -55,7 +56,7 @@ TARGET_OFFSETS_MINUTES = (0.0, 10.0, 20.0, 30.0, 40.0, 50.0)
 
 METADATA_COLUMNS = (
     "pid,filefracday,field,ccdid,qid,filtercode,imgtypecode,obsdate,obsjd,exptime,ra,dec,"
-    "expid,programid,infobits,seeing,maglimit,crpix1,crpix2,crval1,crval2,cd11,cd12,cd21,"
+    "expid,infobits,seeing,maglimit,crpix1,crpix2,crval1,crval2,cd11,cd12,cd21,"
     "cd22,ra1,dec1,ra2,dec2,ra3,dec3,ra4,dec4"
 )
 REQUIRED_COLUMNS = frozenset(METADATA_COLUMNS.split(","))
@@ -63,10 +64,6 @@ REQUIRED_COLUMNS = frozenset(METADATA_COLUMNS.split(","))
 
 class CadenceFirstError(ValueError):
     """A deterministic cadence-source, schedule, or provenance error."""
-
-
-class CadenceSourceContractBlocked(CadenceFirstError):
-    """The documented public source cannot prove a required roster constraint."""
 
 
 @dataclass(frozen=True)
@@ -83,6 +80,16 @@ def load_campaign_config(root: Path, path: Path) -> tuple[dict, str]:
     resolved.relative_to(root)
     raw_bytes = resolved.read_bytes()
     value = tomllib.loads(raw_bytes.decode("utf-8"))
+    source_contract_fields = {
+        "ibe_url",
+        "require_filter",
+        "metadata_docs",
+        "dr4_release_docs",
+        "schema_evidence_path",
+        "schema_evidence_sha256",
+        "object_domain",
+        "truth_source_after_cadence_freeze",
+    }
     if (
         set(value)
         != {
@@ -97,8 +104,8 @@ def load_campaign_config(root: Path, path: Path) -> tuple[dict, str]:
             "selection",
         }
         or value["campaign"] != {"id": CAMPAIGN_ID}
-        or value["plan"]
-        != {"sha256": PLAN_SHA256, "containing_commit": "9c958ed224813c2724366ee86b6bb987605b5ae2"}
+        or set(value["sources"]) != source_contract_fields
+        or value["plan"] != {"sha256": PLAN_SHA256, "containing_commit": PLAN_COMMIT}
         or value["engine"].get("accepted_code_base") != "906cd066d4828eb50e0363e11c56095d121510f6"
         or value["engine"].get("implementation_base") != IMPLEMENTATION_BASE
         or value["roster"].get("path") != ROSTER_PATH.as_posix()
@@ -106,7 +113,12 @@ def load_campaign_config(root: Path, path: Path) -> tuple[dict, str]:
         or value["roster"].get("key_count") != ROSTER_QUERY_CAP
         or value["sources"].get("ibe_url")
         != "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
-        or value["sources"].get("require_programid") != 2
+        or value["sources"].get("require_filter") != "zr"
+        or "require_programid" in value["sources"]
+        or any(
+            forbidden in value["sources"]
+            for forbidden in ("programid_proxy", "require_ipac_gid", "require_program_id")
+        )
         or value["sources"].get("schema_evidence_path") != SCHEMA_EVIDENCE_PATH.as_posix()
         or value["sources"].get("schema_evidence_sha256") != SCHEMA_EVIDENCE_SHA256
         or value["network"].get("max_ibe_logical_requests") != ROSTER_QUERY_CAP
@@ -179,6 +191,7 @@ def load_schema_evidence(root: Path) -> tuple[dict, dict]:
         or len(columns) != len(set(columns))
         or value.get("programid_exposed") is not False
         or "programid" in columns
+        or not REQUIRED_COLUMNS.issubset(set(columns))
     ):
         raise CadenceFirstError("cadence_ibe_schema_evidence_invalid")
     artifact = {
@@ -192,7 +205,7 @@ def load_schema_evidence(root: Path) -> tuple[dict, dict]:
 
 
 def assert_live_metadata_source_ready(schema: dict) -> None:
-    """Block before IBE transport when program membership cannot be proven."""
+    """Require all scheduler fields while permitting no exposure program field."""
     validate_metadata_schema(schema.get("columns", []))
 
 
@@ -240,10 +253,8 @@ def roster_keys(roster: dict) -> tuple[CadenceGroupKey, ...]:
 
 
 def validate_metadata_schema(columns: Iterable[str]) -> None:
-    """Fail closed unless IRSA's documented science schema exposes programid."""
+    """Require only documented science fields consumed by cadence construction."""
     actual = {str(column).strip().lower() for column in columns}
-    if "programid" not in actual:
-        raise CadenceSourceContractBlocked("ibe_science_metadata_programid_not_exposed")
     missing = REQUIRED_COLUMNS - actual
     if missing:
         raise CadenceFirstError(
@@ -252,7 +263,7 @@ def validate_metadata_schema(columns: Iterable[str]) -> None:
 
 
 def metadata_query_params(key: CadenceGroupKey, center: tuple[float, float]) -> dict[str, str]:
-    """Construct the exact UTC-day, field, zr, partnership query; no target input."""
+    """Construct the exact UTC-day, field, zr query; no target or program input."""
     try:
         day = date.fromisoformat(key.utc_date)
     except ValueError as error:
@@ -263,8 +274,7 @@ def metadata_query_params(key: CadenceGroupKey, center: tuple[float, float]) -> 
     end = Time(datetime.combine(day + timedelta(days=1), datetime_time.min, UTC), scale="utc").jd
     return {
         "WHERE": (
-            f"obsjd>={start:.12f} AND obsjd<{end:.12f} AND field={key.field_id} "
-            "AND filtercode='zr' AND programid=2"
+            f"obsjd>={start:.12f} AND obsjd<{end:.12f} AND field={key.field_id} AND filtercode='zr'"
         ),
         "COLUMNS": METADATA_COLUMNS,
         "ct": "csv",
@@ -272,7 +282,7 @@ def metadata_query_params(key: CadenceGroupKey, center: tuple[float, float]) -> 
 
 
 def parse_metadata_csv(body: bytes, key: CadenceGroupKey) -> tuple[dict, ...]:
-    """Parse and strictly validate a full-day IBE response including programid."""
+    """Parse exact field/day/zr science rows without an unsupported program gate."""
     try:
         text = body.decode("utf-8-sig")
         reader = csv.DictReader(io.StringIO(text))
@@ -289,9 +299,13 @@ def parse_metadata_csv(body: bytes, key: CadenceGroupKey) -> tuple[dict, ...]:
         )
         for source in reader:
             row = {str(name).strip().lower(): str(value).strip() for name, value in source.items()}
+            # The campaign query never requests exposure-level program
+            # attribution. Ignore an unexpected optional column so it cannot
+            # enter row identity, validation, schedule ordering, or selection.
+            row.pop("programid", None)
             if any(not row.get(name) for name in REQUIRED_COLUMNS):
                 raise ValueError("null_required_value")
-            int_fields = ("pid", "field", "ccdid", "qid", "expid", "programid", "infobits")
+            int_fields = ("pid", "field", "ccdid", "qid", "expid", "infobits")
             for name in int_fields:
                 if not row[name].isdecimal():
                     raise ValueError("invalid_integer_" + name)
@@ -325,13 +339,11 @@ def parse_metadata_csv(body: bytes, key: CadenceGroupKey) -> tuple[dict, ...]:
             row["field"] = str(int(row["field"]))
             row["ccdid"] = str(int(row["ccdid"]))
             row["qid"] = str(int(row["qid"]))
-            row["programid"] = str(int(row["programid"]))
             row["expid"] = str(int(row["expid"]))
             if (
                 int(row["field"]) != key.field_id
                 or row["filtercode"] != "zr"
                 or row["imgtypecode"] != "o"
-                or int(row["programid"]) != 2
                 or not 1 <= int(row["ccdid"]) <= 16
                 or not 1 <= int(row["qid"]) <= 4
                 or len(row["filefracday"]) != 14
@@ -339,7 +351,7 @@ def parse_metadata_csv(body: bytes, key: CadenceGroupKey) -> tuple[dict, ...]:
                 or row["filefracday"][:8] != day.strftime("%Y%m%d")
                 or not start_jd <= float(row["obsjd"]) < end_jd
             ):
-                raise ValueError("ibe_row_not_in_exact_appendix_program2_scope")
+                raise ValueError("ibe_row_not_in_exact_appendix_field_day_filter_scope")
             obsdate_text = row["obsdate"].replace("Z", "+00:00")
             try:
                 obsdate = datetime.fromisoformat(obsdate_text)
@@ -377,8 +389,6 @@ def parse_metadata_csv(body: bytes, key: CadenceGroupKey) -> tuple[dict, ...]:
             )
         )
     except (UnicodeDecodeError, csv.Error, TypeError, KeyError, ValueError) as error:
-        if isinstance(error, CadenceSourceContractBlocked):
-            raise
         raise CadenceFirstError(f"ibe_metadata_response_invalid:{str(error)[:160]}") from error
 
 
@@ -757,8 +767,8 @@ def build_cadence_population(
         key = (_utc_night(row), int(row["field"]))
         if key not in expected_keys:
             raise CadenceFirstError("cadence_metadata_row_not_in_appendix_roster")
-        if row.get("programid") != "2" or row.get("filtercode") != "zr":
-            raise CadenceSourceContractBlocked("cadence_metadata_row_program_or_filter_mismatch")
+        if row.get("filtercode") != "zr":
+            raise CadenceFirstError("cadence_metadata_row_filter_mismatch")
         group = (key[0], key[1], row["filtercode"])
         identity = _product_id(row)
         previous = unique_rows.get(identity)

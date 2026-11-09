@@ -111,9 +111,12 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
     root = root.resolve()
     source = root
     python = str(source / ".venv/bin/python")
+    if args.benchmark_command == "cadence-first-metadata":
+        from indoria.benchmark.cadence_campaign import run_cadence_metadata
+
+        return run_cadence_metadata(root, args.config, transport=archive_transport)
     if args.benchmark_command == "cadence-first-preflight":
         from indoria.benchmark.cadence_first import (
-            CadenceSourceContractBlocked,
             assert_live_metadata_source_ready,
             load_campaign_config,
             load_exclusions,
@@ -125,25 +128,10 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         roster, roster_artifact = load_roster(root)
         exclusions, exclusions_artifact = load_exclusions(root)
         schema, schema_artifact = load_schema_evidence(root)
-        try:
-            assert_live_metadata_source_ready(schema)
-        except CadenceSourceContractBlocked as error:
-            return {
-                "campaign_id": config["campaign"]["id"],
-                "status": "blocked_before_network",
-                "blocker": str(error),
-                "ibe_requests": 0,
-                "truth_requests": 0,
-                "roster": roster_artifact,
-                "source_schema": schema_artifact,
-                "historical_exclusions": exclusions_artifact,
-                "excluded_product_identity_count": len(exclusions),
-                "config_sha256": config_sha256,
-                "double_transcription_counts": roster["counts"],
-            }
+        assert_live_metadata_source_ready(schema)
         return {
             "campaign_id": config["campaign"]["id"],
-            "status": "schema_ready_requires_campaign_execution_binding",
+            "status": "metadata_schema_ready",
             "ibe_requests": 0,
             "truth_requests": 0,
             "roster": roster_artifact,
@@ -151,6 +139,8 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             "historical_exclusions": exclusions_artifact,
             "excluded_product_identity_count": len(exclusions),
             "config_sha256": config_sha256,
+            "double_transcription_counts": roster["counts"],
+            "programid_exposure_requirement": False,
         }
     if args.benchmark_command == "curate":
         config = load_config(_root_path(root, args.config), root)

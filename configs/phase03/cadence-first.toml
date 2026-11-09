@@ -2,18 +2,17 @@
 id = "phase03-cadence-first-v1"
 
 [plan]
-sha256 = "29a9eef85ecc4e40cb1753bab2779534b96ff37b55286952bd71f88121c6b6c7"
-containing_commit = "9c958ed224813c2724366ee86b6bb987605b5ae2"
+sha256 = "df91db7ec85fd465d7f32df3d99380fe1072d68e771c09b050f3671854c75fae"
+containing_commit = "7b59f58ecc4261945bf396952a18f73105ea8266"
 
 [engine]
 accepted_code_base = "906cd066d4828eb50e0363e11c56095d121510f6"
-implementation_base = "b0412c9f4d61b8025f46be74600201be85db84f4"
+implementation_base = "0acb608734e02439fb0990540d3deceee8327cda"
 config_path = "configs/phase02/detect-link.toml"
 config_sha256 = "0642a5e8911c2c1f9b9fe027f332056a9b764badc1eb8f1a2bfea9d96050c521"
 
 [sources]
 ibe_url = "https://irsa.ipac.caltech.edu/ibe/search/ztf/products/sci"
-require_programid = 2
 require_filter = "zr"
 metadata_docs = "https://irsa.ipac.caltech.edu/docs/program_interface/ztf_metadata.html"
 dr4_release_docs = "https://irsa.ipac.caltech.edu/data/ZTF/docs/releases/dr04/src/dr04.html"

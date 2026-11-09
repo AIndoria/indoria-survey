@@ -21,6 +21,8 @@ def test_truth_client_reuses_exact_request_by_hash_within_and_across_runs(tmp_pa
     params = [("format", "json"), ("COMMAND", "'12345;'")]
     first = TruthClient(tmp_path, transport=httpx.MockTransport(handler))
     first_path, first_evidence = first.get(URL, params)
+    assert sent and "Indoria-Survey/0.1.0" in first.client.headers["User-Agent"]
+    assert "research@indoria.org" in first.client.headers["User-Agent"]
     second_path, second_evidence = first.get(URL, params)
     assert first.request_count == 1
     assert len(sent) == 1

@@ -16,7 +16,6 @@ from indoria.benchmark.cadence_first import (
     METADATA_COLUMNS,
     CadenceFirstError,
     CadenceGroupKey,
-    CadenceSourceContractBlocked,
     _detector_schedule,
     assert_live_metadata_source_ready,
     build_cadence_population,
@@ -27,6 +26,7 @@ from indoria.benchmark.cadence_first import (
     metadata_query_params,
     parse_metadata_csv,
     roster_keys,
+    validate_metadata_schema,
 )
 from indoria.cli.benchmark import run_benchmark
 
@@ -70,16 +70,29 @@ def test_cadence_config_rejects_scientific_or_resource_drift():
             load_campaign_config(ROOT, path)
 
 
-def test_official_schema_fails_closed_before_any_metadata_transport():
+def test_cadence_config_rejects_any_program_id_proxy():
+    source = ROOT / "configs/phase03/cadence-first.toml"
+    text = source.read_text().replace(
+        'require_filter = "zr"', 'require_filter = "zr"\nprogramid_proxy = "ipac_gid"'
+    )
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="cadence-proxy-config-") as temporary:
+        path = Path(temporary) / "changed.toml"
+        path.write_text(text)
+        with pytest.raises(CadenceFirstError, match="config_or_resource_bounds_mismatch"):
+            load_campaign_config(ROOT, path)
+
+
+def test_official_schema_exposes_all_required_fields_without_programid():
     schema, artifact = load_schema_evidence(ROOT)
     assert artifact["sha256"] == "f978ea61db36883441858d8403194896733f887b31241e2b307e72d8a8b0da83"
     assert schema["programid_exposed"] is False
     assert "programid" not in schema["columns"]
-    with pytest.raises(CadenceSourceContractBlocked, match="programid_not_exposed"):
-        assert_live_metadata_source_ready(schema)
+    assert_live_metadata_source_ready(schema)
+    with pytest.raises(CadenceFirstError, match="required_columns_missing"):
+        validate_metadata_schema(set(schema["columns"]) - {"expid"})
 
 
-def test_cli_preflight_records_programid_blocker_with_zero_network_requests():
+def test_cli_preflight_accepts_documented_schema_without_programid_or_network():
     def forbidden_transport(*args, **kwargs):
         raise AssertionError("transport must not be reached at schema preflight")
 
@@ -92,21 +105,21 @@ def test_cli_preflight_records_programid_blocker_with_zero_network_requests():
         archive_transport=forbidden_transport,
         truth_transport=forbidden_transport,
     )
-    assert result["status"] == "blocked_before_network"
-    assert result["blocker"] == "ibe_science_metadata_programid_not_exposed"
+    assert result["status"] == "metadata_schema_ready"
+    assert "blocker" not in result
     assert result["ibe_requests"] == 0
     assert result["truth_requests"] == 0
 
 
-def test_metadata_query_is_exact_field_day_zr_and_program2():
+def test_metadata_query_is_exact_field_day_zr_without_program_filter():
     key = CadenceGroupKey("2018-06-16", 284)
     params = metadata_query_params(key, (279.8366, -24.25))
     where = params["WHERE"]
     assert "field=284" in where
     assert "filtercode='zr'" in where
-    assert "programid=2" in where
+    assert "programid" not in where.lower()
     assert where.startswith("obsjd>=") and " AND obsjd<" in where
-    assert "expid" in params["COLUMNS"] and "programid" in params["COLUMNS"]
+    assert "expid" in params["COLUMNS"] and "programid" not in params["COLUMNS"]
     assert params["ct"] == "csv"
 
 
@@ -131,7 +144,6 @@ def _metadata_row(
         "ra": "279.8366",
         "dec": "-24.2500",
         "expid": str(expid),
-        "programid": "2",
         "infobits": "0",
         "seeing": "2.0",
         "maglimit": "20.0",
@@ -154,12 +166,10 @@ def _metadata_row(
     }
 
 
-def _csv_body(rows: list[dict[str, str]], *, omit_programid=False) -> bytes:
-    columns = [
-        column
-        for column in METADATA_COLUMNS.split(",")
-        if not omit_programid or column != "programid"
-    ]
+def _csv_body(rows: list[dict[str, str]], *, include_programid=False) -> bytes:
+    columns = METADATA_COLUMNS.split(",")
+    if include_programid:
+        columns.append("programid")
     stream = io.StringIO()
     writer = csv.DictWriter(stream, fieldnames=columns)
     writer.writeheader()
@@ -167,15 +177,16 @@ def _csv_body(rows: list[dict[str, str]], *, omit_programid=False) -> bytes:
     return stream.getvalue().encode()
 
 
-def test_metadata_parser_requires_and_verifies_programid_and_source_scope():
+def test_metadata_parser_does_not_require_or_gate_on_optional_programid():
     key = CadenceGroupKey("2018-06-16", 284)
     row = _metadata_row(1, 0, 10, 1)
-    assert parse_metadata_csv(_csv_body([row]), key)[0]["programid"] == "2"
-    with pytest.raises(CadenceSourceContractBlocked, match="programid_not_exposed"):
-        parse_metadata_csv(_csv_body([row], omit_programid=True), key)
-    mixed = {**row, "programid": "3"}
-    with pytest.raises(CadenceFirstError, match="ibe_metadata_response_invalid"):
-        parse_metadata_csv(_csv_body([mixed]), key)
+    parsed = parse_metadata_csv(_csv_body([row]), key)
+    assert len(parsed) == 1 and "programid" not in parsed[0]
+    # If the server or an independently obtained artifact supplies an extra
+    # value, the campaign parser ignores it rather than using it as a gate.
+    with_value = {**row, "programid": "3"}
+    parsed_optional = parse_metadata_csv(_csv_body([with_value], include_programid=True), key)
+    assert len(parsed_optional) == 1 and "programid" not in parsed_optional[0]
     wrong_date = {**row, "filefracday": "20180617000000"}
     with pytest.raises(CadenceFirstError, match="ibe_metadata_response_invalid"):
         parse_metadata_csv(_csv_body([wrong_date]), key)

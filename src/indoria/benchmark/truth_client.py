@@ -109,7 +109,7 @@ class TruthClient:
             follow_redirects=False,
             timeout=timeout,
             headers={
-                "User-Agent": "indoria-survey/0.1.0 phase03-public-truth",
+                "User-Agent": "Indoria-Survey/0.1.0 (contact: research@indoria.org)",
                 "Accept-Encoding": "identity",
             },
             transport=transport,

@@ -198,12 +198,29 @@ uv run --locked indoria --workspace . benchmark cadence-first-preflight \
   --config configs/phase03/cadence-first.toml
 ```
 
-The adapter requires the documented IRSA science metadata schema to expose
-`programid`, because the frozen campaign contract requires client-verifiable
-membership in partnership program 2 and DR4 includes private programs 2 and
-3. The inspected schema does not expose that column. Preflight therefore
-returns `blocked_before_network`, records zero IBE/truth requests, and fails
-closed. Do not infer program membership, drop the program filter, or issue
-campaign queries until an authoritative source contract resolves this
-blocker. Historical object-aware-v1 evidence is kept separate and is not part
-of this cadence population.
+The reviewed source contract uses the exact published appendix field/date
+roster and archive-confirmed `zr` products. The current IRSA science metadata
+schema does not expose exposure-level `programid`, so the IBE query, requested
+columns, row validation, and preflight do not require or infer it. Do not
+substitute `ipac_gid`, queue fields, filenames, release dates, or another
+proxy. The published high-cadence survey is described as partnership-share
+work, but individual exposure program attribution is not claimed without
+authoritative exposure-specific evidence. Preflight validates the recorded
+schema observation for all other scheduler fields, with zero network
+requests. Historical object-aware-v1 evidence remains separate and is not
+part of this cadence population.
+
+After clean source/config verification, run the metadata-only first stage with:
+
+```sh
+uv run --locked indoria --workspace . benchmark cadence-first-metadata \
+  --config configs/phase03/cadence-first.toml
+```
+
+It queries the exact roster in UTC-date/field order, persists every request,
+response and cumulative charge under the ignored
+`data/derived/phase03-cadence-first-v1/` root, and builds the deterministic
+truth-free cadence population. Re-running resumes the same campaign ledger
+without repeating a completed key. Do not issue any SkyBoT or Horizons
+request until the cadence population commitment is pushed and verified in the
+private planning repository.

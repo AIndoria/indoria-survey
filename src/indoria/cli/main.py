@@ -124,6 +124,10 @@ def _parser() -> argparse.ArgumentParser:
     cadence_preflight.add_argument(
         "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
     )
+    cadence_metadata = benchmark_sub.add_parser("cadence-first-metadata")
+    cadence_metadata.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)
