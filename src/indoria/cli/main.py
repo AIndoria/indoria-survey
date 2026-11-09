@@ -162,6 +162,32 @@ def _parser() -> argparse.ArgumentParser:
     )
     cadence_recovery_canary.add_argument("--planning-commit", required=True)
     cadence_recovery_canary.add_argument("--binding-sha256", required=True)
+    cadence_recovery_continue_binding = benchmark_sub.add_parser(
+        "cadence-first-recovery-continuation-binding"
+    )
+    cadence_recovery_continue_binding.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
+    cadence_recovery_continue_binding.add_argument(
+        "--output",
+        type=Path,
+        default=Path(
+            "data/derived/phase03-cadence-first-v1/archive-recovery/continuation-binding.json"
+        ),
+    )
+    cadence_recovery_run = benchmark_sub.add_parser("cadence-first-recovery-run")
+    cadence_recovery_run.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
+    cadence_recovery_run.add_argument(
+        "--binding",
+        type=Path,
+        default=Path(
+            "data/derived/phase03-cadence-first-v1/archive-recovery/continuation-binding.json"
+        ),
+    )
+    cadence_recovery_run.add_argument("--planning-commit", required=True)
+    cadence_recovery_run.add_argument("--binding-sha256", required=True)
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)
