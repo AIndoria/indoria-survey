@@ -288,8 +288,8 @@ def run_cadence_metadata(root: Path, config_path: Path, *, transport=None) -> di
     if identity.get("git_dirty") is not False or not identity.get("git_head"):
         raise CadenceCampaignError("cadence_metadata_requires_clean_committed_code")
     phase00 = load_phase00_config(root / "configs/phase00.toml", root)
-    raw = Path(phase00.path_values["raw"])
-    cache = Path(phase00.path_values["cache"])
+    raw = phase00.raw
+    cache = phase00.cache
     base_max = int(phase00.network["max_product_bytes"])
 
     ledger = CadenceLedger(
@@ -302,7 +302,7 @@ def run_cadence_metadata(root: Path, config_path: Path, *, transport=None) -> di
         root,
         raw,
         cache,
-        user_agent="indoria-survey/0.1.0 phase03 public ZTF metadata",
+        user_agent=phase00.network["user_agent"],
         attempts=3,
         interval=1.0,
         timeout=60.0,
