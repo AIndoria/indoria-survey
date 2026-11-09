@@ -208,6 +208,60 @@ def freeze_cadence_population(
     ):
         raise CadenceBindingError("cadence_predecessor_population_binding_mismatch")
 
+    source_ledger_parent = source_commitment.get("resource_ledger")
+    if not isinstance(source_ledger_parent, dict) or not {
+        "path",
+        "sha256",
+        "size_bytes",
+    }.issubset(source_ledger_parent):
+        raise CadenceBindingError("cadence_source_ledger_parent_invalid")
+    source_ledger_descriptor = {
+        key: source_ledger_parent[key] for key in ("path", "sha256", "size_bytes")
+    }
+    reconciliation = predecessor_freeze.get("budget_reconciliation")
+    resource_ledger_binding = {
+        "status": "source_parent_matches_current_ledger",
+        "source_commitment_parent": source_ledger_parent,
+        "current_ledger": ledger_artifact,
+        "reconciliation_event": None,
+    }
+    if source_ledger_descriptor != ledger_artifact:
+        reconciliation_event_path = root / RECONCILIATION_PATH
+        reconciliation_event, reconciliation_event_artifact = _read_json(
+            reconciliation_event_path, root
+        )
+        valid_reconciled_parent = (
+            isinstance(reconciliation, dict)
+            and reconciliation.get("status") == "interrupted_interval_conservatively_charged"
+            and reconciliation.get("ledger_before") == source_ledger_descriptor
+            and reconciliation.get("ledger_after") == ledger_artifact
+            and reconciliation.get("reconciliation_event", {}).get("sha256")
+            == reconciliation_event_artifact["sha256"]
+            and reconciliation_event.get("schema_name")
+            == "phase03_cadence_first_budget_reconciliation"
+            and reconciliation_event.get("campaign_id") == CAMPAIGN_ID
+            and reconciliation_event.get("ledger_before") == source_ledger_descriptor
+            and reconciliation_event.get("ledger_after") == ledger_artifact
+            and reconciliation_event.get("source_corpus_sha256") == corpus_artifact["sha256"]
+            and reconciliation_event.get("method")
+            == "charge full persisted active interval through offline recovery; do not undercount interruption"
+            and ledger.get("active_run_started_utc") is None
+            and ledger.get("ibe_logical_requests_charged")
+            == source_commitment.get("resource_ledger", {}).get("ibe_logical_requests_charged")
+            and ledger.get("source_response_bytes_charged")
+            == source_commitment.get("resource_ledger", {}).get("source_response_bytes_charged")
+            and ledger.get("active_seconds_charged")
+            == reconciliation_event.get("active_seconds_after")
+        )
+        if not valid_reconciled_parent:
+            raise CadenceBindingError("cadence_source_ledger_reconciliation_invalid")
+        resource_ledger_binding = {
+            "status": "previously_reconciled_interrupted_interval",
+            "source_commitment_parent": source_ledger_parent,
+            "current_ledger": ledger_artifact,
+            "reconciliation_event": reconciliation_event_artifact,
+        }
+
     if (
         source_commitment.get("schema_name") != "phase03_cadence_first_ibe_corpus_commitment"
         or source_commitment.get("schema_version") != 1
@@ -226,7 +280,7 @@ def freeze_cadence_population(
         or source_commitment.get("source_corpus", {}).get("sha256") != corpus_artifact["sha256"]
         or source_commitment.get("cadence_population", {}).get("sha256")
         != population_artifact["sha256"]
-        or source_commitment.get("resource_ledger", {}).get("sha256") != ledger_artifact["sha256"]
+        or source_ledger_parent.get("path") != ledger_artifact["path"]
     ):
         raise CadenceBindingError("cadence_source_commitment_parent_mismatch")
     if (
@@ -349,6 +403,7 @@ def freeze_cadence_population(
         "schema_observation": schema_artifact,
         "historical_exclusions": exclusions_artifact,
         "budget_reconciliation": reconciliation,
+        "resource_ledger_binding": resource_ledger_binding,
         "counters": {
             "ibe_logical_requests": ledger["ibe_logical_requests_charged"],
             "source_response_bytes": ledger["source_response_bytes_charged"],
