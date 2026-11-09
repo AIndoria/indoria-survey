@@ -36,9 +36,9 @@ from indoria.benchmark.truth import (
     load_i41_observatory_source,
     parse_horizons_ephemeris,
     parse_skybot_response,
+    require_horizons_observer,
     skybot_params,
     utc_time_stamp,
-    verify_horizons_observer,
 )
 from indoria.benchmark.truth_client import TruthClient
 from indoria.config import load_config as load_phase00_config
@@ -963,7 +963,7 @@ def _curate_truth_object(
     hp = horizons_params(asteroid["number"], unique_times)
     hpath, hevidence = truth_client.get(HORIZONS_URL, hp)
     hbody = hpath.read_bytes()
-    observer = verify_horizons_observer(
+    observer = require_horizons_observer(
         hbody, source_bytes=observer_source_bytes, source_evidence=observer_source_evidence
     )
     hrows = parse_horizons_ephemeris(
@@ -1075,7 +1075,14 @@ def _curate_truth_object(
     )
     candidate["truth_record"] = truth
     truth_path = truth_dir / f"{candidate['case_id']}-{asteroid['number']}.json"
-    atomic_json(truth_path, truth)
+    if truth_path.exists():
+        serialized = (
+            json.dumps(truth, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+        )
+        if truth_path.is_symlink() or truth_path.read_text("utf-8") != serialized:
+            raise ValueError("benchmark_truth_artifact_immutable_mismatch")
+    else:
+        atomic_json(truth_path, truth)
     truth_artifact = {
         "path": truth_path.relative_to(root).as_posix(),
         "sha256": sha256_file(truth_path)[0],

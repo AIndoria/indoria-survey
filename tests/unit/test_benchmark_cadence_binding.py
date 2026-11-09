@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from indoria.benchmark.cadence_binding import (
+    FREEZE_PATH,
+    POPULATION_COMMITMENT_PATH,
     CadenceBindingError,
     _request_param_map,
     validate_private_population_commitment,
@@ -20,8 +22,8 @@ def test_request_param_map_rejects_duplicate_keys():
 
 def test_truth_gate_requires_exact_private_remote_population_commitment(tmp_path: Path):
     root = tmp_path
-    freeze_path = root / "data/derived/phase03-cadence-first-v1/cadence-population-freeze.json"
-    commitment_path = root / "data/derived/phase03-cadence-first-v1/population-commitment.json"
+    freeze_path = root / FREEZE_PATH
+    commitment_path = root / POPULATION_COMMITMENT_PATH
     freeze_path.parent.mkdir(parents=True)
     freeze = {
         "schema_name": "phase03_cadence_first_population_freeze",

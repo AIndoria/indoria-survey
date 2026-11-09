@@ -28,7 +28,9 @@ CORPUS_PATH = CAMPAIGN_ROOT / "ibe-corpus.json"
 POPULATION_PATH = CAMPAIGN_ROOT / "cadence-population.json"
 LEDGER_PATH = CAMPAIGN_ROOT / "campaign-budget.json"
 SOURCE_COMMITMENT_PATH = CAMPAIGN_ROOT / "ibe-corpus-commitment.json"
-FREEZE_PATH = CAMPAIGN_ROOT / "cadence-population-freeze.json"
+HISTORICAL_FREEZE_PATH = CAMPAIGN_ROOT / "cadence-population-freeze.json"
+FREEZE_PATH = CAMPAIGN_ROOT / "cadence-population-freeze-execution.json"
+POPULATION_COMMITMENT_PATH = CAMPAIGN_ROOT / "population-commitment-execution.json"
 RECONCILIATION_PATH = CAMPAIGN_ROOT / "campaign-budget-reconciliation.json"
 
 
@@ -180,6 +182,31 @@ def freeze_cadence_population(
     population, population_artifact = _read_json(root / POPULATION_PATH, root)
     ledger, ledger_artifact = _read_json(root / LEDGER_PATH, root)
     source_commitment, source_commitment_artifact = _read_json(root / source_commitment_path, root)
+
+    # A successor execution binding preserves the previously pushed cadence
+    # population freeze as immutable scientific history.  The science membership
+    # and order remain those of this exact population; only the clean consumer
+    # code identity changes before any truth request.
+    predecessor_freeze, predecessor_freeze_artifact = _read_json(
+        root / HISTORICAL_FREEZE_PATH, root
+    )
+    predecessor_commitment, predecessor_commitment_artifact = _read_json(
+        root / CAMPAIGN_ROOT / "population-commitment.json", root
+    )
+    if (
+        predecessor_commitment.get("schema_name") != "phase03_cadence_first_population_commitment"
+        or predecessor_commitment.get("campaign_id") != CAMPAIGN_ID
+        or predecessor_commitment.get("private_remote_verified") is not True
+        or predecessor_commitment.get("remote_head")
+        != predecessor_commitment.get("commitment_commit")
+        or predecessor_commitment.get("freeze_path") != HISTORICAL_FREEZE_PATH.as_posix()
+        or predecessor_commitment.get("freeze_sha256") != predecessor_freeze_artifact["sha256"]
+        or predecessor_freeze.get("cadence_population", {}).get("sha256")
+        != population_artifact["sha256"]
+        or predecessor_freeze.get("source_corpus", {}).get("sha256") != corpus_artifact["sha256"]
+        or predecessor_freeze.get("truth_or_detector_outcomes_used") is not False
+    ):
+        raise CadenceBindingError("cadence_predecessor_population_binding_mismatch")
 
     if (
         source_commitment.get("schema_name") != "phase03_cadence_first_ibe_corpus_commitment"
@@ -335,8 +362,20 @@ def freeze_cadence_population(
         "truth_or_detector_outcomes_used": False,
         "historical_object_aware_cases_included": False,
     }
-    atomic_json(root / FREEZE_PATH, freeze)
-    digest, size = sha256_file(root / FREEZE_PATH)
+    freeze["successor_binding"] = {
+        "kind": "pre_truth_execution_binding",
+        "reason": "cadence_membership_source_contract_corrected_without_changing_frozen_population",
+        "predecessor_freeze": predecessor_freeze_artifact,
+        "predecessor_commitment": predecessor_commitment_artifact,
+        "predecessor_remote_head": predecessor_commitment["remote_head"],
+        "scientific_population_unchanged": True,
+        "population_sha256": population_artifact["sha256"],
+    }
+    successor_path = root / FREEZE_PATH
+    if successor_path.exists():
+        raise CadenceBindingError("cadence_successor_freeze_is_immutable")
+    atomic_json(successor_path, freeze)
+    digest, size = sha256_file(successor_path)
     return {
         "campaign_id": CAMPAIGN_ID,
         "status": freeze["status"],
@@ -356,7 +395,7 @@ def validate_private_population_commitment(
     root: Path, *, current_code_head: str, freeze_sha256: str
 ) -> dict:
     """Require a copied planning commitment before any truth-service call."""
-    path = root / (CAMPAIGN_ROOT / "population-commitment.json")
+    path = root / POPULATION_COMMITMENT_PATH
     value, artifact = _read_json(path, root)
     freeze, freeze_artifact = _read_json(root / FREEZE_PATH, root)
     if (

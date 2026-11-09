@@ -34,12 +34,18 @@ def _require_object_aware_commitment(
     root: Path, freeze_path: Path, freeze: dict, freeze_kind: str
 ) -> dict:
     """Require the exact private planning commitment before using a frozen parent."""
-    campaign_root = root / "data/derived/phase03-object-aware-v1"
-    name = (
-        "object-pool-commitment.json"
-        if freeze_kind == "object_pool_freeze"
-        else "benchmark-freeze-commitment.json"
-    )
+    if freeze_kind == "object_pool_freeze" or freeze.get("curation_mode") == "object_aware_v1":
+        campaign_root = root / "data/derived/phase03-object-aware-v1"
+        name = (
+            "object-pool-commitment.json"
+            if freeze_kind == "object_pool_freeze"
+            else "benchmark-freeze-commitment.json"
+        )
+    elif freeze.get("curation_mode") == "cadence_first_v1":
+        campaign_root = root / "data/derived/phase03-cadence-first-v1"
+        name = "freeze-b-commitment.json"
+    else:
+        raise ValueError("frozen benchmark has no supported campaign commitment contract")
     commitment_path = campaign_root / name
     commitment = validate_record(
         json.loads(commitment_path.read_text("utf-8")), "phase03_commitment"
@@ -52,13 +58,13 @@ def _require_object_aware_commitment(
         or commitment["repository_private"] is not True
         or commitment["planning_remote_head"] != commitment["planning_commit_sha"]
     ):
-        raise ValueError("object-aware freeze lacks its exact verified private planning commitment")
+        raise ValueError("benchmark freeze lacks its exact verified private planning commitment")
     return commitment
 
 
 def _export_existing(root: Path, freeze_path: Path, case_id: str, destination: Path) -> dict:
     resolved_freeze_path, freeze = _read_record(root, freeze_path, "benchmark_freeze")
-    if freeze.get("curation_mode") == "object_aware_v1":
+    if freeze.get("curation_mode") in {"object_aware_v1", "cadence_first_v1"}:
         _require_object_aware_commitment(root, resolved_freeze_path, freeze, "benchmark_freeze")
     if not freeze["minimums_met"]:
         raise ValueError("cannot export an incomplete benchmark freeze")
@@ -122,6 +128,16 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             root,
             args.config,
             source_commitment_path=args.source_commitment,
+        )
+    if args.benchmark_command == "cadence-first-curate":
+        from indoria.benchmark.cadence_execution import run_cadence_first_curation
+
+        return run_cadence_first_curation(
+            root,
+            args.config,
+            archive_transport=archive_transport,
+            truth_transport=truth_transport,
+            output_path=_root_path(root, args.output) if args.output is not None else None,
         )
     if args.benchmark_command == "cadence-first-preflight":
         from indoria.benchmark.cadence_first import (
@@ -340,7 +356,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         if identity["git_dirty"] is not False or identity["git_head"] is None:
             raise ValueError("candidate output freeze requires a clean committed code revision")
         input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
-        if input_freeze.get("curation_mode") == "object_aware_v1":
+        if input_freeze.get("curation_mode") in {"object_aware_v1", "cadence_first_v1"}:
             _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         return freeze_campaign_outputs(
             root,
@@ -351,7 +367,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         )
     if args.benchmark_command == "run-all":
         input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
-        if input_freeze.get("curation_mode") == "object_aware_v1":
+        if input_freeze.get("curation_mode") in {"object_aware_v1", "cadence_first_v1"}:
             _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         identity = source_identity(root)
         if identity["git_dirty"] is not False or identity["git_head"] != input_freeze["code_head"]:
@@ -367,7 +383,7 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         return {"case_count": len(results), "results": results}
     if args.benchmark_command == "score":
         input_path, input_freeze = _read_record(root, args.input_freeze, "benchmark_freeze")
-        if input_freeze.get("curation_mode") == "object_aware_v1":
+        if input_freeze.get("curation_mode") in {"object_aware_v1", "cadence_first_v1"}:
             _require_object_aware_commitment(root, input_path, input_freeze, "benchmark_freeze")
         output_path, output_freeze = _read_record(
             root, args.output_freeze, "candidate_output_freeze"

@@ -461,6 +461,13 @@ for _object_aware_schema in ("benchmark_inventory", "benchmark_freeze"):
         "previous_inventory",
         "tranche_provenance",
     }
+SCHEMA_V2_FIELDS["benchmark_freeze", 5] = SCHEMAS["benchmark_freeze"] | {
+    "curation_mode",
+    "cadence_population_freeze",
+    "cadence_population_commitment",
+    "inventory",
+    "resource_counters",
+}
 SCHEMA_V2_FIELDS["discovery_execution_binding", 2] = SCHEMAS["discovery_execution_binding"] | {
     "predecessor_discovery_binding_sha256",
     "predecessor_discovery_attestation_sha256",
@@ -1573,7 +1580,11 @@ def validate_record(value: Any, family: str | None = None) -> dict:
     elif name == "phase03_commitment":
         _utc(value["created_at_utc"])
         if (
-            value["campaign_id"] != "phase03-object-aware-v1"
+            value["campaign_id"]
+            not in {
+                "phase03-object-aware-v1",
+                "phase03-cadence-first-v1",
+            }
             or value["status"] != "verified_pushed"
             or value["freeze_kind"] not in {"object_pool_freeze", "benchmark_freeze"}
             or not all(
@@ -1977,6 +1988,91 @@ def validate_record(value: Any, family: str | None = None) -> dict:
                 raise ValueError("frozen case artifact kinds are invalid")
         if len(case_ids) != len(set(case_ids)):
             raise ValueError("duplicate case ID in benchmark freeze")
+    elif name == "benchmark_freeze" and version == 5:
+        _utc(value["created_at_utc"])
+        if (
+            value["status"] != "success"
+            or value["plan_id"] != "phase-03"
+            or value["curation_mode"] != "cadence_first_v1"
+            or value["code_dirty"] is not False
+            or value["minimums_met"] is not True
+        ):
+            raise ValueError("cadence-first input freeze must pass the minimum gate on clean code")
+        for key, kind in (
+            ("cadence_population_freeze", "phase03_cadence_first_population_freeze"),
+            ("cadence_population_commitment", "phase03_cadence_first_population_commitment"),
+            ("inventory", "phase03_cadence_first_inventory"),
+        ):
+            _artifact(value[key])
+            if value[key]["kind"] != kind:
+                raise ValueError("cadence-first freeze parent kind is invalid")
+        for key in (
+            "plan_sha256",
+            "config_sha256",
+            "engine_config_sha256",
+            "truth_sha256",
+            "input_sha256",
+        ):
+            if not isinstance(value[key], str) or not HASH.fullmatch(value[key]):
+                raise ValueError("cadence-first freeze digest is invalid")
+        if (
+            not isinstance(value["source_inventory"], dict)
+            or not isinstance(value["environment"], dict)
+            or not isinstance(value["selection_counts"], dict)
+            or not isinstance(value["resource_counters"], dict)
+            or not isinstance(value["cases"], list)
+        ):
+            raise ValueError("cadence-first freeze provenance is incomplete")
+        counts = value["selection_counts"]
+        if (
+            type(counts.get("cases")) is not int
+            or counts["cases"] != len(value["cases"])
+            or counts["cases"] < 8
+            or counts["cases"] > 12
+            or type(counts.get("objects")) is not int
+            or counts["objects"] < 6
+            or type(counts.get("windows")) is not int
+            or counts["windows"] < 6
+            or type(counts.get("nights")) is not int
+            or counts["nights"] < 4
+            or not isinstance(counts.get("primary_strata"), list)
+            or any(not isinstance(tag, str) for tag in counts["primary_strata"])
+            or len(set(counts["primary_strata"])) < 3
+            or type(counts.get("bright_clean_cases")) is not int
+            or counts["bright_clean_cases"] < 2
+        ):
+            raise ValueError("cadence-first freeze does not satisfy minimum diversity gates")
+        case_ids = []
+        for case in value["cases"]:
+            if not isinstance(case, dict) or set(case) != {
+                "case_id",
+                "window_id",
+                "bundle",
+                "truth",
+                "object_number",
+                "strata",
+            }:
+                raise ValueError("invalid cadence-first frozen case")
+            if (
+                not isinstance(case["case_id"], str)
+                or not case["case_id"]
+                or not isinstance(case["window_id"], str)
+                or type(case["object_number"]) is not int
+                or case["object_number"] <= 0
+                or not isinstance(case["strata"], list)
+                or any(not isinstance(tag, str) for tag in case["strata"])
+            ):
+                raise ValueError("invalid cadence-first case identity")
+            case_ids.append(case["case_id"])
+            _artifact(case["bundle"])
+            _artifact(case["truth"])
+            if (
+                case["bundle"]["kind"] != "blind_bundle"
+                or case["truth"]["kind"] != "benchmark_truth"
+            ):
+                raise ValueError("cadence-first frozen case artifacts are invalid")
+        if len(case_ids) != len(set(case_ids)):
+            raise ValueError("duplicate case ID in cadence-first freeze")
     elif name == "benchmark_freeze" and version in {2, 3, 4}:
         _utc(value["created_at_utc"])
         if (

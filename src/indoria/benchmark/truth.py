@@ -31,6 +31,12 @@ _I41_COORDINATE_TOLERANCES = {
     "altitude_km": 0.01,
     "rho_component": 0.00001,
 }
+
+
+class HorizonsObserverVerificationError(RuntimeError):
+    """Horizons response could not be confirmed for the frozen I41 observer."""
+
+
 _HORIZONS_ROW_MARKERS = {
     "*",
     "C",
@@ -47,7 +53,12 @@ _HORIZONS_ROW_MARKERS = {
 
 
 def skybot_params(
-    epoch_utc: datetime | Time, ra_deg: float, dec_deg: float, radius_deg: float
+    epoch_utc: datetime | Time,
+    ra_deg: float,
+    dec_deg: float,
+    radius_deg: float,
+    *,
+    maximum_radius_deg: float = 2.0,
 ) -> list[tuple[str, str]]:
     if isinstance(epoch_utc, Time):
         if not epoch_utc.isscalar:
@@ -68,7 +79,12 @@ def skybot_params(
         and -90 <= dec_deg <= 90
     ):
         raise ValueError("invalid J2000 cone center")
-    if not (math.isfinite(radius_deg) and 0 < radius_deg <= 2):
+    if (
+        not math.isfinite(maximum_radius_deg)
+        or maximum_radius_deg <= 0
+        or not math.isfinite(radius_deg)
+        or not 0 < radius_deg <= maximum_radius_deg
+    ):
         raise ValueError("invalid bounded cone radius")
     # SkyBoT requires its documented nonstandard controls alongside SCS parameters.
     return [
@@ -329,6 +345,21 @@ def verify_horizons_observer(
         },
         "tolerances": _I41_COORDINATE_TOLERANCES.copy(),
     }
+
+
+def require_horizons_observer(
+    body: bytes,
+    *,
+    source_bytes: bytes,
+    source_evidence: dict,
+) -> dict:
+    """Wrap any observer parse/mismatch as a campaign-stopping I41 failure."""
+    try:
+        return verify_horizons_observer(
+            body, source_bytes=source_bytes, source_evidence=source_evidence
+        )
+    except Exception as error:
+        raise HorizonsObserverVerificationError(str(error)) from error
 
 
 def parse_i41_observatory_source(source_bytes: bytes, source_evidence: dict) -> dict:

@@ -39,6 +39,19 @@ def test_object_aware_curate_accepts_distinct_inventory_output_path():
     assert args.output.as_posix() == "runs/phase03/inventory-endpoint-corrected.json"
 
 
+def test_cadence_first_curate_has_pinned_campaign_config_and_optional_output():
+    args = _parser().parse_args(
+        [
+            "benchmark",
+            "cadence-first-curate",
+            "--output",
+            "runs/phase03/cadence-inventory.json",
+        ]
+    )
+    assert args.config.as_posix() == "configs/phase03/cadence-first.toml"
+    assert args.output.as_posix() == "runs/phase03/cadence-inventory.json"
+
+
 def test_benchmark_score_requires_commitment_attestation(capsys):
     code, error = _error_from_main(
         capsys,

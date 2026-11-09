@@ -224,3 +224,26 @@ truth-free cadence population. Re-running resumes the same campaign ledger
 without repeating a completed key. Do not issue any SkyBoT or Horizons
 request until the cadence population commitment is pushed and verified in the
 private planning repository.
+
+Once the pushed cadence freeze names the current clean implementation commit,
+run the bounded truth enumeration and eligibility inventory with:
+
+```sh
+uv run --locked indoria --workspace . benchmark cadence-first-curate \
+  --config configs/phase03/cadence-first.toml
+```
+
+This command requires that exact freeze and its remotely verified planning
+commitment. It then visits each frozen field/night schedule in order, screens
+the deterministic SkyBoT shortlist through Horizons/I41, constructs the
+complete preparation queue before downloading products, and processes only
+the first 32 distinct CCD/quadrant preparations. It never invokes extraction,
+stationary suppression, linking, or scoring. The ignored execution ledger
+continues the same 123-query IBE, truth, archive-product, byte, and active-time
+accounting across interruptions. If the unchanged case-diversity minimums are
+not met, the command records the bounded availability result; it does not
+export or run an underfilled benchmark. If the gate passes, it writes neutral
+bundles and a fresh Freeze B. Push and verify the Freeze B commitment before
+running those bundles through `benchmark run-all`; after `benchmark freeze-outputs`,
+push Freeze C and wait for coordinator verification before revealing truth or
+invoking the scorer.

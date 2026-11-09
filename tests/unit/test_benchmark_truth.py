@@ -100,6 +100,16 @@ def test_skybot_rejects_non_utc_and_invalid_cones():
         skybot_params(datetime(2018, 1, 1, tzinfo=UTC), 361, 1, 1)
 
 
+def test_cadence_first_may_use_its_explicit_ten_degree_bound_without_raising_default():
+    timestamp = datetime(2018, 1, 1, tzinfo=UTC)
+    wide = skybot_params(timestamp, 1, 1, 9.5, maximum_radius_deg=10.0)
+    assert float(dict(wide)["SR"]) == pytest.approx(9.5)
+    with pytest.raises(ValueError, match="bounded cone radius"):
+        skybot_params(timestamp, 1, 1, 2.01)
+    with pytest.raises(ValueError, match="bounded cone radius"):
+        skybot_params(timestamp, 1, 1, 10.01, maximum_radius_deg=10.0)
+
+
 def test_skybot_accepts_degree_field_and_orbital_subclass():
     rows = [{"Num": "8", "Class": "MBA", "RA (deg)": "123.5", "DEC (deg)": "-2"}]
     got = parse_skybot(json.dumps(rows).encode())

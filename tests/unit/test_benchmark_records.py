@@ -12,6 +12,102 @@ from indoria.benchmark.schemas import (
 )
 
 
+def _artifact(kind: str, digest: str) -> dict:
+    return {
+        "path": f"{kind}.json",
+        "sha256": digest * 64,
+        "size_bytes": 1,
+        "kind": kind,
+        "media_type": "application/json",
+    }
+
+
+def test_cadence_first_freeze_schema_requires_frozen_diversity_gate():
+    cases = [
+        {
+            "case_id": f"case-{index}",
+            "window_id": f"window-{index}",
+            "bundle": _artifact("blind_bundle", "a"),
+            "truth": _artifact("benchmark_truth", "b"),
+            "object_number": index + 1,
+            "strata": ["bright_clean" if index < 2 else f"stratum-{index}"],
+        }
+        for index in range(8)
+    ]
+    freeze = seal_record(
+        {
+            "schema_name": "benchmark_freeze",
+            "schema_version": 5,
+            "status": "success",
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "plan_id": "phase-03",
+            "plan_sha256": "c" * 64,
+            "curation_mode": "cadence_first_v1",
+            "cadence_population_freeze": _artifact("phase03_cadence_first_population_freeze", "d"),
+            "cadence_population_commitment": _artifact(
+                "phase03_cadence_first_population_commitment", "e"
+            ),
+            "inventory": _artifact("phase03_cadence_first_inventory", "f"),
+            "code_head": "1" * 40,
+            "code_dirty": False,
+            "source_inventory": {},
+            "environment": {},
+            "config_sha256": "2" * 64,
+            "engine_config_sha256": "3" * 64,
+            "cases": cases,
+            "truth_sha256": "4" * 64,
+            "input_sha256": "5" * 64,
+            "minimums_met": True,
+            "selection_counts": {
+                "cases": 8,
+                "objects": 6,
+                "windows": 6,
+                "nights": 4,
+                "primary_strata": ["bright_clean", "faint", "slow"],
+                "bright_clean_cases": 2,
+            },
+            "resource_counters": {},
+        }
+    )
+    assert validate_record(freeze, "benchmark_freeze")["schema_version"] == 5
+    with pytest.raises(ValueError, match="minimum diversity"):
+        seal_record(
+            {
+                key: value
+                for key, value in {
+                    **freeze,
+                    "selection_counts": {**freeze["selection_counts"], "nights": 3},
+                }.items()
+                if key != "record_id"
+            }
+        )
+
+
+def test_cadence_first_freeze_commitment_uses_shared_verified_schema():
+    commitment = seal_record(
+        {
+            "schema_name": "phase03_commitment",
+            "schema_version": 1,
+            "campaign_id": "phase03-cadence-first-v1",
+            "created_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "status": "verified_pushed",
+            "freeze_kind": "benchmark_freeze",
+            "freeze_sha256": "a" * 64,
+            "plan_sha256": "b" * 64,
+            "code_head": "c" * 40,
+            "planning_commit_sha": "d" * 40,
+            "planning_path": "records/PHASE-03-CADENCE-FIRST-FREEZE-B.json",
+            "planning_file_sha256": "e" * 64,
+            "planning_remote_ref": "refs/heads/main",
+            "planning_remote_head": "d" * 40,
+            "repository_private": True,
+        }
+    )
+    assert validate_record(commitment, "phase03_commitment")["campaign_id"] == (
+        "phase03-cadence-first-v1"
+    )
+
+
 def test_phase03_schema_rejects_missing_and_unknown_fields():
     base = seal_record(
         {

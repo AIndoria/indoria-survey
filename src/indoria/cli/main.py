@@ -137,6 +137,11 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("data/derived/phase03-cadence-first-v1/ibe-corpus-commitment.json"),
     )
+    cadence_curate = benchmark_sub.add_parser("cadence-first-curate")
+    cadence_curate.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
+    cadence_curate.add_argument("--output", type=Path)
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)
