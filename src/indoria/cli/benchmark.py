@@ -139,6 +139,29 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             truth_transport=truth_transport,
             output_path=_root_path(root, args.output) if args.output is not None else None,
         )
+    if args.benchmark_command == "cadence-first-recovery-binding":
+        from indoria.benchmark.cadence_archive_recovery import (
+            write_archive_recovery_binding,
+        )
+
+        return write_archive_recovery_binding(
+            root,
+            args.config,
+            args.output,
+        )
+    if args.benchmark_command == "cadence-first-recovery-canary":
+        from indoria.benchmark.cadence_archive_recovery import (
+            run_archive_recovery_canary,
+        )
+
+        return run_archive_recovery_canary(
+            root,
+            args.config,
+            binding_path=args.binding,
+            planning_commit=args.planning_commit,
+            planning_binding_sha256=args.binding_sha256,
+            archive_transport=archive_transport,
+        )
     if args.benchmark_command == "cadence-first-preflight":
         from indoria.benchmark.cadence_first import (
             assert_live_metadata_source_ready,
