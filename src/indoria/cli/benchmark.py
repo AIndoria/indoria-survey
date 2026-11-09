@@ -115,6 +115,14 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
         from indoria.benchmark.cadence_campaign import run_cadence_metadata
 
         return run_cadence_metadata(root, args.config, transport=archive_transport)
+    if args.benchmark_command == "cadence-first-freeze":
+        from indoria.benchmark.cadence_binding import freeze_cadence_population
+
+        return freeze_cadence_population(
+            root,
+            args.config,
+            source_commitment_path=args.source_commitment,
+        )
     if args.benchmark_command == "cadence-first-preflight":
         from indoria.benchmark.cadence_first import (
             assert_live_metadata_source_ready,

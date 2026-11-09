@@ -128,6 +128,15 @@ def _parser() -> argparse.ArgumentParser:
     cadence_metadata.add_argument(
         "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
     )
+    cadence_freeze = benchmark_sub.add_parser("cadence-first-freeze")
+    cadence_freeze.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
+    cadence_freeze.add_argument(
+        "--source-commitment",
+        type=Path,
+        default=Path("data/derived/phase03-cadence-first-v1/ibe-corpus-commitment.json"),
+    )
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)
