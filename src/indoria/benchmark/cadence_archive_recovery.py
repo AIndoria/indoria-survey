@@ -2171,7 +2171,7 @@ def reconcile_distinct_preparation_inventory(
                 "archive_attempts_added": 0,
                 "archive_product_bytes_added": 0,
                 "offline_archive_products_read": sum(
-                    len(row["product_tuple"]) * 2 for row in windows
+                    len(row["product_identities"]) * 2 for row in windows
                 ),
                 "truth_responses_reused": len(candidates),
                 "source_operation_count": len(operation_rows),
