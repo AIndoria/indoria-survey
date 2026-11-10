@@ -234,6 +234,85 @@ def _parser() -> argparse.ArgumentParser:
     benchmark_replay = benchmark_sub.add_parser("replay")
     benchmark_replay.add_argument("--manifest", type=Path, required=True)
     benchmark_replay.add_argument("--offline", action="store_true")
+    phase04 = sub.add_parser("phase04")
+    phase04_sub = phase04.add_subparsers(
+        dest="phase04_command", required=True, parser_class=_Parser
+    )
+    phase04_diag = phase04_sub.add_parser("diagnose-phase03")
+    phase04_diag.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase04/phase03-attrition-diagnostic.json"),
+    )
+    phase04_roster = phase04_sub.add_parser("native-roster")
+    phase04_roster.add_argument("--limit", type=int, default=32)
+    phase04_roster.add_argument(
+        "--output", type=Path, default=Path("data/derived/phase04/native-roster.json")
+    )
+    phase04_alerts = phase04_sub.add_parser("alert-listing")
+    phase04_alerts.add_argument(
+        "--output", type=Path, default=Path("data/derived/phase04/alert-listing.json")
+    )
+    phase04_alerts.add_argument(
+        "--raw-output",
+        type=Path,
+        default=Path("data/raw/phase04/alert-listing.html"),
+    )
+    phase04_alerts.add_argument(
+        "--budget-ledger",
+        type=Path,
+        default=Path("data/derived/phase04/budget-ledger.json"),
+    )
+    phase04_alert_prefix = phase04_sub.add_parser("alert-prefix")
+    phase04_alert_prefix.add_argument(
+        "--listing", type=Path, default=Path("data/derived/phase04/alert-listing.json")
+    )
+    phase04_alert_prefix.add_argument(
+        "--output", type=Path, default=Path("data/derived/phase04/alert-prefix-evidence.json")
+    )
+    phase04_alert_prefix.add_argument(
+        "--raw-output",
+        type=Path,
+        default=Path("data/raw/phase04/alert-prefix/selected-night.prefix"),
+    )
+    phase04_alert_prefix.add_argument(
+        "--budget-ledger",
+        type=Path,
+        default=Path("data/derived/phase04/budget-ledger.json"),
+    )
+    phase04_inspect_prefix = phase04_sub.add_parser("inspect-alert-prefix")
+    phase04_inspect_prefix.add_argument(
+        "--evidence",
+        type=Path,
+        default=Path("data/derived/phase04/alert-prefix-evidence.json"),
+    )
+    phase04_inspect_prefix.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase04/alert-prefix-inspection.json"),
+    )
+    phase04_build_splits = phase04_sub.add_parser("build-splits")
+    phase04_build_splits.add_argument("--samples", type=Path, required=True)
+    phase04_build_splits.add_argument("--exposed-ids", type=Path)
+    phase04_build_splits.add_argument("--diagnostic-ids", type=Path)
+    phase04_build_splits.add_argument("--extra-edges", type=Path)
+    phase04_build_splits.add_argument(
+        "--output", type=Path, default=Path("data/derived/phase04/split-manifest.json")
+    )
+    phase04_freeze = phase04_sub.add_parser("freeze-corpus")
+    phase04_freeze.add_argument("--samples", type=Path, required=True)
+    phase04_freeze.add_argument("--splits", type=Path, required=True)
+    phase04_freeze.add_argument("--parents", type=Path, required=True)
+    phase04_freeze.add_argument("--code-sha", required=True)
+    phase04_freeze.add_argument("--plan-sha", required=True)
+    phase04_freeze.add_argument(
+        "--budget-ledger",
+        type=Path,
+        default=Path("data/derived/phase04/budget-ledger.json"),
+    )
+    phase04_freeze.add_argument(
+        "--output", type=Path, default=Path("data/derived/phase04/corpus-freeze.json")
+    )
     return parser
 
 
@@ -575,6 +654,39 @@ def main(argv: list[str] | None = None, *, transport=None) -> None:
             print(
                 json.dumps(
                     {"schema_version": 1, "status": "failed", "error": code, "message": str(error)},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            raise SystemExit(getattr(error, "exit_code", 1))
+    if args.command == "phase04":
+        try:
+            from indoria.cli.phase04 import run_phase04
+
+            result = run_phase04(root, args, transport=transport)
+            print(
+                json.dumps(
+                    {"schema_version": 1, "status": "success", "result": result},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+            return
+        except KeyboardInterrupt:
+            print(
+                json.dumps({"schema_version": 1, "status": "interrupted", "error": "interrupted"}),
+                file=sys.stderr,
+            )
+            raise SystemExit(130)
+        except Exception as error:  # noqa: BLE001 - stable Phase 04 CLI error boundary.
+            print(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "failed",
+                        "error": getattr(error, "code", "phase04_error"),
+                        "message": str(error),
+                    },
                     sort_keys=True,
                 ),
                 file=sys.stderr,
