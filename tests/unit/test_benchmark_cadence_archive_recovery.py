@@ -4,6 +4,7 @@ import pytest
 
 from indoria.benchmark.cadence_archive_recovery import (
     CORRECTED_ID,
+    POSITION_33_ID,
     CadenceArchiveRecoveryError,
     _ExactHorizonsReuse,
     _reconcile_proposal_outcomes,
@@ -35,35 +36,31 @@ def _attempt(preparation_id: str) -> dict:
 def _scope_fixture() -> tuple[dict, dict]:
     ids = [f"prep-{index}" for index in range(30)]
     ids.insert(5, CORRECTED_ID)
-    # The first 32 queue entries contain 31 unique preparation IDs because
-    # one candidate repeats an existing preparation. Queue row 33 is a new
-    # historically failed preparation; rows 34–35 repeat earlier IDs.
+    # Queue positions 1–32 contain 31 identities. Position 33 is the 32nd
+    # distinct preparation and positions 34–35 repeat earlier identities.
     first32 = ids[:31] + [ids[0]]
     assert len(first32) == 32 and len(set(first32)) == 31
-    queue_ids = first32 + ["prep-out-of-scope", ids[1], ids[2]]
+    queue_ids = first32 + [POSITION_33_ID, ids[1], ids[2]]
     queue = {"queue_rows": [{"preparation_id": value} for value in queue_ids]}
     inventory = {"preparation_attempts": [_attempt(value) for value in dict.fromkeys(queue_ids)]}
     return inventory, queue
 
 
-def test_recovery_scope_keeps_first_32_queue_rows_and_reports_row33_conflict():
+def test_recovery_scope_selects_first_32_distinct_preparations():
     inventory, queue = _scope_fixture()
 
     scope = _recovery_scope(None, inventory, queue)
 
-    assert len(scope["selected_queue_rows"]) == 32
-    assert len(scope["selected_preparation_ids"]) == 31
-    assert len(scope["recoverable_preparation_ids"]) == 30
+    assert (
+        len(scope["selected_queue_rows"]) == 35
+    )  # candidate rows reuse, but do not add preparations
+    assert len(scope["selected_preparation_ids"]) == 32
+    assert len(scope["recoverable_preparation_ids"]) == 31
     assert scope["completed_preparation_id"] == CORRECTED_ID
-    assert scope["unresolved_out_of_scope_preparation"] == {
-        "queue_position": 33,
-        "preparation_id": "prep-out-of-scope",
-        "historical_status": "preparation_failed",
-        "historical_reason": "archive_request_failed:HTTPStatusError",
-        "resolution": "not retried because queue positions 33–35 are explicitly unauthorized",
-    }
-    assert [row["queue_position"] for row in scope["unauthorized_queue_rows"]] == [33, 34, 35]
-    assert scope["unauthorized_queue_rows"][1]["shares_first32_preparation"] is True
+    assert scope["newly_authorized_position_33"] == POSITION_33_ID
+    assert [row["queue_position"] for row in scope["unauthorized_queue_rows"]] == [34, 35]
+    assert all(row["shares_first32_preparation"] for row in scope["unauthorized_queue_rows"])
+    assert scope["first_queue_positions"][-1] == 33
 
 
 def test_recovery_scope_rejects_non_503_historical_row():
@@ -81,7 +78,9 @@ def test_recovery_scope_rejects_selected_row_set_drift():
     inventory, queue = _scope_fixture()
     queue["queue_rows"][0]["preparation_id"] = "unmatched-selected-preparation"
 
-    with pytest.raises(CadenceArchiveRecoveryError, match="first32_queue_unique_preparation_count"):
+    with pytest.raises(
+        CadenceArchiveRecoveryError, match="first32_distinct_preparation_count_mismatch"
+    ):
         _recovery_scope(None, inventory, queue)
 
 

@@ -160,6 +160,37 @@ def test_case_selection_continues_past_rejected_candidate_in_same_stratum():
     )
 
 
+def test_case_selection_has_no_per_stratum_or_exact_group_cap():
+    cases = [_case(index, strata=["slow"]) for index in range(5)]
+    # All candidates share the same detector/group label, but have distinct
+    # physical windows, exposure identities, objects and nights.
+    for case in cases:
+        case["detector_filter_night_group"] = [284, 1, 1, "zr", "2018-06-15"]
+    selection = {
+        "target_cases": 5,
+        "minimum_cases": 5,
+        "minimum_objects": 5,
+        "minimum_windows": 5,
+        "minimum_nights": 4,
+        "minimum_strata": 1,
+        "minimum_bright_clean": 0,
+        "max_cases_per_object": 2,
+        "max_cases_per_window": 1,
+        "max_cases_per_night": 3,
+    }
+
+    result = _select_cadence_cases(cases, selection)
+
+    assert [row["case_id"] for row in result["cases"]] == [
+        "case-0",
+        "case-1",
+        "case-2",
+        "case-3",
+        "case-4",
+    ]
+    assert result["selection_counts"]["primary_stratum_counts"]["slow"] == 5
+
+
 def test_missing_skybot_position_error_uses_frozen_quarter_degree_substitute():
     from astropy.time import Time, TimeDelta
 

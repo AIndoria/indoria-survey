@@ -571,7 +571,7 @@ def _preliminary_geometry(rows: list[dict], mids_truth: list[dict], mids: list[T
 
 
 def _select_cadence_cases(cases: list[dict], selection: dict) -> dict:
-    """Apply the frozen cadence-first quota order and independence constraints."""
+    """Fill globally once in stable order, applying frozen independence caps."""
     priority = ("slow", "fast", "faint", "crowded", "incomplete", "bright_clean")
     ordered = sorted(
         cases,
@@ -588,8 +588,7 @@ def _select_cadence_cases(cases: list[dict], selection: dict) -> dict:
     selected = []
     reasons = {}
     object_counts, object_nights, nights = {}, {}, {}
-    physical_windows, exact_groups, exposures = set(), set(), set()
-    counts = {tag: 0 for tag in priority}
+    physical_windows, exposures = set(), set()
 
     def rejection(item):
         number, night = int(item["object_number"]), str(item["utc_night"])
@@ -601,71 +600,38 @@ def _select_cadence_cases(cases: list[dict], selection: dict) -> dict:
             return "physical_window_case_cap"
         if nights.get(night, 0) >= int(selection["max_cases_per_night"]):
             return "utc_night_case_cap"
-        if tuple(item["detector_filter_night_group"]) in exact_groups:
-            return "detector_filter_night_case_cap"
         ids = {tuple(value) for value in item["exposure_identities"]}
         if ids & exposures:
             return "overlapping_exposure_identity"
         return None
 
-    def add(item, tag):
+    def add(item):
         selected.append(item)
-        counts[tag] += 1
         number, night = int(item["object_number"]), str(item["utc_night"])
         object_counts[number] = object_counts.get(number, 0) + 1
         object_nights.setdefault(number, set()).add(night)
         nights[night] = nights.get(night, 0) + 1
         physical_windows.add(item["physical_window_id"])
-        exact_groups.add(tuple(item["detector_filter_night_group"]))
         exposures.update(tuple(value) for value in item["exposure_identities"])
         reasons[id(item)] = "selected"
 
-    for tag in priority:
-        for item in ordered:
-            if (
-                primary[id(item)] != tag
-                or counts[tag] >= 2
-                or len(selected) >= int(selection["target_cases"])
-            ):
-                continue
-            issue = rejection(item)
-            if issue:
-                reasons[id(item)] = issue
-            else:
-                add(item, tag)
-    while len(selected) < int(selection["target_cases"]):
-        progressed = False
-        for tag in priority:
-            if len(selected) >= int(selection["target_cases"]):
-                break
-            if counts[tag] >= 3:
-                continue
-            while counts[tag] < 3:
-                item = next(
-                    (
-                        candidate
-                        for candidate in ordered
-                        if primary[id(candidate)] == tag and id(candidate) not in reasons
-                    ),
-                    None,
-                )
-                if item is None:
-                    break
-                issue = rejection(item)
-                if issue:
-                    reasons[id(item)] = issue
-                    continue
-                add(item, tag)
-                progressed = True
-                break
-        if not progressed:
-            break
     for item in ordered:
-        reasons.setdefault(id(item), "quota_not_filled")
+        if len(selected) >= int(selection["target_cases"]):
+            reasons[id(item)] = "target_reached"
+            continue
+        issue = rejection(item)
+        if issue:
+            reasons[id(item)] = issue
+            continue
+        add(item)
     unique_objects = {int(item["object_number"]) for item in selected}
     unique_windows = {item["physical_window_id"] for item in selected}
     unique_nights = {item["utc_night"] for item in selected}
     populated = {primary[id(item)] for item in selected}
+    counts = {tag: 0 for tag in priority}
+    for item in selected:
+        if primary[id(item)] is not None:
+            counts[primary[id(item)]] += 1
     bright_count = sum("bright_clean" in item["strata"] for item in selected)
     minimums_met = (
         len(selected) >= int(selection["minimum_cases"])

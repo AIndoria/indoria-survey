@@ -56,8 +56,8 @@ from indoria.experiments.provenance import source_identity
 from indoria.provenance.hashing import sha256_file
 from indoria.provenance.storage import atomic_json
 
-PLAN_SHA256 = "eaa0aff6869e683cfeb77c47b66c1dc158e6a1ba4fecc6b8cf5e92f153d65684"
-PLAN_COMMIT = "b50594d0dc629690094d25d4025a45b698d49111"
+PLAN_SHA256 = "de4ee6d507355aa6182a90f49b655acf8ab014e3a8f4143083046702787fdc54"
+PLAN_COMMIT = "fbe0d6434fe8a814203516713a19aa3b2bbf1003"
 HISTORICAL_INVENTORY_SHA256 = "df974a06b36fb2b6dba6131b7a88ccc06d9d711bb7dbdfda6bcb8efa45007f35"
 CADENCE_POPULATION_SHA256 = "4cf8c28e0fc0837b6c5d2cce7f48eb6f297b134920dc8b3803c3610ecf59c6ca"
 RECOVERY_ROOT = CAMPAIGN_ROOT / "archive-recovery"
@@ -65,10 +65,15 @@ INVENTORY_PATH = CAMPAIGN_ROOT / "cadence-first-inventory.json"
 QUEUE_PATH = CAMPAIGN_ROOT / "truth-preparation-queue.json"
 EXECUTION_BUDGET_PATH = CAMPAIGN_ROOT / "execution-budget.json"
 CORRECTED_PREP_ROOT = CAMPAIGN_ROOT / "corrected-preparation"
-CONTINUATION_BINDING_PATH = RECOVERY_ROOT / "continuation-binding.json"
-CONTINUATION_INVENTORY_PATH = RECOVERY_ROOT / "cumulative-inventory.json"
+CONTINUATION_BINDING_PATH = RECOVERY_ROOT / "distinct-preparation" / "binding.json"
+CONTINUATION_INVENTORY_PATH = RECOVERY_ROOT / "distinct-preparation" / "cumulative-inventory.json"
+DISTINCT_PROGRESS_PATH = RECOVERY_ROOT / "distinct-preparation" / "progress.json"
+PREVIOUS_RECOVERY_INVENTORY_PATH = RECOVERY_ROOT / "cumulative-inventory.json"
+PREVIOUS_RECOVERY_PROGRESS_PATH = RECOVERY_ROOT / "progress.json"
+PREVIOUS_CONTINUATION_BINDING_PATH = RECOVERY_ROOT / "continuation-binding.json"
 CANARY_PATH = RECOVERY_ROOT / "canary.json"
 CORRECTED_ID = "be15c619b34fb6551aeffcf80891e89912650935fa110a24d2b1d863b0351012"
+POSITION_33_ID = "3248cb89d20bb0158cd7286c57064381aa4409d01654c960078ec3dbb430c1f7"
 
 
 class CadenceArchiveRecoveryError(RuntimeError):
@@ -577,22 +582,25 @@ def run_archive_recovery_canary(
 
 
 def _recovery_scope(root: Path, inventory: dict, queue: dict) -> dict:
-    """Return only queue positions 1–32, preserving the row-33 conflict."""
+    """Return the first 32 distinct preparation identities in frozen queue order."""
     queue_rows = queue.get("queue_rows")
     attempts = inventory.get("preparation_attempts")
     if not isinstance(queue_rows, list) or len(queue_rows) != 35 or not isinstance(attempts, list):
         raise CadenceArchiveRecoveryError("historical_preparation_queue_invalid")
     attempts_by_id = {row.get("preparation_id"): row for row in attempts}
-    first32 = queue_rows[:32]
     selected_ids = []
-    for row in first32:
+    first_position_by_id = {}
+    for position, row in enumerate(queue_rows, start=1):
         preparation_id = row.get("preparation_id")
         if not isinstance(preparation_id, str):
             raise CadenceArchiveRecoveryError("historical_preparation_identity_missing")
         if preparation_id not in selected_ids:
             selected_ids.append(preparation_id)
-    if len(selected_ids) != 31:
-        raise CadenceArchiveRecoveryError("first32_queue_unique_preparation_count_mismatch")
+            first_position_by_id[preparation_id] = position
+        if len(selected_ids) == 32:
+            break
+    if len(selected_ids) != 32 or first_position_by_id.get(POSITION_33_ID) != 33:
+        raise CadenceArchiveRecoveryError("first32_distinct_preparation_count_mismatch")
     if set(attempts_by_id) != {row.get("preparation_id") for row in queue_rows}:
         raise CadenceArchiveRecoveryError("historical_attempt_set_mismatch")
     recoverable = []
@@ -619,44 +627,53 @@ def _recovery_scope(root: Path, inventory: dict, queue: dict) -> dict:
         ):
             raise CadenceArchiveRecoveryError("selected_row_not_proven_terminal_archive_failure")
         recoverable.append(preparation_id)
-    if len(recoverable) != 30 or CORRECTED_ID not in selected_ids:
-        raise CadenceArchiveRecoveryError("first32_authorized_recovery_row_count_mismatch")
+    if len(recoverable) != 31 or CORRECTED_ID not in selected_ids:
+        raise CadenceArchiveRecoveryError("distinct32_authorized_recovery_row_count_mismatch")
+    selected_set = set(selected_ids)
+    selected_rows = [
+        {
+            **row,
+            "queue_position": position,
+            "first_queue_position": first_position_by_id[row["preparation_id"]],
+        }
+        for position, row in enumerate(queue_rows, start=1)
+        if row["preparation_id"] in selected_set
+    ]
     excluded = []
-    for position, row in enumerate(queue_rows[32:], start=33):
+    for position, row in enumerate(queue_rows, start=1):
+        if position <= 33:
+            continue
         preparation_id = row["preparation_id"]
         excluded.append(
             {
                 "queue_position": position,
                 "preparation_id": preparation_id,
                 "already_attempted_historically": preparation_id in attempts_by_id,
-                "shares_first32_preparation": preparation_id in selected_ids,
-                "status": "unauthorized_queue_row_not_retried",
+                "shares_first32_preparation": preparation_id in selected_set,
+                "status": (
+                    "shared_selected_preparation_no_new_preparation"
+                    if preparation_id in selected_set
+                    else "outside_distinct_preparation_cap"
+                ),
             }
         )
-    # The first out-of-scope row is a separate historical 503 preparation,
-    # while rows 34–35 repeat selected preparations. Preserve that conflict.
-    row33_id = queue_rows[32]["preparation_id"]
-    row33_attempt = attempts_by_id[row33_id]
-    if row33_id in selected_ids or row33_attempt.get("status") != "preparation_failed":
-        raise CadenceArchiveRecoveryError("queue33_scope_conflict_not_as_expected")
+    # Positions 34–35 may contribute candidate rows using already selected
+    # preparation identities, but do not consume another preparation slot.
+    if any(row["preparation_id"] not in selected_set for row in queue_rows[33:35]):
+        raise CadenceArchiveRecoveryError("queue34_35_expected_duplicates_missing")
     return {
-        "selected_queue_rows": first32,
+        "selected_queue_rows": selected_rows,
         "selected_preparation_ids": selected_ids,
+        "first_queue_positions": [first_position_by_id[value] for value in selected_ids],
         "recoverable_preparation_ids": recoverable,
         "completed_preparation_id": CORRECTED_ID,
-        "unresolved_out_of_scope_preparation": {
-            "queue_position": 33,
-            "preparation_id": row33_id,
-            "historical_status": row33_attempt.get("status"),
-            "historical_reason": row33_attempt.get("reason"),
-            "resolution": "not retried because queue positions 33–35 are explicitly unauthorized",
-        },
+        "newly_authorized_position_33": POSITION_33_ID,
         "unauthorized_queue_rows": excluded,
     }
 
 
 def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) -> dict:
-    """Bind the successful canary and narrowly authorized continuation to clean code."""
+    """Bind the distinct-preparation completion to clean code and current ledger."""
     root = root.resolve()
     source = source_identity(root)
     if source.get("git_dirty") is not False or not isinstance(source.get("git_head"), str):
@@ -668,16 +685,35 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
     budget, budget_artifact = _load_json(root, EXECUTION_BUDGET_PATH)
     original_binding, original_binding_artifact = _load_json(root, RECOVERY_ROOT / "binding.json")
     canary, canary_artifact = _load_json(root, CANARY_PATH)
+    previous_binding, previous_binding_artifact = _load_json(
+        root, PREVIOUS_CONTINUATION_BINDING_PATH
+    )
+    previous_result, previous_result_artifact = _load_json(root, PREVIOUS_RECOVERY_INVENTORY_PATH)
+    previous_progress, previous_progress_artifact = _load_json(
+        root, PREVIOUS_RECOVERY_PROGRESS_PATH
+    )
     if (
         inventory_artifact["sha256"] != HISTORICAL_INVENTORY_SHA256
         or budget.get("active_run_started_utc") is not None
         or budget.get("campaign_id") != "phase03-cadence-first-v1"
         or budget.get("logical_requests") != {"ibe": 123, "skybot": 116, "horizons": 146}
         or budget.get("source_response_bytes_charged") != 535489938
-        or budget.get("archive_product_attempts_charged") != 197
-        or budget.get("archive_product_bytes_charged") <= 1590755230
-        or len(budget.get("archive_product_pairs", [])) != 49
-        or len(budget.get("archive_product_identities", [])) != 82
+        or previous_result_artifact["sha256"]
+        != "e16a0b193d2309ac0af859209070222366267368bd3fe3f2c83bfd3a757afdfb"
+        or previous_result.get("minimum_evaluation", {}).get("minimums_met") is not False
+        or previous_progress.get("status") != "recovery_complete"
+        or previous_progress.get("binding_sha256") != previous_binding_artifact["sha256"]
+        or previous_result.get("continuation_binding", {}).get("sha256")
+        != previous_binding_artifact["sha256"]
+        or previous_binding.get("code", {}).get("clean_head")
+        != "4d8fb545b67e6e2790bd7100375c2436233f2c1b"
+        or previous_binding.get("plan", {}).get("sha256")
+        != "eaa0aff6869e683cfeb77c47b66c1dc158e6a1ba4fecc6b8cf5e92f153d65684"
+        or budget.get("archive_product_attempts_charged") != 519
+        or budget.get("archive_product_bytes_charged") != 10624200670
+        or len(budget.get("archive_product_pairs", [])) != 188
+        or len(budget.get("archive_product_identities", [])) != 375
+        or budget.get("active_seconds_charged") < 23785.913997513006
         or canary.get("status") != "canary_success"
         or canary.get("code_head") != original_binding.get("code", {}).get("clean_head")
         or canary.get("binding_sha256") != original_binding_artifact["sha256"]
@@ -687,8 +723,13 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
     ):
         raise CadenceArchiveRecoveryError("archive_recovery_canary_or_budget_parent_mismatch")
     scope = _recovery_scope(root, inventory, queue)
+    previous_completed = set(previous_progress.get("completed_preparation_attempts", []))
+    if previous_completed != set(
+        previous_result.get("selection_scope", {}).get("recovered_preparation_ids", [])
+    ):
+        raise CadenceArchiveRecoveryError("previous_recovery_progress_result_mismatch")
     return {
-        "schema_name": "phase03_cadence_first_archive_recovery_continuation_binding",
+        "schema_name": "phase03_cadence_first_distinct_preparation_binding",
         "schema_version": 1,
         "campaign_id": "phase03-cadence-first-v1",
         "plan": {"sha256": PLAN_SHA256, "containing_commit": PLAN_COMMIT},
@@ -696,6 +737,9 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
         "config_sha256": config_sha,
         "predecessors": {
             "original_recovery_binding": original_binding_artifact,
+            "previous_continuation_binding": previous_binding_artifact,
+            "previous_cumulative_inventory": previous_result_artifact,
+            "previous_progress": previous_progress_artifact,
             "canary": canary_artifact,
             "historical_inventory": inventory_artifact,
             "preparation_queue": queue_artifact,
@@ -704,16 +748,15 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
             "cadence_freeze": source_info["freeze_artifact"],
         },
         "scope": {
-            "authorized_queue_positions": [1, 32],
+            "distinct_preparation_cap": 32,
+            "first_occurrence_queue_positions": scope["first_queue_positions"],
             "selected_preparation_count": len(scope["selected_preparation_ids"]),
             "recoverable_failed_preparation_count": len(scope["recoverable_preparation_ids"]),
             "selected_preparation_ids": scope["selected_preparation_ids"],
             "recoverable_preparation_ids": scope["recoverable_preparation_ids"],
             "completed_row_not_retried": scope["completed_preparation_id"],
-            "queue_position_33_unresolved_scope_conflict": scope[
-                "unresolved_out_of_scope_preparation"
-            ],
-            "queue_positions_33_35_not_retried": scope["unauthorized_queue_rows"],
+            "newly_authorized_position_33": scope["newly_authorized_position_33"],
+            "queue_positions_34_35_duplicate_and_unprocessed": scope["unauthorized_queue_rows"],
             "object_or_window_substitution": False,
             "new_ibe_skybot_or_preliminary_horizons": 0,
         },
@@ -728,6 +771,8 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
             "unique_product_identities": len(budget["archive_product_identities"]),
             "active_seconds": budget["active_seconds_charged"],
         },
+        "previous_recovery_result_sha256": previous_result_artifact["sha256"],
+        "previous_recovery_progress_sha256": previous_progress_artifact["sha256"],
         "historical_inventory_immutable": True,
         "source_counters_not_reset": True,
     }
@@ -801,7 +846,7 @@ def run_archive_recovery(
         for row in prior_inventory["stage_b"]
     }
     selected_candidates = []
-    for position, row in enumerate(scope["selected_queue_rows"], start=1):
+    for row in scope["selected_queue_rows"]:
         preparation_id = row["preparation_id"]
         if preparation_id == CORRECTED_ID:
             continue
@@ -823,7 +868,7 @@ def run_archive_recovery(
         selected_candidates.append(
             {
                 **row,
-                "original_queue_position": position,
+                "original_queue_position": row["first_queue_position"],
                 "ordered_rows": rows,
                 "schedule": schedule,
                 "preliminary": preliminary,
@@ -908,7 +953,7 @@ def run_archive_recovery(
         "active_seconds": budget.state["active_seconds_charged"],
     }
     recovery_started = time.monotonic()
-    progress_path = root / RECOVERY_ROOT / "progress.json"
+    progress_path = root / DISTINCT_PROGRESS_PATH
     progress_path.parent.mkdir(parents=True, exist_ok=True)
     if progress_path.exists():
         if progress_path.is_symlink():
@@ -923,12 +968,23 @@ def run_archive_recovery(
         ):
             raise CadenceArchiveRecoveryError("archive_recovery_progress_parent_mismatch")
     else:
+        previous_progress, previous_progress_artifact = _load_json(
+            root, PREVIOUS_RECOVERY_PROGRESS_PATH
+        )
+        if (
+            previous_progress.get("status") != "recovery_complete"
+            or len(previous_progress.get("completed_preparation_attempts", [])) != 30
+            or previous_progress.get("binding_sha256")
+            != binding["predecessors"]["previous_continuation_binding"]["sha256"]
+        ):
+            raise CadenceArchiveRecoveryError("previous_recovery_progress_not_reusable")
         progress = {
             "schema_name": "phase03_cadence_first_archive_recovery_progress",
             "schema_version": 1,
             "status": "in_progress",
             "binding_sha256": binding_artifact["sha256"],
             "original_inventory_sha256": HISTORICAL_INVENTORY_SHA256,
+            "previous_progress": previous_progress_artifact,
             "completed_preparation_attempts": [],
             "rows": [],
             "updated_at_utc": _utc_now(),
@@ -1252,15 +1308,16 @@ def run_archive_recovery(
             ),
         },
         "selection_scope": {
-            "authorized_queue_positions": [1, 32],
-            "selected_preparation_count": 31,
-            "failed_preparation_ids_eligible_for_recovery": 30,
+            "distinct_preparation_cap": 32,
+            "first_occurrence_queue_positions": scope["first_queue_positions"],
+            "selected_preparation_count": len(scope["selected_preparation_ids"]),
+            "failed_preparation_ids_eligible_for_recovery": len(
+                scope["recoverable_preparation_ids"]
+            ),
             "recovered_preparation_ids": list(scope["recoverable_preparation_ids"]),
             "completed_row_not_retried": CORRECTED_ID,
-            "queue_position_33_unresolved_scope_conflict": scope[
-                "unresolved_out_of_scope_preparation"
-            ],
-            "queue_positions_33_35_not_retried": scope["unauthorized_queue_rows"],
+            "newly_authorized_position_33": scope["newly_authorized_position_33"],
+            "queue_positions_34_35_duplicate_and_unprocessed": scope["unauthorized_queue_rows"],
             "no_substitution": True,
             "detector_outputs_used": False,
         },
@@ -1285,10 +1342,8 @@ def run_archive_recovery(
             "minimums_met": selection["minimums_met"],
             "selection_counts": selection["selection_counts"],
             "quota_reasons": selection["quota_reasons"],
-            "selected_case_ids": [item["case_id"] for item in selection["cases"]]
-            if selection["minimums_met"]
-            else [],
-            "note": "Only newly recovered same-row candidates are eligible; the historically completed geometry-ineligible row remains a non-retried denominator item.",
+            "selected_case_ids": [item["case_id"] for item in selection["cases"]],
+            "note": "Global stable-order selection over the complete distinct-preparation inventory after recomputing relative crowding.",
         },
         "preparation_funnel": {
             "authorized_failed_preparations": len(scope["recoverable_preparation_ids"]),
