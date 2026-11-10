@@ -143,7 +143,14 @@ def _truth_frames(
             item.get("exposure_id"): item for item in projected if isinstance(item, dict)
         }
         uncertainty_ok = eligibility.get("truth_uncertainty_qualified_by_exposure", [])
-        if len(ephemeris) != 6 or len(window.get("exposures", [])) != 6:
+        if len(ephemeris) != 6:
+            raise NativeDatasetError("native_truth_exposure_cardinality_mismatch")
+        if len(window.get("exposures", [])) != 6:
+            if (
+                eligibility.get("missing_science_wcs")
+                or eligibility.get("available_science_wcs_count", 6) < 6
+            ):
+                continue
             raise NativeDatasetError("native_truth_exposure_cardinality_mismatch")
         if uncertainty_ok and len(uncertainty_ok) != 6:
             raise NativeDatasetError("native_truth_uncertainty_cardinality_mismatch")

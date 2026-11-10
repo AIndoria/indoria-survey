@@ -90,6 +90,16 @@ def test_truth_frame_fails_closed_on_ephemeris_exposure_cardinality():
         _truth_frames({"horizons_prospects": [prospect]}, {"window-1": window})
 
 
+def test_truth_frame_skips_only_recorded_missing_wcs_windows():
+    prospect = _prospect()
+    prospect["eligibility"] = {
+        "available_science_wcs_count": 0,
+        "missing_science_wcs": True,
+        "eligibility_reasons": ["science_wcs_unavailable"],
+    }
+    assert _truth_frames({"horizons_prospects": [prospect]}, {"window-1": {}}) == ({}, [])
+
+
 def test_exposure_identity_parser_is_strict():
     assert _exposure_product_identity("20180624356285:385:1:2:zr") == (
         "20180624356285",
