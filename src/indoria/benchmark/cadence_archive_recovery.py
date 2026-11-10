@@ -1635,7 +1635,9 @@ def reconcile_distinct_preparation_inventory(
             or binding.get("predecessors", {})
             .get("previous_cumulative_inventory", {})
             .get("sha256")
-            != "e16a0b193d2309ac0af859209070222366267368bd3fe3f2c83bfd3a757afdfb"
+            != "a6e9d8817a238659be58db2f0680a475c1441297413e01b2d3854c738f43887d"
+            or parent_inventory.get("artifact_parent_sha256")
+            != "a6e9d8817a238659be58db2f0680a475c1441297413e01b2d3854c738f43887d"
             or initial_counters["logical_requests"] != {"ibe": 123, "skybot": 116, "horizons": 146}
             or initial_counters["source_response_bytes"] != 535489938
             or initial_counters["archive_product_attempts"] != 529
