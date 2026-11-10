@@ -25,7 +25,9 @@ from indoria.experiments.config import load_phase02_config
 from indoria.experiments.provenance import source_identity
 from indoria.phase04.budget import Phase04BudgetLedger, request_identity_sha256
 from indoria.phase04.corpus import canonical_sha256, sha256_file
+from indoria.provenance.manifests import artifact_record
 from indoria.provenance.storage import atomic_json
+from indoria.provenance.storage import request_key as phase00_request_key
 
 ROSTER_PATH = Path("data/derived/phase04/native-roster.json")
 DEFAULT_PROGRESS = Path("data/derived/phase04/native-campaign/product-acquisition.json")
@@ -772,7 +774,32 @@ def run_native_preparation(
 
     for record in metadata_records.values():
         for exposure in parse_csv((root / record["relative_path"]).read_bytes()):
-            row_parent[observation_identity(exposure.row)] = record
+            params = dict(record["request_params"])
+            evidence = record["request_evidence"]
+            projected_evidence = {
+                "request_url": record["request_url"],
+                "canonical_params": params,
+                "request_key": phase00_request_key(record["request_url"], params),
+                "cache_hit": True,
+                "source_service": "irsa_ztf",
+                "url": evidence.get("url"),
+                "status": evidence.get("status"),
+                "response_headers": evidence.get("response_headers", {}),
+                "retrieved_at_utc": evidence.get("retrieved_at_utc"),
+                "attempts": [],
+            }
+            parent = artifact_record(
+                root / record["relative_path"],
+                root,
+                kind="metadata_csv",
+                media_type="text/csv",
+                source_service="irsa_ztf",
+                request_url=record["request_url"],
+                request_params=params,
+                retrieved_at_utc=evidence.get("retrieved_at_utc"),
+                request_evidence=projected_evidence,
+            )
+            row_parent[observation_identity(exposure.row)] = parent
     caps["row_parent"] = row_parent
     caps["metadata_records"] = metadata_records
     caps["product_cache"] = {}
@@ -895,7 +922,7 @@ def run_native_preparation(
                         "selection_influenced_by_truth_or_detector": False,
                     }
                     del prepared
-                except (IndoriaError, ArchiveError, OSError, ValueError) as error:
+                except (IndoriaError, OSError, ValueError, KeyError, TypeError) as error:
                     record = {
                         "ordinal": ordinal,
                         "window_id": wid,
@@ -1092,7 +1119,7 @@ def run_native_candidate_stream(
                     **verified,
                     "selection_influenced_by_candidate_output": False,
                 }
-            except (IndoriaError, OSError, ValueError) as error:
+            except (IndoriaError, OSError, ValueError, KeyError, TypeError) as error:
                 result = {
                     "ordinal": record["ordinal"],
                     "window_id": wid,
