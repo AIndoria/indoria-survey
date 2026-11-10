@@ -301,7 +301,12 @@ def tracklet_record(tracklet, detections: list[Detection] | None = None) -> dict
 
 
 def run_detect_link(
-    root: Path, run_id: str, config: Phase02Config, observations_path: Path
+    root: Path,
+    run_id: str,
+    config: Phase02Config,
+    observations_path: Path,
+    *,
+    prepared_override: list[PreparedExposure] | None = None,
 ) -> dict:
     root = root.resolve()
     obs_path = (root / observations_path).resolve()
@@ -309,7 +314,11 @@ def run_detect_link(
     observation_set = _observation_value(obs_path, root)
     started = time.monotonic()
     prepared: list[PreparedExposure] = []
-    for entry in observation_set["exposures"]:
+    if prepared_override is not None and len(prepared_override) != len(
+        observation_set["exposures"]
+    ):
+        raise FitsError("prepared_override_exposure_count_mismatch")
+    for index, entry in enumerate(observation_set["exposures"]):
         science = (root / entry["science"]["path"]).resolve()
         science.relative_to(root)
         mask_path = (root / entry["mask"]["path"]).resolve()
@@ -319,9 +328,43 @@ def run_detect_link(
             entry["science"]["size_bytes"],
         ) or sha256_file(mask_path) != (entry["mask"]["sha256"], entry["mask"]["size_bytes"]):
             raise FitsError("observation_product_integrity_failure")
-        prepared.append(
-            prepare_exposure(science, mask_path, entry["row"], exposure_id=entry["exposure_id"])
-        )
+        if prepared_override is None:
+            item = prepare_exposure(
+                science, mask_path, entry["row"], exposure_id=entry["exposure_id"]
+            )
+        else:
+            item = prepared_override[index]
+            if (
+                item.exposure_id != entry["exposure_id"]
+                or item.science_path.resolve() != science
+                or item.mask_path.resolve() != mask_path
+                or item.science_sha256 != entry["science"]["sha256"]
+                or item.mask_sha256 != entry["mask"]["sha256"]
+                or item.start_utc != entry["start_utc"]
+                or not math.isclose(
+                    item.start_tai_mjd, float(entry["start_tai_mjd"]), rel_tol=0, abs_tol=1e-10
+                )
+                or not math.isclose(
+                    item.midpoint_tai_mjd,
+                    float(entry["midpoint_tai_mjd"]),
+                    rel_tol=0,
+                    abs_tol=1e-10,
+                )
+                or not math.isclose(
+                    item.exposure_seconds,
+                    float(entry["exposure_seconds"]),
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+                or not math.isclose(
+                    item.seeing_fwhm_px,
+                    float(entry["seeing_fwhm_px"]),
+                    rel_tol=0,
+                    abs_tol=1e-9,
+                )
+            ):
+                raise FitsError("prepared_override_does_not_match_frozen_observation")
+        prepared.append(item)
     if len(prepared) < config.values["linking"]["min_members"]:
         raise FitsError("fewer_than_four_valid_exposures")
     prepared, roi_transforms = _crop_set(prepared, int(config.values["preparation"]["roi_pixels"]))

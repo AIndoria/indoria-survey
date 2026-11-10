@@ -214,7 +214,13 @@ def run_motion(root: Path, args, *, transport=None) -> dict:
             }
         if args.motion_command == "detect-link":
             try:
-                return run_detect_link(root, run_id, config, args.observations)
+                return run_detect_link(
+                    root,
+                    run_id,
+                    config,
+                    args.observations,
+                    prepared_override=getattr(args, "prepared_exposures", None),
+                )
             except BaseException as error:
                 _persist_failed_run(
                     root, run_id, config, "detect-link", error, observations=args.observations

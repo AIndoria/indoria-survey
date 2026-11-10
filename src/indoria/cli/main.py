@@ -272,10 +272,32 @@ def _parser() -> argparse.ArgumentParser:
     phase04_native_prepare.add_argument(
         "--output",
         type=Path,
-        default=Path("data/derived/phase04/native-campaign/prepared-windows.json"),
+        default=Path("data/derived/phase04/native-campaign/native-window-campaign.json"),
     )
     phase04_native_prepare.add_argument("--expected-products-sha256", required=True)
+    phase04_native_prepare.add_argument("--execution-binding-sha256", required=True)
+    phase04_native_prepare.add_argument("--execution-binding-commit", required=True)
     phase04_native_prepare.add_argument("--expected-code-head", required=True)
+    phase04_native_truth = phase04_sub.add_parser("native-truth")
+    phase04_native_truth.add_argument(
+        "--candidate-campaign",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/native-window-campaign.json"),
+    )
+    phase04_native_truth.add_argument(
+        "--products",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/product-acquisition.json"),
+    )
+    phase04_native_truth.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/truth-discovery.json"),
+    )
+    phase04_native_truth.add_argument("--candidate-campaign-sha256", required=True)
+    phase04_native_truth.add_argument("--candidate-freeze-sha256", required=True)
+    phase04_native_truth.add_argument("--candidate-freeze-commit", required=True)
+    phase04_native_truth.add_argument("--expected-code-head", required=True)
     phase04_native_candidates = phase04_sub.add_parser("native-candidates")
     phase04_native_candidates.add_argument(
         "--preparation",

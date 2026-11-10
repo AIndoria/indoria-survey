@@ -79,9 +79,17 @@ class TruthClient:
         attempts_per_request: int = 3,
         initial_request_count: int = 0,
         initial_elapsed_seconds: float = 0.0,
+        cache_directory: Path | None = None,
         transport=None,
     ):
         self.root = root.resolve()
+        self.cache_directory = (
+            (self.root / "data/derived/phase03/truth/requests")
+            if cache_directory is None
+            else (self.root / cache_directory).resolve()
+        )
+        self.cache_directory.relative_to(self.root)
+        self.response_directory = self.cache_directory.parent
         if (
             type(initial_request_count) is not int
             or initial_request_count < 0
@@ -133,7 +141,7 @@ class TruthClient:
         ).hexdigest()
         cached = self.request_cache.get(request_key)
         if cached is None:
-            cache_path = self.root / "data/derived/phase03/truth/requests" / f"{request_key}.json"
+            cache_path = self.cache_directory / f"{request_key}.json"
             if cache_path.exists():
                 try:
                     if cache_path.is_symlink():
@@ -379,11 +387,7 @@ class TruthClient:
                             "interpretation": "SkyBoT 204 means zero objects resolved/found in the requested FoV and epoch",
                             "interpretation_source": "https://ssp.imcce.fr/webservices/skybot/release_notes/",
                         }
-                        cache_path = (
-                            self.root
-                            / "data/derived/phase03/truth/requests"
-                            / f"{request_key}.json"
-                        )
+                        cache_path = self.cache_directory / f"{request_key}.json"
                         atomic_json(
                             cache_path,
                             {
@@ -469,13 +473,11 @@ class TruthClient:
                             "complete_nonempty" if skybot_rows else "complete_empty_http_200"
                         )
                     digest = hashlib.sha256(body).hexdigest()
-                    tempdir = self.root / "data/derived/phase03/.tmp"
+                    tempdir = self.response_directory / ".tmp"
                     tempdir.mkdir(parents=True, exist_ok=True)
                     temp = tempdir / (digest + ".tmp")
                     temp.write_bytes(body)
-                    path = publish(
-                        temp, self.root / "data/derived/phase03/truth", digest, "response"
-                    )
+                    path = publish(temp, self.response_directory, digest, "response")
                     rec = {
                         "response_semantics": response_semantics,
                         "status": response_semantics,
@@ -497,9 +499,7 @@ class TruthClient:
                         "client_elapsed_seconds": time.monotonic() - self.started_at,
                         "cache_hit": False,
                     }
-                    cache_path = (
-                        self.root / "data/derived/phase03/truth/requests" / f"{request_key}.json"
-                    )
+                    cache_path = self.cache_directory / f"{request_key}.json"
                     atomic_json(
                         cache_path,
                         {

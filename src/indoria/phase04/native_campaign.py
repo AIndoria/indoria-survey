@@ -8,6 +8,7 @@ tracklets, model outputs, or known-object truth while acquiring products.
 from __future__ import annotations
 
 import json
+import signal
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -709,19 +710,50 @@ def _charge_processing_time(budget: Phase04BudgetLedger, seconds: float) -> dict
     return budget.charge_counters({"active_seconds": bounded, "automated_wall_seconds": bounded})
 
 
-def run_native_preparation(
+class _ActiveBudgetDeadline(TimeoutError):
+    """One fixed native window stopped at the budget or operator boundary."""
+
+
+def _active_deadline_handler(_signum, _frame):
+    raise _ActiveBudgetDeadline("phase04_active_time_cap_reached")
+
+
+def _active_interrupt_handler(_signum, _frame):
+    raise _ActiveBudgetDeadline("phase04_window_interrupted_by_operator")
+
+
+def _workspace_file_record(root: Path, path: Path) -> dict[str, Any]:
+    resolved = path.resolve(strict=True)
+    resolved.relative_to(root.resolve())
+    digest, size = sha256_file(resolved)
+    return {
+        "path": resolved.relative_to(root.resolve()).as_posix(),
+        "sha256": digest,
+        "size_bytes": size,
+    }
+
+
+def run_native_window_campaign(
     root: Path,
     *,
     products_path: Path,
     output_path: Path,
     expected_products_sha256: str,
+    execution_binding_sha256: str,
+    execution_binding_commit: str,
     expected_code_head: str,
 ) -> dict[str, Any]:
-    """Prepare only complete frozen windows offline with the accepted Phase 02 contract."""
+    """Prepare and run the unchanged Phase 02 engine once per fixed roster window."""
+    from types import SimpleNamespace
+
+    from indoria.cli.motion import run_motion
+
     root = root.resolve()
     identity = source_identity(root)
     if identity.get("git_dirty") is not False or identity.get("git_head") != expected_code_head:
-        raise NativeCampaignError("native_preparation_requires_exact_clean_code")
+        raise NativeCampaignError("native_window_campaign_requires_exact_clean_code")
+    if len(execution_binding_sha256) != 64 or len(execution_binding_commit) != 40:
+        raise NativeCampaignError("native_window_execution_binding_identity_invalid")
     progress = _load_json_with_path(root, products_path)
     products_digest, _ = sha256_file(root / products_path)
     if products_digest != expected_products_sha256:
@@ -740,34 +772,51 @@ def run_native_preparation(
     target.relative_to(root)
     budget = Phase04BudgetLedger(root / "data/derived/phase04/budget-ledger.json")
     window_products = _product_window_state(products)
-    state = {
-        "schema_name": "phase04_native_preparation_inventory",
-        "schema_version": 1,
-        "campaign_id": CAMPAIGN_ID,
-        "status": "in_progress",
-        "created_at_utc": _now(),
-        "code_head": expected_code_head,
-        "roster_sha256": EXPECTED_ROSTER_SHA256,
-        "product_acquisition_path": products_path.as_posix(),
-        "product_acquisition_sha256": expected_products_sha256,
-        "phase02_config_path": PHASE02_CONFIG.as_posix(),
-        "phase02_config_sha256": phase02.source_sha256,
-        "retained_ibe_corpus_sha256": products["retained_ibe_corpus_sha256"],
-        "truth_or_detector_outputs_used_for_window_membership": False,
-        "selection_method": PREPARATION_MODE,
-        "windows": [],
-        "limits": {
-            "native_windows": MAX_NATIVE_WINDOWS,
-            "native_pairs": MAX_PRODUCT_PAIRS,
-            "native_product_identities": MAX_PRODUCT_IDENTITIES,
-            "new_ibe_requests": 0,
-            "network_access": False,
-            "truth_access": False,
-        },
-        "budget_counters_before": budget.snapshot()["counters"],
-    }
     if target.exists():
-        raise NativeCampaignError("native_preparation_inventory_is_immutable")
+        state = _read_json(target)
+        if (
+            state.get("schema_name") != "phase04_native_window_campaign"
+            or state.get("code_head") != expected_code_head
+            or state.get("product_acquisition_sha256") != expected_products_sha256
+            or state.get("execution_binding_sha256") != execution_binding_sha256
+            or state.get("status") not in {"in_progress", "budget_exhausted"}
+            or len(state.get("windows", [])) > MAX_NATIVE_WINDOWS
+        ):
+            raise NativeCampaignError("native_window_campaign_resume_parent_mismatch")
+        state["status"] = "in_progress"
+        state.pop("not_attempted_ordinals", None)
+    else:
+        state = {
+            "schema_name": "phase04_native_window_campaign",
+            "schema_version": 1,
+            "campaign_id": CAMPAIGN_ID,
+            "status": "in_progress",
+            "created_at_utc": _now(),
+            "code_head": expected_code_head,
+            "execution_binding_sha256": execution_binding_sha256,
+            "execution_binding_commit": execution_binding_commit,
+            "roster_sha256": EXPECTED_ROSTER_SHA256,
+            "product_acquisition_path": products_path.as_posix(),
+            "product_acquisition_sha256": expected_products_sha256,
+            "phase02_config_path": PHASE02_CONFIG.as_posix(),
+            "phase02_config_sha256": phase02.source_sha256,
+            "retained_ibe_corpus_sha256": products["retained_ibe_corpus_sha256"],
+            "truth_or_detector_outputs_used_for_window_membership": False,
+            "candidate_outputs_generated_before_truth": True,
+            "selection_method": PREPARATION_MODE,
+            "windows": [],
+            "limits": {
+                "native_windows": MAX_NATIVE_WINDOWS,
+                "native_pairs": MAX_PRODUCT_PAIRS,
+                "native_product_identities": MAX_PRODUCT_IDENTITIES,
+                "new_ibe_requests": 0,
+                "network_access": False,
+                "truth_access": False,
+                "candidate_engine_runs": MAX_NATIVE_WINDOWS,
+            },
+            "budget_counters_before": budget.snapshot()["counters"],
+            "disk_accounted_artifact_paths": [],
+        }
     caps = _native_prep_caps(root, source_info)
     row_parent = {}
     from indoria.archive.irsa import parse_csv
@@ -810,144 +859,334 @@ def run_native_preparation(
     caps["max_bytes"] = MAX_SOURCE_BYTES
     all_rows = list(rows_by_product.values())
     caps["all_rows"] = all_rows
-    row_results: dict[str, dict[str, Any]] = {}
     if progress.get("schema_name") != "phase04_native_product_acquisition":
         raise NativeCampaignError("native_product_acquisition_record_invalid")
-    for ordinal, window in enumerate(roster["windows"]):
+    if len(state["windows"]) > len(roster["windows"]):
+        raise NativeCampaignError("native_window_campaign_progress_exceeds_roster")
+    accounted = set(state.get("disk_accounted_artifact_paths", []))
+    prior_inventory_size = target.stat().st_size if target.exists() else 0
+    for ordinal in range(len(state["windows"]), len(roster["windows"])):
+        window = roster["windows"][ordinal]
         wid = window["window_id"]
         started = time.monotonic()
-        product_result = window_products.get(wid)
-        if product_result is None or not product_result["complete"]:
-            failures = (
-                []
-                if product_result is None
-                else [
-                    {
-                        "product_identity": item.get("product_identity"),
-                        "product_kind": item.get("product_kind"),
-                        "status": item.get("status"),
-                        "failure": item.get("failure"),
-                        "request_evidence": item.get("request_evidence"),
-                    }
-                    for item in product_result["products"]
-                    if item.get("status") not in {"downloaded", "cache_reused"}
-                ]
-            )
-            record = {
-                "ordinal": ordinal,
-                "window_id": wid,
-                "status": "unavailable_incomplete_product_set",
-                "product_failures": failures,
-                "selection_influenced_by_truth_or_detector": False,
-            }
-        else:
-            typed_ids = [
-                (
-                    str(value[0]),
-                    int(value[1]),
-                    int(value[2]),
-                    int(value[3]),
-                    str(value[4]),
+        current_counters = budget.snapshot()["counters"]
+        remaining_active = MAX_ACTIVE_SECONDS - float(current_counters.get("active_seconds", 0))
+        if remaining_active <= 1:
+            state["status"] = "budget_exhausted"
+            state["not_attempted_ordinals"] = list(range(ordinal, len(roster["windows"])))
+            break
+        previous_handler = signal.signal(signal.SIGALRM, _active_deadline_handler)
+        previous_interrupt = signal.signal(signal.SIGINT, _active_interrupt_handler)
+        signal.setitimer(signal.ITIMER_REAL, max(1.0, remaining_active - 1.0))
+        deadline_hit = False
+        run_path = phase02.path_values["runs"] / "phase02" / f"p04-native-{wid}"
+        try:
+            product_result = window_products.get(wid)
+            if product_result is None or not product_result["complete"]:
+                failures = (
+                    []
+                    if product_result is None
+                    else [
+                        {
+                            "product_identity": item.get("product_identity"),
+                            "product_kind": item.get("product_kind"),
+                            "status": item.get("status"),
+                            "failure": item.get("failure"),
+                            "request_evidence": item.get("request_evidence"),
+                        }
+                        for item in product_result["products"]
+                        if item.get("status") not in {"downloaded", "cache_reused"}
+                    ]
                 )
-                for value in window["product_identities"]
-            ]
-            rows = [rows_by_product.get(tuple(map(str, item))) for item in typed_ids]
-            if len(rows) != 6 or any(row is None for row in rows):
                 record = {
                     "ordinal": ordinal,
                     "window_id": wid,
-                    "status": "failed_exact_metadata_join",
-                    "failure": "native_roster_exact_metadata_join_mismatch",
+                    "status": "product_unavailable",
+                    "preparation_status": "unavailable_incomplete_product_set",
+                    "candidate_status": "not_run_product_unavailable",
+                    "product_failures": failures,
                     "selection_influenced_by_truth_or_detector": False,
                 }
             else:
-                try:
-                    caps["candidate_index"] = ordinal + 1
-                    caps["window_selection_evidence"] = {
-                        tuple(observation_identity(row) for row in rows): {
-                            "native_roster_ordinal": ordinal,
-                            "native_window_id": wid,
-                            "roster_sha256": EXPECTED_ROSTER_SHA256,
-                            "pretruth_selection": True,
-                        }
+                typed_ids = [
+                    (
+                        str(value[0]),
+                        int(value[1]),
+                        int(value[2]),
+                        int(value[3]),
+                        str(value[4]),
+                    )
+                    for value in window["product_identities"]
+                ]
+                rows = [rows_by_product.get(tuple(map(str, item))) for item in typed_ids]
+                if len(rows) != 6 or any(row is None for row in rows):
+                    record = {
+                        "ordinal": ordinal,
+                        "window_id": wid,
+                        "status": "metadata_join_failed",
+                        "preparation_status": "failed_exact_metadata_join",
+                        "candidate_status": "not_run_metadata_join_failed",
+                        "failure": "native_roster_exact_metadata_join_mismatch",
+                        "selection_influenced_by_truth_or_detector": False,
                     }
-                    observation, prepared, quality = _prepare_window(
-                        root,
-                        rows,
-                        metadata_records,
-                        phase00,
-                        phase02,
-                        offline=True,
-                        transport=None,
-                        caps=caps,
-                    )
-                    obs_path = (
-                        root / "data/derived/phase04/native-campaign/observations" / f"{wid}.json"
-                    )
-                    obs_path.parent.mkdir(parents=True, exist_ok=True)
-                    if obs_path.exists():
-                        raise NativeCampaignError("native_observation_artifact_is_immutable")
-                    atomic_json(obs_path, observation)
-                    prep_exposures = []
-                    for item in prepared:
-                        geometry = _roi_geometry(item.wcs, item.image.shape)
-                        prep_exposures.append(
-                            {
-                                "exposure_id": item.exposure_id,
-                                "start_utc": item.start_utc,
-                                "start_tai_mjd": item.start_tai_mjd,
-                                "midpoint_tai_mjd": item.midpoint_tai_mjd,
-                                "exposure_seconds": item.exposure_seconds,
-                                "science_sha256": item.science_sha256,
-                                "mask_sha256": item.mask_sha256,
-                                "quality": item.quality,
-                                "roi_geometry": geometry,
+                else:
+                    try:
+                        caps["candidate_index"] = ordinal + 1
+                        caps["window_selection_evidence"] = {
+                            tuple(observation_identity(row) for row in rows): {
+                                "native_roster_ordinal": ordinal,
+                                "native_window_id": wid,
+                                "roster_sha256": EXPECTED_ROSTER_SHA256,
+                                "pretruth_selection": True,
                             }
+                        }
+                        observation, prepared, quality = _prepare_window(
+                            root,
+                            rows,
+                            metadata_records,
+                            phase00,
+                            phase02,
+                            offline=True,
+                            transport=None,
+                            caps=caps,
                         )
-                    record = {
-                        "ordinal": ordinal,
-                        "window_id": wid,
-                        "status": "prepared",
-                        "utc_night": window["utc_night"],
-                        "field_id": window["field_id"],
-                        "exposure_ids": [str(value) for value in window["window_exposure_ids"]],
-                        "product_identities": window["product_identities"],
-                        "observation_set": {
-                            "path": obs_path.relative_to(root).as_posix(),
-                            "sha256": sha256_file(obs_path)[0],
-                            "size_bytes": obs_path.stat().st_size,
-                        },
-                        "quality": quality,
-                        "exposures": prep_exposures,
-                        "selection_influenced_by_truth_or_detector": False,
-                    }
-                    del prepared
-                except (IndoriaError, OSError, ValueError, KeyError, TypeError) as error:
-                    record = {
-                        "ordinal": ordinal,
-                        "window_id": wid,
-                        "status": "preparation_failed",
-                        "product_identities": window["product_identities"],
-                        "failure": f"{type(error).__name__}:{str(error)[:300]}",
-                        "selection_influenced_by_truth_or_detector": False,
-                    }
+                        obs_path = (
+                            root
+                            / "data/derived/phase04/native-campaign/observations"
+                            / f"{wid}.json"
+                        )
+                        obs_path.parent.mkdir(parents=True, exist_ok=True)
+                        if obs_path.exists():
+                            prior_observation = _read_json(obs_path)
+                            if (
+                                prior_observation.get("schema_name") != "observation_set"
+                                or prior_observation.get("temporal_selection", {}).get("method")
+                                != PREPARATION_MODE
+                                or prior_observation.get("temporal_selection", {}).get(
+                                    "selected_identities"
+                                )
+                                != observation["temporal_selection"]["selected_identities"]
+                                or [
+                                    item.get("sha256")
+                                    for item in prior_observation.get("query_artifacts", [])
+                                ]
+                                != [
+                                    item.get("sha256")
+                                    for item in observation.get("query_artifacts", [])
+                                ]
+                            ):
+                                raise NativeCampaignError(
+                                    "native_observation_resume_parent_mismatch"
+                                )
+                            observation = prior_observation
+                        else:
+                            atomic_json(obs_path, observation)
+                        prep_exposures = []
+                        for item in prepared:
+                            geometry = _roi_geometry(item.wcs, item.image.shape)
+                            prep_exposures.append(
+                                {
+                                    "exposure_id": item.exposure_id,
+                                    "start_utc": item.start_utc,
+                                    "start_tai_mjd": item.start_tai_mjd,
+                                    "midpoint_tai_mjd": item.midpoint_tai_mjd,
+                                    "exposure_seconds": item.exposure_seconds,
+                                    "science_sha256": item.science_sha256,
+                                    "mask_sha256": item.mask_sha256,
+                                    "quality": item.quality,
+                                    "roi_geometry": geometry,
+                                }
+                            )
+                        record = {
+                            "ordinal": ordinal,
+                            "window_id": wid,
+                            "status": "prepared",
+                            "preparation_status": "prepared",
+                            "candidate_status": "pending",
+                            "utc_night": window["utc_night"],
+                            "field_id": window["field_id"],
+                            "exposure_ids": [str(value) for value in window["window_exposure_ids"]],
+                            "product_identities": window["product_identities"],
+                            "observation_set": {
+                                "path": obs_path.relative_to(root).as_posix(),
+                                "sha256": sha256_file(obs_path)[0],
+                                "size_bytes": obs_path.stat().st_size,
+                            },
+                            "quality": quality,
+                            "exposures": prep_exposures,
+                            "selection_influenced_by_truth_or_detector": False,
+                        }
+                        observation_sha = sha256_file(obs_path)[0]
+                        if run_path.exists():
+                            try:
+                                verified = _verify_motion_run(
+                                    root,
+                                    run_path,
+                                    observation_sha,
+                                    phase02.normalized_sha256,
+                                )
+                                record["candidate_status"] = "reused_existing_verified_run"
+                                record["candidate_run"] = verified
+                            except NativeCampaignError as error:
+                                failed_manifest = (
+                                    _read_json(run_path / "manifest.json")
+                                    if (run_path / "manifest.json").is_file()
+                                    else {}
+                                )
+                                record["candidate_status"] = "existing_failed_or_invalid_run"
+                                record["candidate_failure"] = failed_manifest.get("error") or str(
+                                    error
+                                )
+                                record["candidate_run_manifest"] = (
+                                    _workspace_file_record(root, run_path / "manifest.json")
+                                    if (run_path / "manifest.json").is_file()
+                                    else None
+                                )
+                        else:
+                            try:
+                                run_motion(
+                                    root,
+                                    SimpleNamespace(
+                                        motion_command="detect-link",
+                                        config=PHASE02_CONFIG,
+                                        run_id=f"p04-native-{wid}",
+                                        observations=Path(obs_path.relative_to(root).as_posix()),
+                                        prepared_exposures=prepared,
+                                    ),
+                                )
+                                record["candidate_run"] = _verify_motion_run(
+                                    root,
+                                    run_path,
+                                    observation_sha,
+                                    phase02.normalized_sha256,
+                                )
+                                record["candidate_status"] = "complete"
+                            except (
+                                IndoriaError,
+                                OSError,
+                                ValueError,
+                                KeyError,
+                                TypeError,
+                            ) as error:
+                                record["candidate_status"] = "failed"
+                                record["candidate_failure"] = (
+                                    f"{type(error).__name__}:{str(error)[:300]}"
+                                )
+                                record["candidate_run_manifest"] = (
+                                    _workspace_file_record(root, run_path / "manifest.json")
+                                    if (run_path / "manifest.json").is_file()
+                                    else None
+                                )
+                        del prepared
+                    except _ActiveBudgetDeadline as error:
+                        deadline_hit = True
+                        record = {
+                            "ordinal": ordinal,
+                            "window_id": wid,
+                            "status": "active_budget_interrupted",
+                            "preparation_status": "interrupted_or_incomplete",
+                            "candidate_status": "interrupted_or_incomplete",
+                            "failure": str(error),
+                            "product_identities": window["product_identities"],
+                            "phase02_run_manifest": (
+                                _workspace_file_record(root, run_path / "manifest.json")
+                                if (run_path / "manifest.json").is_file()
+                                else None
+                            ),
+                            "selection_influenced_by_truth_or_detector": False,
+                        }
+                    except (IndoriaError, OSError, ValueError, KeyError, TypeError) as error:
+                        record = {
+                            "ordinal": ordinal,
+                            "window_id": wid,
+                            "status": "preparation_failed",
+                            "preparation_status": "preparation_failed",
+                            "candidate_status": "not_run_preparation_failed",
+                            "product_identities": window["product_identities"],
+                            "failure": f"{type(error).__name__}:{str(error)[:300]}",
+                            "phase02_run_manifest": (
+                                _workspace_file_record(root, run_path / "manifest.json")
+                                if (run_path / "manifest.json").is_file()
+                                else None
+                            ),
+                            "selection_influenced_by_truth_or_detector": False,
+                        }
+        except _ActiveBudgetDeadline as error:
+            deadline_hit = True
+            record = {
+                "ordinal": ordinal,
+                "window_id": wid,
+                "status": "active_budget_interrupted",
+                "preparation_status": "interrupted_or_incomplete",
+                "candidate_status": "interrupted_or_incomplete",
+                "failure": str(error),
+                "product_identities": window["product_identities"],
+                "phase02_run_manifest": (
+                    _workspace_file_record(root, run_path / "manifest.json")
+                    if (run_path / "manifest.json").is_file()
+                    else None
+                ),
+                "selection_influenced_by_truth_or_detector": False,
+            }
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
+            signal.signal(signal.SIGINT, previous_interrupt)
         elapsed = time.monotonic() - started
         record["elapsed_seconds"] = elapsed
         state["windows"].append(record)
-        row_results[wid] = record
+        new_artifacts = []
+        if record.get("observation_set"):
+            new_artifacts.append(record["observation_set"]["path"])
+        candidate_run = record.get("candidate_run")
+        if candidate_run:
+            new_artifacts.append(candidate_run["manifest"]["path"])
+            new_artifacts.extend(item["path"] for item in candidate_run["outputs"].values())
+        if record.get("candidate_run_manifest"):
+            new_artifacts.append(record["candidate_run_manifest"]["path"])
+        if record.get("phase02_run_manifest"):
+            new_artifacts.append(record["phase02_run_manifest"]["path"])
+        for relative in sorted(set(new_artifacts) - accounted):
+            artifact_path = root / relative
+            if artifact_path.is_file() and not artifact_path.is_symlink():
+                record.setdefault("disk_artifacts", []).append(
+                    _workspace_file_record(root, artifact_path)
+                )
+                accounted.add(relative)
+        state["disk_accounted_artifact_paths"] = sorted(accounted)
         atomic_json(target, state)
-        budget_state = _charge_processing_time(budget, elapsed)
+        inventory_growth = max(0, target.stat().st_size - prior_inventory_size)
+        prior_inventory_size = target.stat().st_size
+        new_disk_bytes = sum(item["size_bytes"] for item in record.get("disk_artifacts", []))
+        budget_state = budget.charge_counters(
+            {
+                "active_seconds": elapsed,
+                "automated_wall_seconds": elapsed,
+                "disk_bytes": new_disk_bytes + inventory_growth,
+            }
+        )
         state["budget_counters_after_last_window"] = budget_state["counters"]
         atomic_json(target, state)
-        if budget_state["counters"].get("active_seconds", 0) >= MAX_ACTIVE_SECONDS:
+        if deadline_hit or budget_state["counters"].get("active_seconds", 0) >= MAX_ACTIVE_SECONDS:
             state["not_attempted_ordinals"] = list(range(ordinal + 1, len(roster["windows"])))
             state["status"] = "budget_exhausted"
             break
-    state["status"] = (
-        state.get("status") if state.get("status") == "budget_exhausted" else "complete"
-    )
+    if state.get("status") != "budget_exhausted":
+        state["status"] = "complete"
     state["completed_at_utc"] = _now()
-    state["prepared_window_count"] = sum(item["status"] == "prepared" for item in state["windows"])
+    state["prepared_window_count"] = sum(
+        item.get("preparation_status") == "prepared" for item in state["windows"]
+    )
+    state["completed_candidate_run_count"] = sum(
+        item.get("candidate_status") in {"complete", "reused_existing_verified_run"}
+        for item in state["windows"]
+    )
+    state["candidate_count"] = sum(
+        int(item.get("candidate_run", {}).get("candidate_count", 0)) for item in state["windows"]
+    )
+    state["tracklet_count"] = sum(
+        int(item.get("candidate_run", {}).get("tracklet_count", 0)) for item in state["windows"]
+    )
     state["unavailable_or_failed_window_count"] = (
         len(state["windows"]) - state["prepared_window_count"]
     )
@@ -960,6 +1199,8 @@ def run_native_preparation(
         "size_bytes": size,
         "status": state["status"],
         "prepared_windows": state["prepared_window_count"],
+        "completed_candidate_runs": state["completed_candidate_run_count"],
+        "candidate_count": state["candidate_count"],
         "unavailable_or_failed_windows": state["unavailable_or_failed_window_count"],
         "budget_counters": state["budget_counters_final"],
     }

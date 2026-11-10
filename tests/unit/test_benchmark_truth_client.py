@@ -44,6 +44,35 @@ def test_truth_client_reuses_exact_request_by_hash_within_and_across_runs(tmp_pa
     restarted.close()
 
 
+def test_truth_client_can_isolate_a_new_campaign_cache_namespace(tmp_path):
+    body = json.dumps(
+        [
+            {
+                "Num": "123",
+                "Class": "MBA",
+                "RA (deg)": 12.5,
+                "DEC (deg)": -1.25,
+            }
+        ]
+    ).encode()
+
+    def handler(request):
+        return httpx.Response(200, content=body, request=request)
+
+    cache = tmp_path / "data/derived/phase04/truth/requests"
+    client = TruthClient(
+        tmp_path,
+        cache_directory=cache.relative_to(tmp_path),
+        transport=httpx.MockTransport(handler),
+    )
+    path, evidence = client.get(SKYBOT_URL, [("TIME", "2018-08-15T04:33:27.065Z")])
+    client.close()
+    assert path is not None
+    assert path.is_relative_to(tmp_path / "data/derived/phase04/truth")
+    assert (cache / f"{evidence['request_key']}.json").is_file()
+    assert not (tmp_path / "data/derived/phase03/truth").exists()
+
+
 def test_truth_client_request_cache_key_includes_all_parameters(tmp_path):
     bodies = iter((b'{"result":"first"}', b'{"result":"second"}'))
     sent = []

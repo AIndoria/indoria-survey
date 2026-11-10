@@ -96,14 +96,30 @@ def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
             transport=transport,
         )
     if args.phase04_command == "native-prepare":
-        from indoria.phase04.native_campaign import run_native_preparation
+        from indoria.phase04.native_campaign import run_native_window_campaign
 
-        return run_native_preparation(
+        return run_native_window_campaign(
             root,
             products_path=args.products,
             output_path=args.output,
             expected_products_sha256=args.expected_products_sha256,
+            execution_binding_sha256=args.execution_binding_sha256,
+            execution_binding_commit=args.execution_binding_commit,
             expected_code_head=args.expected_code_head,
+        )
+    if args.phase04_command == "native-truth":
+        from indoria.phase04.native_truth import run_native_truth_discovery
+
+        return run_native_truth_discovery(
+            root,
+            candidate_campaign_path=args.candidate_campaign,
+            products_path=args.products,
+            output_path=args.output,
+            candidate_campaign_sha256=args.candidate_campaign_sha256,
+            candidate_freeze_sha256=args.candidate_freeze_sha256,
+            candidate_freeze_commit=args.candidate_freeze_commit,
+            expected_code_head=args.expected_code_head,
+            transport=transport,
         )
     if args.phase04_command == "native-candidates":
         from indoria.phase04.native_campaign import run_native_candidate_stream
