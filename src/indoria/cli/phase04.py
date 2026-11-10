@@ -132,6 +132,19 @@ def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
             expected_preparation_sha256=args.expected_preparation_sha256,
             expected_code_head=args.expected_code_head,
         )
+    if args.phase04_command == "native-samples":
+        from indoria.phase04.native_dataset import build_native_dataset
+
+        return build_native_dataset(
+            root,
+            candidate_freeze_path=args.candidate_freeze,
+            samples_path=args.samples,
+            tensors_path=args.tensors,
+            splits_path=args.splits,
+            duplicate_edges_path=args.duplicate_edges,
+            parents_path=args.parents,
+            expected_code_head=args.expected_code_head,
+        )
     if args.phase04_command == "diagnose-phase03":
         value = build_phase03_attrition_diagnostic(root)
         path = _workspace_path(root, args.output)

@@ -170,6 +170,47 @@ def test_native_product_identity_cap_blocks_before_request_reservation(tmp_path)
         )
 
 
+def test_disk_artifact_accounting_is_hash_addressed_and_idempotent(tmp_path):
+    ledger = Phase04BudgetLedger(tmp_path / "budget.json")
+    evidence = [
+        {"path": "data/a", "sha256": "a" * 64, "size_bytes": 12},
+        {"path": "data/b", "sha256": "b" * 64, "size_bytes": 34},
+    ]
+    first = ledger.charge_disk_artifacts(
+        event_id="truth-run-1",
+        artifacts=evidence,
+        reason="new immutable truth response cache and derived output",
+    )
+    assert first["counters"]["disk_bytes"] == 46
+    assert first["disk_accounting_events"][0]["artifact_count"] == 2
+    replay = ledger.charge_disk_artifacts(
+        event_id="truth-run-1",
+        artifacts=list(reversed(evidence)),
+        reason="new immutable truth response cache and derived output",
+    )
+    assert replay["counters"]["disk_bytes"] == 46
+    with pytest.raises(BudgetLedgerError, match="disk_accounting_event_identity_conflict"):
+        ledger.charge_disk_artifacts(
+            event_id="truth-run-1",
+            artifacts=[{"path": "data/a", "sha256": "c" * 64, "size_bytes": 12}],
+            reason="new immutable truth response cache and derived output",
+        )
+
+
+def test_disk_artifact_accounting_rejects_duplicate_paths(tmp_path):
+    ledger = Phase04BudgetLedger(tmp_path / "budget.json")
+    artifacts = [
+        {"path": "data/a", "sha256": "a" * 64, "size_bytes": 12},
+        {"path": "data/a", "sha256": "a" * 64, "size_bytes": 12},
+    ]
+    with pytest.raises(BudgetLedgerError, match="disk_accounting_artifact_path_duplicate"):
+        ledger.charge_disk_artifacts(
+            event_id="dup",
+            artifacts=artifacts,
+            reason="new artifact",
+        )
+
+
 def test_request_uri_with_legacy_incomplete_identity_cannot_be_repeated(tmp_path):
     path = tmp_path / "budget.json"
     atomic_json(

@@ -310,3 +310,86 @@ class Phase04BudgetLedger:
                 raise BudgetLedgerError(str(error)) from error
             atomic_json(self.path, state)
             return state
+
+    def charge_disk_artifacts(
+        self,
+        *,
+        event_id: str,
+        artifacts: list[dict[str, Any]],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Charge newly retained artifact bytes once, with hash-addressed evidence.
+
+        ``artifacts`` must describe only files created by the named event. A
+        repeated call with identical evidence is idempotent; reusing an event
+        ID for different bytes fails closed.
+        """
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise BudgetLedgerError("disk_accounting_event_id_invalid")
+        if not isinstance(reason, str) or not reason.strip():
+            raise BudgetLedgerError("disk_accounting_reason_invalid")
+        if not isinstance(artifacts, list):
+            raise BudgetLedgerError("disk_accounting_artifacts_invalid")
+        normalized = []
+        for item in artifacts:
+            if not isinstance(item, dict):
+                raise BudgetLedgerError("disk_accounting_artifact_invalid")
+            path, digest, size = item.get("path"), item.get("sha256"), item.get("size_bytes")
+            if (
+                not isinstance(path, str)
+                or not path
+                or not isinstance(digest, str)
+                or len(digest) != 64
+                or any(char not in "0123456789abcdef" for char in digest)
+                or type(size) is not int
+                or size < 0
+            ):
+                raise BudgetLedgerError("disk_accounting_artifact_invalid")
+            normalized.append({"path": path, "sha256": digest, "size_bytes": size})
+        if len({item["path"] for item in normalized}) != len(normalized):
+            raise BudgetLedgerError("disk_accounting_artifact_path_duplicate")
+        normalized.sort(key=lambda item: item["path"])
+        evidence_sha256 = canonical_sha256(normalized)
+        delta_bytes = sum(item["size_bytes"] for item in normalized)
+        with self._locked():
+            state = self._load()
+            events = state.setdefault("disk_accounting_events", [])
+            if not isinstance(events, list):
+                raise BudgetLedgerError("disk_accounting_events_invalid")
+            existing = next((row for row in events if row.get("event_id") == event_id), None)
+            if existing is not None:
+                if (
+                    existing.get("artifacts_sha256") != evidence_sha256
+                    or existing.get("delta_bytes") != delta_bytes
+                    or existing.get("reason") != reason
+                ):
+                    raise BudgetLedgerError("disk_accounting_event_identity_conflict")
+                return state
+            previous_sha256 = canonical_sha256(state)
+            state["counters"]["disk_bytes"] = state["counters"].get("disk_bytes", 0) + delta_bytes
+            event = {
+                "event_id": event_id,
+                "reason": reason,
+                "artifacts_sha256": evidence_sha256,
+                "artifact_count": len(normalized),
+                "delta_bytes": delta_bytes,
+                "artifacts": normalized,
+                "updated_at_utc": _utc_now(),
+            }
+            events.append(event)
+            state.setdefault("revision_history", []).append(
+                {
+                    "previous_ledger_sha256": previous_sha256,
+                    "reason": reason,
+                    "delta": {"disk_bytes": delta_bytes},
+                    "disk_accounting_event_id": event_id,
+                    "artifacts_sha256": evidence_sha256,
+                    "updated_at_utc": event["updated_at_utc"],
+                }
+            )
+            try:
+                validate_budget_ledger(state)
+            except CorpusError as error:
+                raise BudgetLedgerError(str(error)) from error
+            atomic_json(self.path, state)
+            return state

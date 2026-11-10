@@ -312,6 +312,34 @@ def _parser() -> argparse.ArgumentParser:
     )
     phase04_native_candidates.add_argument("--expected-preparation-sha256", required=True)
     phase04_native_candidates.add_argument("--expected-code-head", required=True)
+    phase04_native_samples = phase04_sub.add_parser("native-samples")
+    phase04_native_samples.add_argument("--candidate-freeze", type=Path, required=True)
+    phase04_native_samples.add_argument(
+        "--samples",
+        type=Path,
+        default=Path("data/derived/phase04/vault/native-samples-corrected-1.json"),
+    )
+    phase04_native_samples.add_argument(
+        "--tensors",
+        type=Path,
+        default=Path("data/derived/phase04/vault/native-cutouts-corrected-1.npz"),
+    )
+    phase04_native_samples.add_argument(
+        "--splits",
+        type=Path,
+        default=Path("data/derived/phase04/vault/native-splits-corrected-1.json"),
+    )
+    phase04_native_samples.add_argument(
+        "--duplicate-edges",
+        type=Path,
+        default=Path("data/derived/phase04/vault/native-duplicate-edges-corrected-1.json"),
+    )
+    phase04_native_samples.add_argument(
+        "--parents",
+        type=Path,
+        default=Path("data/derived/phase04/vault/native-corpus-parents-corrected-1.json"),
+    )
+    phase04_native_samples.add_argument("--expected-code-head", required=True)
     phase04_alerts = phase04_sub.add_parser("alert-listing")
     phase04_alerts.add_argument(
         "--output", type=Path, default=Path("data/derived/phase04/alert-listing.json")

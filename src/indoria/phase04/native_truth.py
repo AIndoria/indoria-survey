@@ -270,6 +270,60 @@ def _geometry_failure_rows(items: list[Any]) -> list[dict]:
     return failures
 
 
+def _retained_file_snapshot(root: Path, directories: list[Path]) -> dict[str, tuple[str, int]]:
+    """Hash existing immutable truth-cache files before a bounded run."""
+    snapshot: dict[str, tuple[str, int]] = {}
+    for directory in directories:
+        if not directory.exists():
+            continue
+        for path in sorted(directory.rglob("*")):
+            if path.is_symlink():
+                raise NativeTruthError("native_truth_cache_symlink_rejected")
+            if path.is_file():
+                resolved = path.resolve()
+                resolved.relative_to(root.resolve())
+                snapshot[path.relative_to(root).as_posix()] = sha256_file(path)
+    return snapshot
+
+
+def _charge_new_truth_files(
+    root: Path,
+    *,
+    budget: Phase04BudgetLedger,
+    before: dict[str, tuple[str, int]],
+    directories: list[Path],
+    output_path: Path,
+    event_id: str,
+) -> dict[str, Any]:
+    """Charge exact new cache/output files without resetting prior accounting."""
+    after = _retained_file_snapshot(root, directories)
+    artifacts = []
+    for relative, identity in sorted(after.items()):
+        prior = before.get(relative)
+        if prior is not None:
+            if prior != identity:
+                raise NativeTruthError("native_truth_cache_existing_artifact_changed")
+            continue
+        artifacts.append({"path": relative, "sha256": identity[0], "size_bytes": identity[1]})
+    output_relative = output_path.resolve().relative_to(root.resolve()).as_posix()
+    output_identity = sha256_file(output_path)
+    if output_relative in before:
+        raise NativeTruthError("native_truth_output_preexisted_at_disk_accounting")
+    if output_relative not in {item["path"] for item in artifacts}:
+        artifacts.append(
+            {
+                "path": output_relative,
+                "sha256": output_identity[0],
+                "size_bytes": output_identity[1],
+            }
+        )
+    return budget.charge_disk_artifacts(
+        event_id=event_id,
+        artifacts=artifacts,
+        reason="new immutable native truth request-cache and result artifacts",
+    )
+
+
 def _truth_source_descriptor(path: Path | None, evidence: dict | None) -> dict | None:
     if evidence is None:
         return None
@@ -338,6 +392,12 @@ def run_native_truth_discovery(
     target.relative_to(root)
     if target.exists():
         raise NativeTruthError("native_truth_discovery_is_immutable")
+    cache_directories = [
+        root / "data/derived/phase04/truth/requests",
+        root / "data/derived/phase04/truth/sha256",
+    ]
+    disk_before = _retained_file_snapshot(root, cache_directories)
+    disk_event_id = f"native-truth:{output_path.as_posix()}"
 
     roster = _read_json(root / ROSTER_PATH)
     if sha256_file(root / ROSTER_PATH)[0] != EXPECTED_ROSTER_SHA256:
@@ -676,7 +736,16 @@ def run_native_truth_discovery(
             bool(item.get("eligibility", {}).get("eligible_truth_window"))
             for item in state["horizons_prospects"]
         )
+        state["disk_accounting_event_id"] = disk_event_id
         atomic_json(target, state)
+        charged = _charge_new_truth_files(
+            root,
+            budget=budget,
+            before=disk_before,
+            directories=cache_directories,
+            output_path=target,
+            event_id=disk_event_id,
+        )
     finally:
         charge_nonrequest_processing()
         client.close()
@@ -687,5 +756,5 @@ def run_native_truth_discovery(
         "stage_a_complete": state["stage_a_complete_count"],
         "horizons_requests": state["actual_request_counts"]["horizons"],
         "eligible_truth_windows": state["eligible_truth_window_count"],
-        "budget_counters": state["budget_counters_final"],
+        "budget_counters": charged["counters"],
     }
