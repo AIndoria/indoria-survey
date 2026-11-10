@@ -147,6 +147,29 @@ def test_logical_request_cap_blocks_before_request_reservation(tmp_path):
         )
 
 
+def test_native_product_identity_cap_blocks_before_request_reservation(tmp_path):
+    path = tmp_path / "budget.json"
+    atomic_json(
+        path,
+        {
+            "schema_name": "phase04_campaign_budget_ledger",
+            "schema_version": 1,
+            "campaign_id": "phase04-v1",
+            "counters": {"native_product_identities": 384},
+            "requests": [],
+            "pending_attempts": [],
+        },
+    )
+    with pytest.raises(BudgetLedgerError, match="budget_exceeded:native_product_identities"):
+        Phase04BudgetLedger(path).reserve_request(
+            identity_sha256=_identity("native-product"),
+            request_uri=_uri("native-product"),
+            service="irsa_ztf_native_products",
+            logical_counter="native_product_identities",
+            max_response_bytes=10,
+        )
+
+
 def test_request_uri_with_legacy_incomplete_identity_cannot_be_repeated(tmp_path):
     path = tmp_path / "budget.json"
     atomic_json(

@@ -81,6 +81,18 @@ def _fetch_listing(*, transport=None) -> tuple[int, dict[str, str], bytes, bool]
 
 def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
     root = root.resolve()
+    if args.phase04_command == "native-products":
+        from indoria.phase04.native_campaign import run_native_product_acquisition
+
+        return run_native_product_acquisition(
+            root,
+            commitment_sha256=args.roster_commitment_sha256,
+            planning_commit=args.planning_commit,
+            expected_code_head=args.expected_code_head,
+            roster_path=args.roster,
+            progress_path=args.progress,
+            transport=transport,
+        )
     if args.phase04_command == "diagnose-phase03":
         value = build_phase03_attrition_diagnostic(root)
         path = _workspace_path(root, args.output)

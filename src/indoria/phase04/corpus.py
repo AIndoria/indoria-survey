@@ -183,6 +183,7 @@ class BudgetCaps:
     decoded_native_stamps: int = 30_000
     native_windows: int = 32
     native_pairs: int = 192
+    native_product_identities: int = 384
     skybot_requests: int = 32
     horizons_requests: int = 64
     source_bytes: int = 30 * 1024**3
@@ -221,6 +222,7 @@ def validate_budget_ledger(ledger: Mapping[str, Any], caps: BudgetCaps | None = 
         "decoded_native_stamps": caps.decoded_native_stamps,
         "native_windows": caps.native_windows,
         "native_pairs": caps.native_pairs,
+        "native_product_identities": caps.native_product_identities,
         "skybot_requests": caps.skybot_requests,
         "horizons_requests": caps.horizons_requests,
         "source_bytes": caps.source_bytes,

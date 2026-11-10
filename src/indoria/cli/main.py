@@ -249,6 +249,18 @@ def _parser() -> argparse.ArgumentParser:
     phase04_roster.add_argument(
         "--output", type=Path, default=Path("data/derived/phase04/native-roster.json")
     )
+    phase04_native_products = phase04_sub.add_parser("native-products")
+    phase04_native_products.add_argument(
+        "--roster", type=Path, default=Path("data/derived/phase04/native-roster.json")
+    )
+    phase04_native_products.add_argument(
+        "--progress",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/product-acquisition.json"),
+    )
+    phase04_native_products.add_argument("--roster-commitment-sha256", required=True)
+    phase04_native_products.add_argument("--planning-commit", required=True)
+    phase04_native_products.add_argument("--expected-code-head", required=True)
     phase04_alerts = phase04_sub.add_parser("alert-listing")
     phase04_alerts.add_argument(
         "--output", type=Path, default=Path("data/derived/phase04/alert-listing.json")
