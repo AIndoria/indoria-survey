@@ -90,6 +90,20 @@ def test_cadence_first_observation_selection_schema_is_supported_and_strict():
         _observation_selection_mode({**selection, "method": "unapproved_method"})
 
 
+def test_phase04_frozen_roster_selection_schema_is_supported_and_strict():
+    selection = {
+        "method": "phase04_frozen_roster_pretruth_v1",
+        "member_count": 6,
+        "selected_identities": [],
+        "skipped_intervening": [],
+    }
+    assert _observation_selection_mode(selection) == "phase04_frozen_roster_pretruth_v1"
+
+    selection["object_aware_ordering"] = {"pretruth_selection": True}
+    with pytest.raises(ValueError, match="invalid temporal selection fields"):
+        _observation_selection_mode(selection)
+
+
 def test_terminal_retryable_product_failures_are_run_local_classifiable_evidence():
     assert retryable_terminal_request(
         {

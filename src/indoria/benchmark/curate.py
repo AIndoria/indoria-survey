@@ -722,7 +722,10 @@ def _prepare_window(
                 "source_census_sha256": caps["census_sha256"],
             }
         )
-    if "window_selection_evidence" in caps:
+    if (
+        "window_selection_evidence" in caps
+        and selection_mode == "object_aware_first_most_proximity_v1"
+    ):
         selection["object_aware_ordering"] = caps["window_selection_evidence"].get(
             tuple(observation_identity(row) for row in window), {}
         )

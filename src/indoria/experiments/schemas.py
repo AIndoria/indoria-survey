@@ -1240,6 +1240,7 @@ def _observation_selection_mode(selection: object) -> str:
     elif method in {
         "object_aware_first_most_proximity_v1",
         "cadence_first_predeclared_six_exposure_v1",
+        "phase04_frozen_roster_pretruth_v1",
     }:
         expected = {"method", "member_count", "selected_identities", "skipped_intervening"}
     else:
