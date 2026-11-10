@@ -123,3 +123,19 @@ def test_product_window_state_preserves_complete_and_failed_window_identity():
     assert len(value["w0"]["products"]) == 12
     assert value["w1"]["complete"] is False
     assert len(value["w1"]["products"]) == 12
+
+
+def test_native_preparation_caps_initialize_cache_reuse_evidence(monkeypatch, tmp_path):
+    source = tmp_path / "population.json"
+    source.write_text("{}\n")
+    monkeypatch.setattr(
+        native_campaign,
+        "_load_source_population",
+        lambda _root: ({"population_path": source}, {}, {}),
+    )
+
+    caps = native_campaign._native_prep_caps(tmp_path, {"population_path": source})
+
+    assert caps["product_cache_reused"] == []
+    assert caps["max_unique_pairs"] == 192
+    assert caps["max_products"] == 384

@@ -658,6 +658,7 @@ def _native_prep_caps(root: Path, source_info: dict[str, Any]) -> dict[str, Any]
         "product_identities": set(),
         "max_products": MAX_PRODUCT_IDENTITIES,
         "product_cache": {},
+        "product_cache_reused": [],
         "unavailable_products": {},
         "transferred_bytes": 0,
         "transferred_bytes_this_run": 0,
