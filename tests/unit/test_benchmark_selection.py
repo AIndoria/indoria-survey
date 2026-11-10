@@ -151,3 +151,43 @@ def test_object_aware_quotas_enforce_independence_and_keep_outcomes_out():
     assert result["unique_objects"] == result["unique_windows"] == 8
     with pytest.raises(ValueError, match="cannot consume detector outcomes"):
         select_object_aware_cases([{**cases[0], "recovered": True}])
+
+
+def test_object_aware_selection_continues_after_rejection_within_stratum():
+    cases = []
+    for index in range(4):
+        day = index + 1
+        exposure = [f"201808{day:02d}000000", 540, 10, 1, "zr"]
+        cases.append(
+            {
+                "case_id": f"case-{index}",
+                "object_number": index + 1,
+                "window_id": f"window-{index}",
+                "physical_window_id": f"window-{index}",
+                "window_start_utc": f"2018-08-{day:02d}T00:00:00Z",
+                "utc_night": f"2018-08-{day:02d}",
+                "pool_hash_rank": f"{index:064x}",
+                "product_tuple": [exposure],
+                "exposure_identities": [exposure],
+                "detector_filter_night_group": [540, 10, 1, "zr", f"2018-08-{day:02d}"],
+                "strata": ["slow"],
+            }
+        )
+    cases[2]["exposure_identities"] = cases[0]["exposure_identities"]
+
+    result = select_object_aware_cases(
+        cases,
+        target_cases=3,
+        minimum_cases=3,
+        minimum_objects=3,
+        minimum_windows=3,
+        minimum_nights=2,
+        minimum_strata=1,
+        minimum_bright_clean=0,
+    )
+
+    assert [row["case_id"] for row in result["cases"]] == ["case-0", "case-1", "case-3"]
+    assert result["minimums_met"] is True
+    assert {row["case_id"]: row["reason"] for row in result["quota_reasons"]}["case-2"] == (
+        "overlapping_exposure_identity"
+    )

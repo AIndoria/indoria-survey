@@ -248,22 +248,24 @@ def select_object_aware_cases(
                 break
             if stratum_counts[tag] >= 3:
                 continue
-            case = next(
-                (
-                    item
-                    for item in ordered
-                    if primary[id(item)] == tag and id(item) not in selection_reasons
-                ),
-                None,
-            )
-            if case is None:
-                continue
-            reason = independence_reason(case)
-            if reason:
-                selection_reasons[id(case)] = reason
-                continue
-            add_case(case, tag)
-            progressed = True
+            while stratum_counts[tag] < 3:
+                case = next(
+                    (
+                        item
+                        for item in ordered
+                        if primary[id(item)] == tag and id(item) not in selection_reasons
+                    ),
+                    None,
+                )
+                if case is None:
+                    break
+                reason = independence_reason(case)
+                if reason:
+                    selection_reasons[id(case)] = reason
+                    continue
+                add_case(case, tag)
+                progressed = True
+                break
         if not progressed:
             break
 

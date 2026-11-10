@@ -640,22 +640,24 @@ def _select_cadence_cases(cases: list[dict], selection: dict) -> dict:
                 break
             if counts[tag] >= 3:
                 continue
-            item = next(
-                (
-                    candidate
-                    for candidate in ordered
-                    if primary[id(candidate)] == tag and id(candidate) not in reasons
-                ),
-                None,
-            )
-            if item is None:
-                continue
-            issue = rejection(item)
-            if issue:
-                reasons[id(item)] = issue
-            else:
+            while counts[tag] < 3:
+                item = next(
+                    (
+                        candidate
+                        for candidate in ordered
+                        if primary[id(candidate)] == tag and id(candidate) not in reasons
+                    ),
+                    None,
+                )
+                if item is None:
+                    break
+                issue = rejection(item)
+                if issue:
+                    reasons[id(item)] = issue
+                    continue
                 add(item, tag)
                 progressed = True
+                break
         if not progressed:
             break
     for item in ordered:

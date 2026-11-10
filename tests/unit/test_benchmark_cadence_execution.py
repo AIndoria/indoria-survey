@@ -130,6 +130,36 @@ def test_case_selection_is_deterministic_and_meets_frozen_minimums():
     ]
 
 
+def test_case_selection_continues_past_rejected_candidate_in_same_stratum():
+    cases = [
+        _case(0, strata=["slow"]),
+        _case(1, strata=["slow"]),
+        _case(2, strata=["slow"]),
+        _case(3, strata=["slow"]),
+    ]
+    cases[2]["exposure_identities"] = cases[0]["exposure_identities"]
+    selection = {
+        "target_cases": 3,
+        "minimum_cases": 3,
+        "minimum_objects": 3,
+        "minimum_windows": 3,
+        "minimum_nights": 2,
+        "minimum_strata": 1,
+        "minimum_bright_clean": 0,
+        "max_cases_per_object": 2,
+        "max_cases_per_window": 1,
+        "max_cases_per_night": 3,
+    }
+
+    result = _select_cadence_cases(cases, selection)
+
+    assert [row["case_id"] for row in result["cases"]] == ["case-0", "case-1", "case-3"]
+    assert result["minimums_met"] is True
+    assert {row["case_id"]: row["reason"] for row in result["quota_reasons"]}["case-2"] == (
+        "overlapping_exposure_identity"
+    )
+
+
 def test_missing_skybot_position_error_uses_frozen_quarter_degree_substitute():
     from astropy.time import Time, TimeDelta
 
