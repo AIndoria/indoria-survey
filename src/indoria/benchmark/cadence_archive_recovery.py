@@ -2246,7 +2246,7 @@ def freeze_reconciled_distinct_preparation_inventory(
     if (
         reconciled.get("schema_name") != "phase03_cadence_first_distinct_preparation_inventory"
         or reconciled.get("schema_version") != 1
-        or reconciled.get("status") != "success"
+        or reconciled.get("status") != "reconciled_complete"
         or reconciled.get("plan") != {"sha256": PLAN_SHA256, "containing_commit": PLAN_COMMIT}
         or reconciled.get("minimum_evaluation", {}).get("minimums_met") is not True
         or reconciled.get("truth_or_detector_outcomes_used_for_curation") is not False
