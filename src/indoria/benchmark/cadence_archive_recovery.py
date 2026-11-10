@@ -699,7 +699,7 @@ def derive_archive_recovery_continuation_binding(root: Path, config_path: Path) 
         or budget.get("logical_requests") != {"ibe": 123, "skybot": 116, "horizons": 146}
         or budget.get("source_response_bytes_charged") != 535489938
         or previous_result_artifact["sha256"]
-        != "e16a0b193d2309ac0af859209070222366267368bd3fe3f2c83bfd3a757afdfb"
+        != "a6e9d8817a238659be58db2f0680a475c1441297413e01b2d3854c738f43887d"
         or previous_result.get("minimum_evaluation", {}).get("minimums_met") is not False
         or previous_progress.get("status") != "recovery_complete"
         or previous_progress.get("binding_sha256") != previous_binding_artifact["sha256"]
