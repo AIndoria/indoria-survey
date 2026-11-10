@@ -107,6 +107,9 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
                     "midpoint_prediction": {
                         "ra_deg": fixture_truth["truth"][i]["ra_deg"],
                         "dec_deg": fixture_truth["truth"][i]["dec_deg"],
+                        "ellipse_major_3sigma_arcsec": 0.6,
+                        "ellipse_minor_3sigma_arcsec": 0.3,
+                        "ellipse_theta_deg": 25.0,
                     },
                 }
                 for i, item in enumerate(observation["exposures"])
@@ -254,6 +257,19 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
     assert scores["case_scores"][0]["truth_appearances"] == 6
     assert scores["case_scores"][0]["recovered"] is True
     assert scores["case_scores"][0]["strata"] == ["synthetic_engineering_only"]
+    velocity_vectors = [
+        row["velocity_residual_east_north_arcsec_min"]
+        for row in scores["case_scores"][0]["tracklets"]
+        if row["velocity_residual_east_north_arcsec_min"] is not None
+    ]
+    assert velocity_vectors
+    expected_velocity_rms = (
+        sum(east**2 + north**2 for east, north in velocity_vectors) / len(velocity_vectors)
+    ) ** 0.5
+    assert scores["metrics"]["velocity_residual_rms_arcsec_min"] == pytest.approx(
+        expected_velocity_rms
+    )
+    assert scores["metrics"]["normalized_squared_astrometric_residual_median"] is not None
     score_path = tmp_path / "scores/phase03.json"
     score_path.parent.mkdir(parents=True)
     atomic_json(score_path, scores)

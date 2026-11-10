@@ -1,8 +1,10 @@
 import numpy as np
+import pytest
 
 from indoria.benchmark.score import (
     _assign_tracklets,
     _maximum_cardinality_minimum_distance,
+    _velocity_residual_matrix,
     _weighted_truth_velocity,
     angular_separation_arcsec,
     match_detections,
@@ -23,10 +25,56 @@ def test_unique_assignment_and_unmatched_accounting():
     assert len(r["matches"]) == 1 and len(r["unmatched_truth"]) == 1
 
 
+def test_no_astrometric_match_and_no_tracklet_recovery_are_preserved():
+    result = match_detections(
+        [{"ra_deg": 1.0, "dec_deg": 0.0}],
+        [{"ra_deg": 2.0, "dec_deg": 0.0}],
+        radius_arcsec=2.0,
+    )
+    assert result["matches"] == []
+    assert result["unmatched_truth"] == [0]
+    assert result["unmatched_candidates"] == [0]
+    assert not recovery([], exposure_count=6, span_minutes=50.0)
+
+
 def test_recovery_needs_four_truth_members_and_span():
     rows = [{"truth_match": True, "exposure_id": str(i)} for i in range(4)]
     assert recovery(rows, 4, 20)
     assert not recovery(rows[:3], 4, 30)
+
+
+def test_velocity_residual_matrix_has_stable_empty_single_and_multiple_shapes():
+    empty = _velocity_residual_matrix([])
+    assert empty.shape == (0, 2)
+
+    one = _velocity_residual_matrix([{"velocity_residual_east_north_arcsec_min": [3.0, 4.0]}])
+    assert one.shape == (1, 2)
+    np.testing.assert_array_equal(one, [[3.0, 4.0]])
+
+    many = _velocity_residual_matrix(
+        [
+            {"velocity_residual_east_north_arcsec_min": [3.0, 4.0]},
+            {"velocity_residual_east_north_arcsec_min": [-1.0, 2.0]},
+            {"velocity_residual_east_north_arcsec_min": None},
+        ]
+    )
+    assert many.shape == (2, 2)
+    np.testing.assert_array_equal(many, [[3.0, 4.0], [-1.0, 2.0]])
+    expected_rms = np.sqrt(np.mean(np.sum(many**2, axis=1)))
+    assert expected_rms == np.sqrt((25.0 + 5.0) / 2.0)
+
+
+@pytest.mark.parametrize("value", ([1.0], [1.0, 2.0, 3.0], [[1.0, 2.0]], [1.0, np.nan]))
+def test_velocity_residual_matrix_rejects_malformed_or_nonfinite_vectors(value):
+    with pytest.raises(ValueError, match="velocity residual must be"):
+        _velocity_residual_matrix([{"velocity_residual_east_north_arcsec_min": value}])
+
+
+def test_zero_velocity_residual_is_preserved_as_zero_vector():
+    result = _velocity_residual_matrix([{"velocity_residual_east_north_arcsec_min": [0.0, 0.0]}])
+    assert result.shape == (1, 2)
+    np.testing.assert_array_equal(result, [[0.0, 0.0]])
+    assert np.sqrt(np.mean(np.sum(result**2, axis=1))) == 0.0
 
 
 def test_detection_assignment_maximizes_valid_edge_count_before_distance():

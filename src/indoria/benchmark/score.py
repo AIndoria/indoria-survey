@@ -494,6 +494,20 @@ def _tracklet_edges_for_window(
     }
 
 
+def _velocity_residual_matrix(tracklets: list[dict]) -> np.ndarray:
+    """Return finite east/north velocity residuals as an ``(N, 2)`` matrix."""
+    vectors = []
+    for tracklet in tracklets:
+        value = tracklet["velocity_residual_east_north_arcsec_min"]
+        if value is None:
+            continue
+        vector = np.asarray(value, dtype=float)
+        if vector.shape != (2,) or not np.all(np.isfinite(vector)):
+            raise ValueError("velocity residual must be a finite east/north vector of shape (2,)")
+        vectors.append(vector)
+    return np.stack(vectors, axis=0) if vectors else np.empty((0, 2), dtype=float)
+
+
 def score_benchmark(
     workspace: Path,
     input_freeze: dict,
@@ -756,14 +770,8 @@ def score_benchmark(
         if score["astrometric_residuals_east_north_arcsec"]
     ]
     residuals = np.concatenate(arrays, axis=0) if arrays else np.empty((0, 2))
-    velocity_arrays = [
-        np.asarray(tracklet["velocity_residual_east_north_arcsec_min"], dtype=float)
-        for score in scores
-        for tracklet in score["tracklets"]
-        if tracklet["velocity_residual_east_north_arcsec_min"] is not None
-    ]
-    velocity_residuals = (
-        np.concatenate(velocity_arrays, axis=0) if velocity_arrays else np.empty((0, 2))
+    velocity_residuals = _velocity_residual_matrix(
+        [tracklet for score in scores for tracklet in score["tracklets"]]
     )
     normalized_values = [
         value for score in scores for value in score["normalized_squared_astrometric_residuals"]
