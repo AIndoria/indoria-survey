@@ -146,7 +146,9 @@ def replay_benchmark(
     if not offline:
         raise ValueError("Phase 03 replay requires explicit --offline")
     root = workspace.resolve()
-    path = manifest_path.resolve(strict=True)
+    path = (manifest_path if manifest_path.is_absolute() else root / manifest_path).resolve(
+        strict=True
+    )
     path.relative_to(root)
     record = validate_record(json.loads(path.read_text("utf-8")))
     if record["schema_name"] == "benchmark_freeze":

@@ -247,3 +247,18 @@ bundles and a fresh Freeze B. Push and verify the Freeze B commitment before
 running those bundles through `benchmark run-all`; after `benchmark freeze-outputs`,
 push Freeze C and wait for coordinator verification before revealing truth or
 invoking the scorer.
+# Final cadence-first retained-campaign verification
+
+The enabled public Phase 03 integration validates the completed cadence-first-v1 retained artifacts and performs deterministic offline score replay. It never starts curation, discovery, downloads, selection, blind execution or new scoring. Missing frozen artifacts fail the test.
+
+Set `INDORIA_RUN_PHASE03=1` to enable it. `INDORIA_PHASE03_RETAINED_ROOT` points at the campaign workspace containing `data/derived/phase03-cadence-first-v1/` and `runs/phase03/scores/`; `INDORIA_PHASE03_GOVERNANCE_ROOT` points at a governance evidence root containing the scorer correction freeze under `reports/evidence/phase03/`. Both paths may point to a copied workspace and have no compiled-in machine-specific default beyond the current project checkout. The test blocks socket connections itself; also run with pytest's socket blocking:
+
+```sh
+INDORIA_RUN_PHASE03=1 \
+INDORIA_PHASE03_RETAINED_ROOT=/path/to/retained-workspace \
+INDORIA_PHASE03_GOVERNANCE_ROOT=/path/to/governance-evidence \
+uv run --locked pytest -q --disable-socket -m integration tests/integration/test_phase03_public.py
+```
+
+The fixture verifies Freeze B/C, coordinator and scorer-correction provenance, all frozen output hashes, the sealed score and unchanged campaign budgets, then replays the sealed score from retained truth without network. Run once against the original retained workspace and once against a relocated copy of the required artifacts. This integration does not rerun the blind engine or produce an alternate score.
+
