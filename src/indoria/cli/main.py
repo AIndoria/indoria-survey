@@ -297,6 +297,7 @@ def _parser() -> argparse.ArgumentParser:
     phase04_native_truth.add_argument("--candidate-campaign-sha256", required=True)
     phase04_native_truth.add_argument("--candidate-freeze-sha256", required=True)
     phase04_native_truth.add_argument("--candidate-freeze-commit", required=True)
+    phase04_native_truth.add_argument("--expected-candidate-code-head", required=True)
     phase04_native_truth.add_argument("--expected-code-head", required=True)
     phase04_native_candidates = phase04_sub.add_parser("native-candidates")
     phase04_native_candidates.add_argument(

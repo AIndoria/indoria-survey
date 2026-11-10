@@ -118,6 +118,7 @@ def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
             candidate_campaign_sha256=args.candidate_campaign_sha256,
             candidate_freeze_sha256=args.candidate_freeze_sha256,
             candidate_freeze_commit=args.candidate_freeze_commit,
+            expected_candidate_code_head=args.expected_candidate_code_head,
             expected_code_head=args.expected_code_head,
             transport=transport,
         )

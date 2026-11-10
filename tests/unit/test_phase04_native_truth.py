@@ -1,6 +1,6 @@
 import pytest
 
-from indoria.phase04.native_truth import NativeTruthError, numbered_shortlist
+from indoria.phase04.native_truth import NativeTruthError, _product_maps, numbered_shortlist
 
 
 def test_native_truth_shortlist_is_numeric_and_permutation_independent():
@@ -25,3 +25,22 @@ def test_native_truth_shortlist_rejects_conflicting_duplicate_number():
     ]
     with pytest.raises(NativeTruthError, match="skybot_duplicate_number_conflicting_positions"):
         numbered_shortlist(rows)
+
+
+def test_native_geometry_index_keeps_science_separate_from_mask():
+    science = {
+        "window_id": "window-1",
+        "exposure_id": "exposure-1",
+        "product_kind": "science",
+        "path": "science.fits",
+    }
+    mask = {
+        "window_id": "window-1",
+        "exposure_id": "exposure-1",
+        "product_kind": "mask",
+        "path": "mask.fits",
+    }
+    indexed = _product_maps({"products": [science, mask]})
+
+    assert indexed[("window-1", "exposure-1", "science")] == science
+    assert indexed[("window-1", "exposure-1", "mask")] == mask

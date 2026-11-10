@@ -215,10 +215,12 @@ def _metadata_rows_for_window(window: dict, rows_by_product: dict) -> list[dict]
 
 
 def _product_maps(products: dict) -> dict:
-    by_window_exposure = {}
+    by_window_exposure_and_kind = {}
     for item in products.get("products", []):
-        by_window_exposure[(item["window_id"], str(item["exposure_id"]))] = item
-    return by_window_exposure
+        by_window_exposure_and_kind[
+            (item["window_id"], str(item["exposure_id"]), item.get("product_kind"))
+        ] = item
+    return by_window_exposure_and_kind
 
 
 def _load_window_geometries(
@@ -228,9 +230,7 @@ def _load_window_geometries(
     for product_identity, exposure_id, row in zip(
         window["product_identities"], window["window_exposure_ids"], rows, strict=True
     ):
-        record = products_by_window_exposure.get((window["window_id"], str(exposure_id)))
-        if record is not None and record.get("product_kind") != "science":
-            record = None
+        record = products_by_window_exposure.get((window["window_id"], str(exposure_id), "science"))
         if record is not None and list(record.get("product_identity", [])) != list(
             product_identity
         ):
@@ -305,6 +305,7 @@ def run_native_truth_discovery(
     candidate_campaign_sha256: str,
     candidate_freeze_sha256: str,
     candidate_freeze_commit: str,
+    expected_candidate_code_head: str,
     expected_code_head: str,
     transport=None,
 ) -> dict[str, Any]:
@@ -315,15 +316,18 @@ def run_native_truth_discovery(
         raise NativeTruthError("native_truth_requires_exact_clean_candidate_code")
     if len(candidate_campaign_sha256) != 64 or len(candidate_freeze_sha256) != 64:
         raise NativeTruthError("native_truth_freeze_digest_invalid")
-    if len(candidate_freeze_commit) != 40:
-        raise NativeTruthError("native_truth_freeze_commit_invalid")
+    if any(
+        len(value) != 40 or any(char not in "0123456789abcdef" for char in value)
+        for value in (candidate_freeze_commit, expected_candidate_code_head, expected_code_head)
+    ):
+        raise NativeTruthError("native_truth_code_or_freeze_commit_invalid")
     candidate_file = root / candidate_campaign_path
     if sha256_file(candidate_file)[0] != candidate_campaign_sha256:
         raise NativeTruthError("native_candidate_campaign_parent_hash_mismatch")
     candidate_campaign = _read_json(candidate_file)
     if (
         candidate_campaign.get("schema_name") != "phase04_native_window_campaign"
-        or candidate_campaign.get("code_head") != expected_code_head
+        or candidate_campaign.get("code_head") != expected_candidate_code_head
         or candidate_campaign.get("roster_sha256") != EXPECTED_ROSTER_SHA256
         or len(candidate_campaign.get("windows", [])) != MAX_NATIVE_WINDOWS
         or candidate_campaign.get("truth_or_detector_outputs_used_for_window_membership")
@@ -384,6 +388,7 @@ def run_native_truth_discovery(
         "code_head": expected_code_head,
         "candidate_campaign_path": candidate_campaign_path.as_posix(),
         "candidate_campaign_sha256": candidate_campaign_sha256,
+        "candidate_code_head": expected_candidate_code_head,
         "candidate_freeze_sha256": candidate_freeze_sha256,
         "candidate_freeze_commit": candidate_freeze_commit,
         "roster_sha256": EXPECTED_ROSTER_SHA256,
@@ -402,6 +407,17 @@ def run_native_truth_discovery(
         },
         "budget_counters_before": counters,
     }
+    processing_seconds = 0.0
+    processing_started = time.monotonic()
+
+    def charge_nonrequest_processing() -> None:
+        nonlocal processing_seconds, processing_started
+        elapsed = max(0.0, time.monotonic() - processing_started)
+        if elapsed:
+            budget.charge_counters({"active_seconds": elapsed, "automated_wall_seconds": elapsed})
+            processing_seconds += elapsed
+        processing_started = time.monotonic()
+
     source_bytes, source_evidence = load_i41_observatory_source(root)
     try:
         for ordinal, window in enumerate(roster["windows"]):
@@ -456,6 +472,7 @@ def run_native_truth_discovery(
                 state["skybot_windows"].append(stage)
                 atomic_json(target, state)
                 continue
+            charge_nonrequest_processing()
             path, evidence, failure, replay = _request_truth(
                 client=client,
                 budget=budget,
@@ -463,6 +480,7 @@ def run_native_truth_discovery(
                 params=params,
                 operation_id=f"native/skybot/{ordinal:02d}/{window['window_id']}",
             )
+            processing_started = time.monotonic()
             stage["request_evidence"] = evidence
             stage["request_replayed_from_exact_cache"] = replay
             stage["response"] = _truth_source_descriptor(path, evidence)
@@ -519,6 +537,7 @@ def run_native_truth_discovery(
                     continue
                 params = horizons_params(int(object_number), midpoints)
                 request_key = _request_key(HORIZONS_URL, params)
+                charge_nonrequest_processing()
                 path, evidence, failure, replay = _request_truth(
                     client=client,
                     budget=budget,
@@ -528,6 +547,7 @@ def run_native_truth_discovery(
                         f"native/horizons/{ordinal:02d}/{window['window_id']}/{int(object_number)}"
                     ),
                 )
+                processing_started = time.monotonic()
                 total_horizons = int(budget.snapshot()["counters"].get("horizons_requests", 0))
                 result = {
                     "ordinal": ordinal,
@@ -628,6 +648,8 @@ def run_native_truth_discovery(
                 atomic_json(target, state)
         state["status"] = "complete"
         state["completed_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        charge_nonrequest_processing()
+        state["nonrequest_processing_seconds"] = processing_seconds
         state["budget_counters_final"] = budget.snapshot()["counters"]
         final_requests = [
             item
@@ -656,6 +678,7 @@ def run_native_truth_discovery(
         )
         atomic_json(target, state)
     finally:
+        charge_nonrequest_processing()
         client.close()
     return {
         "artifact": target.relative_to(root).as_posix(),
