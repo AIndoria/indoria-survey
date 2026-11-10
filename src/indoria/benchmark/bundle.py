@@ -99,7 +99,13 @@ def export_bundle(
     copied = set()
 
     def copy_artifact(art):
-        rel = Path(art["path"])
+        # Phase 02 observation-set query artifacts use the archive schema's
+        # ``relative_path`` key, while file and bundle descriptors use
+        # ``path``. Accept both without rewriting the observation record.
+        artifact_path = art.get("path", art.get("relative_path"))
+        if not isinstance(artifact_path, str):
+            raise TypeError("bundle artifact path is missing")
+        rel = Path(artifact_path)
         if rel.is_absolute() or ".." in rel.parts:
             raise ValueError("artifact path escape")
         src = source_root / rel

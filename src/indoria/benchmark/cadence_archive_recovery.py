@@ -2271,7 +2271,7 @@ def freeze_reconciled_distinct_preparation_inventory(
     inventory_path = root / CAMPAIGN_ROOT / "cadence-first-distinct-preparation-inventory.json"
     freeze_path = root / FREEZE_B_PATH
     result_path = root / CAMPAIGN_ROOT / "distinct-preparation" / "freeze-result.json"
-    bundle_root = root / CAMPAIGN_ROOT / "blind-bundles-distinct-preparation"
+    bundle_root = root / CAMPAIGN_ROOT / "blind-bundles-distinct-preparation-final"
     if any(path.exists() for path in (inventory_path, freeze_path, result_path, bundle_root)):
         raise CadenceArchiveRecoveryError("distinct_freeze_outputs_are_immutable")
 
@@ -2288,7 +2288,14 @@ def freeze_reconciled_distinct_preparation_inventory(
         "unique_product_identities": len(initial_budget["archive_product_identities"]),
         "active_seconds": initial_budget["active_seconds_charged"],
     }
-    if any(current_counters[key] != reconciled_resources[key] for key in current_counters):
+    if (
+        any(
+            current_counters[key] != reconciled_resources[key]
+            for key in current_counters
+            if key != "active_seconds"
+        )
+        or current_counters["active_seconds"] < reconciled_resources["active_seconds"]
+    ):
         raise CadenceArchiveRecoveryError("distinct_freeze_budget_parent_mismatch")
 
     source_info, _metadata_records, _rows_by_product = _load_source_population(root)

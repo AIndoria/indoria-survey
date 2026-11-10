@@ -344,3 +344,31 @@ def test_synthetic_bundle_blind_run_freeze_then_score(monkeypatch, tmp_path):
         offline=True,
     )
     assert relocated_score_replay["scoring_recomputed"] is True
+
+
+def test_bundle_exports_archive_query_artifact_relative_path(tmp_path):
+    """Cadence-first Phase 02 metadata parents retain the archive schema path key."""
+    observation = json.loads(
+        (PROJECT / "data/fixtures/phase02/observation-set.json").read_text("utf-8")
+    )
+    metadata_path = PROJECT / "data/fixtures/ztf-science/metadata.csv"
+    metadata_sha, metadata_size = sha256_file(metadata_path)
+    query_artifact = {
+        "kind": "metadata_csv",
+        "relative_path": metadata_path.relative_to(PROJECT).as_posix(),
+        "sha256": metadata_sha,
+        "size_bytes": metadata_size,
+    }
+    observation["query_artifacts"] = [query_artifact]
+    bundle_dir = tmp_path / "relative-query-artifact-bundle"
+    bundle = export_bundle(
+        PROJECT,
+        bundle_dir,
+        observation,
+        PROJECT / "configs/phase02/detect-link.toml",
+        engine_head="a" * 40,
+        engine_plan_sha256=observation["plan_sha256"],
+    )
+    exported = json.loads((bundle_dir / bundle["observation_set"]).read_text("utf-8"))
+    assert exported["query_artifacts"] == [query_artifact]
+    assert any(item["path"] == query_artifact["relative_path"] for item in bundle["inputs"])
