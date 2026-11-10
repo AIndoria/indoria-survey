@@ -88,6 +88,8 @@ def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
             root,
             commitment_sha256=args.roster_commitment_sha256,
             planning_commit=args.planning_commit,
+            execution_binding_sha256=args.execution_binding_sha256,
+            execution_binding_commit=args.execution_binding_commit,
             expected_code_head=args.expected_code_head,
             roster_path=args.roster,
             progress_path=args.progress,

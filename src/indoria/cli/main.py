@@ -260,6 +260,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     phase04_native_products.add_argument("--roster-commitment-sha256", required=True)
     phase04_native_products.add_argument("--planning-commit", required=True)
+    phase04_native_products.add_argument("--execution-binding-sha256", required=True)
+    phase04_native_products.add_argument("--execution-binding-commit", required=True)
     phase04_native_products.add_argument("--expected-code-head", required=True)
     phase04_alerts = phase04_sub.add_parser("alert-listing")
     phase04_alerts.add_argument(

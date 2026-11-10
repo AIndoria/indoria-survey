@@ -69,6 +69,8 @@ def validate_native_roster(
     expected_roster_sha256: str = EXPECTED_ROSTER_SHA256,
     commitment_sha256: str,
     planning_commit: str,
+    execution_binding_sha256: str,
+    execution_binding_commit: str,
     expected_code_head: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Require the exact selected roster and a clean code identity before I/O."""
@@ -102,12 +104,22 @@ def validate_native_roster(
         char not in "0123456789abcdef" for char in planning_commit
     ):
         raise NativeCampaignError("native_roster_planning_commit_invalid")
+    if len(execution_binding_sha256) != 64 or any(
+        char not in "0123456789abcdef" for char in execution_binding_sha256
+    ):
+        raise NativeCampaignError("native_execution_binding_digest_invalid")
+    if len(execution_binding_commit) != 40 or any(
+        char not in "0123456789abcdef" for char in execution_binding_commit
+    ):
+        raise NativeCampaignError("native_execution_binding_commit_invalid")
     return roster, {
         "roster_path": resolved.relative_to(root).as_posix(),
         "roster_sha256": roster_artifact_sha,
         "roster_record_sha256": roster["record_sha256"],
         "planning_roster_commitment_sha256": commitment_sha256,
         "planning_roster_commit": planning_commit,
+        "execution_binding_sha256": execution_binding_sha256,
+        "execution_binding_commit": execution_binding_commit,
         "code_head": identity["git_head"],
     }
 
@@ -191,6 +203,8 @@ def _load_or_create_progress(
             or value.get("frozen_roster_sha256") != binding["roster_sha256"]
             or value.get("roster_commitment_sha256") != binding["planning_roster_commitment_sha256"]
             or value.get("planning_commit") != binding["planning_roster_commit"]
+            or value.get("execution_binding_sha256") != binding["execution_binding_sha256"]
+            or value.get("execution_binding_commit") != binding["execution_binding_commit"]
             or value.get("code_head") != binding["code_head"]
             or value.get("queue_identity_sha256")
             != canonical_sha256(
@@ -220,6 +234,8 @@ def _load_or_create_progress(
         "frozen_roster_record_sha256": binding["roster_record_sha256"],
         "roster_commitment_sha256": binding["planning_roster_commitment_sha256"],
         "planning_commit": binding["planning_roster_commit"],
+        "execution_binding_sha256": binding["execution_binding_sha256"],
+        "execution_binding_commit": binding["execution_binding_commit"],
         "code_head": binding["code_head"],
         "retained_ibe_corpus_sha256": sha256_file(
             root / "data/derived/phase03-cadence-first-v1/ibe-corpus.json"
@@ -268,6 +284,8 @@ def run_native_product_acquisition(
     *,
     commitment_sha256: str,
     planning_commit: str,
+    execution_binding_sha256: str,
+    execution_binding_commit: str,
     expected_code_head: str,
     roster_path: Path = ROSTER_PATH,
     progress_path: Path = DEFAULT_PROGRESS,
@@ -280,6 +298,8 @@ def run_native_product_acquisition(
         roster_path=roster_path,
         commitment_sha256=commitment_sha256,
         planning_commit=planning_commit,
+        execution_binding_sha256=execution_binding_sha256,
+        execution_binding_commit=execution_binding_commit,
         expected_code_head=expected_code_head,
     )
     queue, _rows, windows = native_product_queue(root, roster)
