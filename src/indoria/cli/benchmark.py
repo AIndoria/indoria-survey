@@ -194,6 +194,16 @@ def run_benchmark(root: Path, args, *, archive_transport=None, truth_transport=N
             args.config,
             parent_inventory_path=args.parent_inventory,
         )
+    if args.benchmark_command == "cadence-first-distinct-freeze":
+        from indoria.benchmark.cadence_archive_recovery import (
+            freeze_reconciled_distinct_preparation_inventory,
+        )
+
+        return freeze_reconciled_distinct_preparation_inventory(
+            root,
+            args.config,
+            reconciled_inventory_path=args.reconciled_inventory,
+        )
     if args.benchmark_command == "cadence-first-preflight":
         from indoria.benchmark.cadence_first import (
             assert_live_metadata_source_ready,

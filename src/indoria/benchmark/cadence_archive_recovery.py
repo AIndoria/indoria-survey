@@ -53,7 +53,7 @@ from indoria.benchmark.truth_client import TruthClient
 from indoria.config import load_config as load_phase00_config
 from indoria.errors import ArchiveError, IntegrityError
 from indoria.experiments.config import load_phase02_config
-from indoria.experiments.provenance import source_identity
+from indoria.experiments.provenance import environment_identity, source_identity
 from indoria.provenance.hashing import sha256_file
 from indoria.provenance.storage import atomic_json
 
@@ -2200,4 +2200,340 @@ def reconcile_distinct_preparation_inventory(
         return result
     finally:
         if not budget_closed:
+            budget.close()
+
+
+def freeze_reconciled_distinct_preparation_inventory(
+    root: Path,
+    config_path: Path,
+    *,
+    reconciled_inventory_path: Path | None = None,
+) -> dict:
+    """Export neutral bundles and Freeze B from the reviewed offline reconciliation.
+
+    This path performs no source requests and never re-runs image preparation or
+    truth screening. It replays the frozen global selector over the immutable
+    reconciliation, verifies its parent budget and cadence commitment, then
+    creates the ordinary cadence-first Freeze B artifacts for the accepted blind
+    runner.
+    """
+    import subprocess
+    import time
+
+    from indoria.benchmark.bundle import export_bundle
+    from indoria.benchmark.cadence_binding import (
+        FREEZE_PATH,
+        POPULATION_COMMITMENT_PATH,
+        validate_private_population_commitment,
+    )
+    from indoria.benchmark.cadence_execution import (
+        FREEZE_B_PATH,
+        _select_cadence_cases,
+    )
+    from indoria.benchmark.schemas import validate_record, verify_artifact
+
+    root = root.resolve()
+    source = source_identity(root)
+    if source.get("git_dirty") is not False or not isinstance(source.get("git_head"), str):
+        raise CadenceArchiveRecoveryError("distinct_freeze_requires_clean_code")
+    config, config_sha = load_campaign_config(root, config_path)
+    reconciled_path = reconciled_inventory_path or DISTINCT_RECONCILED_INVENTORY_PATH
+    reconciled_path = reconciled_path if reconciled_path.is_absolute() else root / reconciled_path
+    reconciled_path = reconciled_path.resolve(strict=True)
+    reconciled_path.relative_to(root)
+    reconciled_sha, reconciled_size = sha256_file(reconciled_path)
+    reconciled = json.loads(reconciled_path.read_text("utf-8"))
+    if (
+        reconciled.get("schema_name") != "phase03_cadence_first_distinct_preparation_inventory"
+        or reconciled.get("schema_version") != 1
+        or reconciled.get("status") != "success"
+        or reconciled.get("plan") != {"sha256": PLAN_SHA256, "containing_commit": PLAN_COMMIT}
+        or reconciled.get("minimum_evaluation", {}).get("minimums_met") is not True
+        or reconciled.get("truth_or_detector_outcomes_used_for_curation") is not False
+        or reconciled.get("config_sha256") != config_sha
+        or reconciled.get("historical_artifacts_unchanged") is not True
+    ):
+        raise CadenceArchiveRecoveryError("distinct_freeze_reconciliation_invalid")
+    if reconciled.get("artifact", {}).get("sha256") not in (None, reconciled_sha):
+        raise CadenceArchiveRecoveryError("distinct_freeze_reconciliation_digest_mismatch")
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", reconciled["code_head"], source["git_head"]],
+            cwd=root,
+            check=True,
+            capture_output=True,
+        )
+    except (KeyError, OSError, subprocess.CalledProcessError) as error:
+        raise CadenceArchiveRecoveryError(
+            "distinct_freeze_code_not_descended_from_reconciliation"
+        ) from error
+
+    inventory_path = root / CAMPAIGN_ROOT / "cadence-first-distinct-preparation-inventory.json"
+    freeze_path = root / FREEZE_B_PATH
+    result_path = root / CAMPAIGN_ROOT / "distinct-preparation" / "freeze-result.json"
+    bundle_root = root / CAMPAIGN_ROOT / "blind-bundles-distinct-preparation"
+    if any(path.exists() for path in (inventory_path, freeze_path, result_path, bundle_root)):
+        raise CadenceArchiveRecoveryError("distinct_freeze_outputs_are_immutable")
+
+    initial_budget = json.loads((root / EXECUTION_BUDGET_PATH).read_text("utf-8"))
+    if initial_budget.get("active_run_started_utc") is not None:
+        raise CadenceArchiveRecoveryError("campaign_budget_already_active")
+    reconciled_resources = reconciled["source_and_resource_accounting"]["after_reconciliation"]
+    current_counters = {
+        "logical_requests": dict(initial_budget["logical_requests"]),
+        "source_response_bytes": initial_budget["source_response_bytes_charged"],
+        "archive_product_attempts": initial_budget["archive_product_attempts_charged"],
+        "archive_product_bytes": initial_budget["archive_product_bytes_charged"],
+        "unique_exposure_pairs": len(initial_budget["archive_product_pairs"]),
+        "unique_product_identities": len(initial_budget["archive_product_identities"]),
+        "active_seconds": initial_budget["active_seconds_charged"],
+    }
+    if any(current_counters[key] != reconciled_resources[key] for key in current_counters):
+        raise CadenceArchiveRecoveryError("distinct_freeze_budget_parent_mismatch")
+
+    source_info, _metadata_records, _rows_by_product = _load_source_population(root)
+    original_freeze = source_info["freeze"]
+    original_commitment = validate_private_population_commitment(
+        root,
+        current_code_head=original_freeze["code_head"],
+        freeze_sha256=source_info["freeze_artifact"]["sha256"],
+    )
+    phase02 = load_phase02_config(root / config["engine"]["config_path"], root)
+    if phase02.source_sha256 != config["engine"]["config_sha256"]:
+        raise CadenceArchiveRecoveryError("accepted_phase02_engine_config_digest_mismatch")
+
+    candidates = reconciled.get("inventory_cases")
+    if not isinstance(candidates, list) or len(candidates) != 35:
+        raise CadenceArchiveRecoveryError("distinct_freeze_candidate_population_invalid")
+    eligible = [
+        candidate
+        for candidate in candidates
+        if candidate.get("strata") and not candidate.get("eligibility", {}).get("reasons")
+    ]
+    selection = _select_cadence_cases(eligible, config["selection"])
+    recorded_selection = reconciled["minimum_evaluation"]
+    expected_case_ids = [candidate["case_id"] for candidate in selection["cases"]]
+    expected_objects = [int(candidate["object_number"]) for candidate in selection["cases"]]
+    if (
+        not selection["minimums_met"]
+        or recorded_selection.get("minimums_met") is not True
+        or recorded_selection.get("selection_counts") != selection["selection_counts"]
+        or recorded_selection.get("selected_case_ids") != expected_case_ids
+        or recorded_selection.get("selected_objects") != expected_objects
+        or recorded_selection.get("quota_reasons") != selection["quota_reasons"]
+        or len(expected_case_ids) != len(set(expected_case_ids))
+    ):
+        raise CadenceArchiveRecoveryError("distinct_freeze_selector_replay_mismatch")
+
+    budget = CadenceExecutionBudget(root, source_info)
+    try:
+        selected_keys = {
+            (item["case_id"], int(item["object_number"])) for item in selection["cases"]
+        }
+        bundle_by_key = {}
+        for candidate in selection["cases"]:
+            case_id = candidate["case_id"]
+            case_dir = bundle_root / case_id
+            truth_path = verify_artifact(root, candidate["truth_artifact"])
+            truth_record = validate_record(
+                json.loads(truth_path.read_text("utf-8")), "benchmark_truth"
+            )
+            if (
+                truth_record.get("case_id") != case_id
+                or truth_record.get("object_number") != int(candidate["object_number"])
+                or truth_path.is_symlink()
+            ):
+                raise CadenceArchiveRecoveryError("distinct_freeze_truth_parent_mismatch")
+            observation_artifact = candidate["observation_set"]
+            observation_path = root / observation_artifact["path"]
+            if observation_path.is_symlink() or sha256_file(observation_path) != (
+                observation_artifact["sha256"],
+                observation_artifact["size_bytes"],
+            ):
+                raise CadenceArchiveRecoveryError("distinct_freeze_observation_parent_mismatch")
+            observation_record = json.loads(observation_path.read_text("utf-8"))
+            bundle_record = export_bundle(
+                root,
+                case_dir,
+                observation_record,
+                phase02.source_path,
+                engine_head=source["git_head"],
+                engine_plan_sha256=phase02.values["plan"]["sha256"],
+                case_id=case_id,
+            )
+            bundle_path = case_dir / "bundle.json"
+            atomic_json(bundle_path, bundle_record)
+            bundle_by_key[(case_id, int(candidate["object_number"]))] = _path_artifact(
+                root, bundle_path, "blind_bundle", "application/json"
+            )
+
+        inventory_cases = []
+        for candidate in candidates:
+            copy = json.loads(json.dumps(candidate))
+            key = (copy["case_id"], int(copy["object_number"]))
+            if key in selected_keys:
+                copy["bundle"] = bundle_by_key[key]
+            inventory_cases.append(copy)
+
+        cadence_freeze_artifact = _path_artifact(
+            root, root / FREEZE_PATH, "phase03_cadence_first_population_freeze", "application/json"
+        )
+        cadence_commitment_artifact = {
+            "path": POPULATION_COMMITMENT_PATH.as_posix(),
+            "sha256": original_commitment["artifact"]["sha256"],
+            "size_bytes": original_commitment["artifact"]["size_bytes"],
+            "kind": "phase03_cadence_first_population_commitment",
+            "media_type": "application/json",
+        }
+        reconciliation_artifact = {
+            "path": reconciled_path.relative_to(root).as_posix(),
+            "sha256": reconciled_sha,
+            "size_bytes": reconciled_size,
+            "kind": "phase03_cadence_first_distinct_preparation_inventory",
+            "media_type": "application/json",
+        }
+        historical_inventory = json.loads((root / INVENTORY_PATH).read_text("utf-8"))
+        historical_resource_summary = historical_inventory.get("resource_summary", {})
+        if (
+            historical_resource_summary.get("stage_a_schedules") != 122
+            or historical_resource_summary.get("preliminary_horizons_rows") != 146
+        ):
+            raise CadenceArchiveRecoveryError("distinct_freeze_historical_resource_parent_mismatch")
+        resource_summary = {
+            **historical_resource_summary,
+            "ibe_logical_requests": current_counters["logical_requests"]["ibe"],
+            "skybot_logical_requests": current_counters["logical_requests"]["skybot"],
+            "horizons_logical_requests": current_counters["logical_requests"]["horizons"],
+            "total_source_response_bytes": current_counters["source_response_bytes"],
+            "archive_product_pairs": current_counters["unique_exposure_pairs"],
+            "archive_product_identities": current_counters["unique_product_identities"],
+            "archive_product_attempts": current_counters["archive_product_attempts"],
+            "archive_product_bytes": current_counters["archive_product_bytes"],
+            "active_seconds": current_counters["active_seconds"]
+            + (time.monotonic() - budget.run_started),
+            "queue_rows": 35,
+            "full_preparations_attempted": 32,
+            "successful_preparations": 32,
+            "eligible_candidates": len(eligible),
+            "source_counts_parent": reconciled["source_and_resource_accounting"],
+        }
+        inventory_doc = {
+            "schema_name": "phase03_cadence_first_inventory",
+            "schema_version": 1,
+            "campaign_id": "phase03-cadence-first-v1",
+            "plan_sha256": PLAN_SHA256,
+            "plan_containing_commit": PLAN_COMMIT,
+            "created_at_utc": _utc_now(),
+            "status": "success",
+            "minimums_met": True,
+            "cadence_population_freeze": cadence_freeze_artifact,
+            "cadence_population_commitment": cadence_commitment_artifact,
+            "distinct_preparation_reconciliation": reconciliation_artifact,
+            "truth_requests": reconciled["truth_reconciliation"],
+            "proposal_outcomes": reconciled["proposal_outcomes"],
+            "preparation_queue": reconciled["historical_parents"]["queue"],
+            "windows": reconciled["windows"],
+            "preparation_attempts": reconciled["preparation_attempts"],
+            "inventory_cases": inventory_cases,
+            "selection": {
+                "minimums_met": True,
+                "selection_counts": selection["selection_counts"],
+                "selected_case_ids": expected_case_ids,
+                "selected_objects": expected_objects,
+                "quota_reasons": selection["quota_reasons"],
+                "algorithm": "single_global_fill_by_window_start_numeric_asteroid_exact_product_tuple_v1",
+                "per_primary_stratum_ceiling": None,
+                "backtracking": False,
+            },
+            "resource_summary": resource_summary,
+            "truth_or_detector_outcomes_used_for_curation": False,
+            "historical_object_aware_cases_included": False,
+            "detector_extraction_stationary_suppression_linker_scoring_invoked": False,
+            "candidate_output_freeze": None,
+            "blind_execution": None,
+            "scoring": None,
+        }
+
+        # Close the shared campaign clock after bundle preparation, then seal the
+        # records with its exact charged total. No network client is instantiated.
+        budget.close()
+        resource_summary["active_seconds"] = budget.state["active_seconds_charged"]
+        inventory_doc["resource_summary"] = resource_summary
+        inventory_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_immutable_json(
+            inventory_path, inventory_doc, "distinct_freeze_inventory_immutable_mismatch"
+        )
+        inventory_artifact = _path_artifact(
+            root, inventory_path, "phase03_cadence_first_inventory", "application/json"
+        )
+        freeze_b = seal_record(
+            {
+                "schema_name": "benchmark_freeze",
+                "schema_version": 5,
+                "status": "success",
+                "created_at_utc": _utc_now(),
+                "plan_id": "phase-03",
+                "plan_sha256": PLAN_SHA256,
+                "curation_mode": "cadence_first_v1",
+                "cadence_population_freeze": cadence_freeze_artifact,
+                "cadence_population_commitment": cadence_commitment_artifact,
+                "inventory": inventory_artifact,
+                "code_head": source["git_head"],
+                "code_dirty": source["git_dirty"],
+                "source_inventory": source["source_inventory"],
+                "environment": environment_identity(root),
+                "config_sha256": config_sha,
+                "engine_config_sha256": phase02.source_sha256,
+                "cases": [
+                    {
+                        "case_id": candidate["case_id"],
+                        "window_id": candidate["window_id"],
+                        "bundle": bundle_by_key[
+                            (candidate["case_id"], int(candidate["object_number"]))
+                        ],
+                        "truth": candidate["truth_artifact"],
+                        "object_number": int(candidate["object_number"]),
+                        "strata": candidate["strata"],
+                    }
+                    for candidate in selection["cases"]
+                ],
+                "truth_sha256": canonical_sha256(
+                    sorted(
+                        candidate["truth_artifact"]["sha256"] for candidate in selection["cases"]
+                    )
+                ),
+                "input_sha256": canonical_sha256(
+                    sorted(
+                        bundle_by_key[(candidate["case_id"], int(candidate["object_number"]))][
+                            "sha256"
+                        ]
+                        for candidate in selection["cases"]
+                    )
+                ),
+                "minimums_met": True,
+                "selection_counts": selection["selection_counts"],
+                "resource_counters": resource_summary,
+            }
+        )
+        from indoria.benchmark.schemas import validate_record
+
+        validate_record(freeze_b, "benchmark_freeze")
+        _write_immutable_json(freeze_path, freeze_b, "distinct_freeze_b_immutable_mismatch")
+        result = {
+            "status": "freeze_b_created_waiting_for_private_commitment",
+            "inventory": inventory_artifact,
+            "freeze_b": _path_artifact(root, freeze_path, "benchmark_freeze", "application/json"),
+            "reconciliation_parent": reconciliation_artifact,
+            "selection_counts": selection["selection_counts"],
+            "selected_case_ids": expected_case_ids,
+            "selected_objects": expected_objects,
+            "minimums_met": True,
+            "source_requests_added": 0,
+            "network_client_instantiated": False,
+            "resource_summary": resource_summary,
+        }
+        _write_immutable_json(result_path, result, "distinct_freeze_result_immutable_mismatch")
+        return result
+    finally:
+        if budget.state.get("active_run_started_utc") is not None:
             budget.close()
