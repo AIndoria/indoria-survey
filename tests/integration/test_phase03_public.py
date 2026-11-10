@@ -122,6 +122,14 @@ def test_phase03_public_frozen_campaign(monkeypatch):
     correction = json.loads(correction_freeze_path.read_text("utf-8"))
 
     assert freeze_b["minimums_met"] is True
+    assert correction["benchmark_config_sha256"] == _sha256(
+        PROJECT / "configs/phase03/benchmark.toml"
+    )
+    assert correction["cadence_config_sha256"] == _sha256(
+        PROJECT / "configs/phase03/cadence-first.toml"
+    )
+    assert freeze_b["config_sha256"] == correction["cadence_config_sha256"]
+    assert freeze_b["engine_config_sha256"] == _sha256(PROJECT / "configs/phase02/detect-link.toml")
     assert freeze_b["code_head"] == EXPECTED["code_head"]
     assert freeze_b["selection_counts"] == {
         "cases": 8,
@@ -161,14 +169,22 @@ def test_phase03_public_frozen_campaign(monkeypatch):
     assert attestation["case_order_sha256"] == canonical_sha256(expected_order)
     assert attestation["planning_ref"] == "refs/heads/main"
     assert correction["schema_name"] == "phase03_scorer_correction_freeze"
+    assert correction["status"] == "coordinator_reviewed_frozen_before_real_pair_access"
+    assert correction["original_blind_code"] == EXPECTED["code_head"]
     assert correction["corrected_code"] == EXPECTED["scorer_code_head"]
     scorer_path = PROJECT / "src/indoria/benchmark/score.py"
     assert correction["scorer_sha256"] == _sha256(scorer_path)
     assert correction["freeze_b_file_sha256"] == EXPECTED["freeze_b_sha256"]
     assert correction["freeze_c_file_sha256"] == EXPECTED["freeze_c_sha256"]
+    assert correction["blind_cases_rerun"] is False
     assert correction["real_truth_or_outputs_accessed_during_repair"] is False
 
     assert score["record_id"] == EXPECTED["score_record_id"]
+    assert score["input_freeze_artifact"]["sha256"] == EXPECTED["freeze_b_sha256"]
+    assert score["output_freeze_artifact"]["sha256"] == EXPECTED["freeze_c_sha256"]
+    assert (
+        score["output_commitment_attestation_artifact"]["sha256"] == EXPECTED["attestation_sha256"]
+    )
     assert score["input_freeze_sha256"] == canonical_sha256(freeze_b)
     assert score["output_freeze_sha256"] == canonical_sha256(freeze_c)
     assert score["denominators"]["frozen_cases"] == 8
