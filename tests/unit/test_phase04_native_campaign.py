@@ -102,3 +102,24 @@ def test_native_product_queue_fails_closed_on_missing_exact_metadata(monkeypatch
         assert str(error) == "native_roster_product_missing_from_retained_metadata"
     else:
         raise AssertionError("missing retained row was accepted")
+
+
+def test_product_window_state_preserves_complete_and_failed_window_identity():
+    rows = []
+    for window_id in ("w0", "w1"):
+        for exposure in range(6):
+            for kind in ("science", "mask"):
+                rows.append(
+                    {
+                        "window_id": window_id,
+                        "product_kind": kind,
+                        "status": "downloaded",
+                    }
+                )
+    rows[-1]["status"] = "unavailable"
+    value = native_campaign._product_window_state({"products": rows})
+
+    assert value["w0"]["complete"] is True
+    assert len(value["w0"]["products"]) == 12
+    assert value["w1"]["complete"] is False
+    assert len(value["w1"]["products"]) == 12

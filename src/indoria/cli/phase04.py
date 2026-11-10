@@ -95,6 +95,26 @@ def run_phase04(root: Path, args, *, transport=None) -> dict[str, Any]:
             progress_path=args.progress,
             transport=transport,
         )
+    if args.phase04_command == "native-prepare":
+        from indoria.phase04.native_campaign import run_native_preparation
+
+        return run_native_preparation(
+            root,
+            products_path=args.products,
+            output_path=args.output,
+            expected_products_sha256=args.expected_products_sha256,
+            expected_code_head=args.expected_code_head,
+        )
+    if args.phase04_command == "native-candidates":
+        from indoria.phase04.native_campaign import run_native_candidate_stream
+
+        return run_native_candidate_stream(
+            root,
+            preparation_path=args.preparation,
+            output_path=args.output,
+            expected_preparation_sha256=args.expected_preparation_sha256,
+            expected_code_head=args.expected_code_head,
+        )
     if args.phase04_command == "diagnose-phase03":
         value = build_phase03_attrition_diagnostic(root)
         path = _workspace_path(root, args.output)

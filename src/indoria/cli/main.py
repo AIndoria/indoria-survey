@@ -263,6 +263,32 @@ def _parser() -> argparse.ArgumentParser:
     phase04_native_products.add_argument("--execution-binding-sha256", required=True)
     phase04_native_products.add_argument("--execution-binding-commit", required=True)
     phase04_native_products.add_argument("--expected-code-head", required=True)
+    phase04_native_prepare = phase04_sub.add_parser("native-prepare")
+    phase04_native_prepare.add_argument(
+        "--products",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/product-acquisition.json"),
+    )
+    phase04_native_prepare.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/prepared-windows.json"),
+    )
+    phase04_native_prepare.add_argument("--expected-products-sha256", required=True)
+    phase04_native_prepare.add_argument("--expected-code-head", required=True)
+    phase04_native_candidates = phase04_sub.add_parser("native-candidates")
+    phase04_native_candidates.add_argument(
+        "--preparation",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/prepared-windows.json"),
+    )
+    phase04_native_candidates.add_argument(
+        "--output",
+        type=Path,
+        default=Path("data/derived/phase04/native-campaign/candidate-streams.json"),
+    )
+    phase04_native_candidates.add_argument("--expected-preparation-sha256", required=True)
+    phase04_native_candidates.add_argument("--expected-code-head", required=True)
     phase04_alerts = phase04_sub.add_parser("alert-listing")
     phase04_alerts.add_argument(
         "--output", type=Path, default=Path("data/derived/phase04/alert-listing.json")
