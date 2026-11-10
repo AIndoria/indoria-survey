@@ -227,6 +227,48 @@ def _reuse_completed_window_crowding(
     }
 
 
+def _reconcile_proposal_outcomes(
+    progress_rows: list[dict], selected_candidates: list[dict], prepared_records: dict
+) -> list[dict]:
+    """Retain durable proposal outcomes and account for unprocessed candidates."""
+    outcomes = [outcome for row in progress_rows for outcome in row.get("proposal_outcomes", [])]
+    recorded = {
+        (row.get("queue_position"), row.get("preparation_id"), row.get("object_number"))
+        for row in outcomes
+    }
+    for item in selected_candidates:
+        key = (
+            item["original_queue_position"],
+            item["preparation_id"],
+            item["object_number"],
+        )
+        if key in recorded:
+            continue
+        preparation = prepared_records.get(item["preparation_id"], {})
+        status = preparation.get("status")
+        if status == "preparation_failed":
+            outcome_status = "preparation_failed_inherited"
+        elif status in {
+            "not_attempted_resource_cap",
+            "not_attempted_after_resource_or_observer_stop",
+        }:
+            outcome_status = status
+        else:
+            outcome_status = "not_attempted_after_resource_or_observer_stop"
+        outcomes.append(
+            {
+                "queue_position": item["original_queue_position"],
+                "preparation_id": item["preparation_id"],
+                "object_number": item["object_number"],
+                "schedule_id": item["schedule_id"],
+                "status": outcome_status,
+                "failure": preparation.get("reason"),
+            }
+        )
+        recorded.add(key)
+    return outcomes
+
+
 def derive_archive_recovery_binding(root: Path, config_path: Path) -> dict:
     """Describe and validate the exact 31-row recovery before any new request."""
     root = root.resolve()
@@ -1182,33 +1224,9 @@ def run_archive_recovery(
     recovery_failed_ids = set(scope["recoverable_preparation_ids"]) - set(prepared_records)
     for prep_id in recovery_failed_ids:
         prepared_records[prep_id] = {"status": "not_attempted_after_resource_or_observer_stop"}
-    recorded_proposals = {
-        (row.get("queue_position"), row.get("preparation_id"), row.get("object_number"))
-        for row in proposal_outcomes
-    }
-    for item in selected_candidates:
-        key = (
-            item["original_queue_position"],
-            item["preparation_id"],
-            item["object_number"],
-        )
-        if key in recorded_proposals:
-            continue
-        preparation_status = prepared_records.get(item["preparation_id"], {}).get("status")
-        proposal_outcomes.append(
-            {
-                "queue_position": item["original_queue_position"],
-                "preparation_id": item["preparation_id"],
-                "object_number": item["object_number"],
-                "schedule_id": item["schedule_id"],
-                "status": (
-                    "preparation_failed_inherited"
-                    if preparation_status == "preparation_failed"
-                    else "not_attempted_after_resource_or_observer_stop"
-                ),
-                "failure": prepared_records.get(item["preparation_id"], {}).get("reason"),
-            }
-        )
+    proposal_outcomes = _reconcile_proposal_outcomes(
+        progress.get("rows", []), selected_candidates, prepared_records
+    )
     result = {
         "schema_name": "phase03_cadence_first_archive_recovery_inventory",
         "schema_version": 1,

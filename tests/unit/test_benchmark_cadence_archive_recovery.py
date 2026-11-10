@@ -6,6 +6,7 @@ from indoria.benchmark.cadence_archive_recovery import (
     CORRECTED_ID,
     CadenceArchiveRecoveryError,
     _ExactHorizonsReuse,
+    _reconcile_proposal_outcomes,
     _recovery_scope,
 )
 from indoria.benchmark.cadence_execution import _request_key
@@ -166,3 +167,42 @@ def test_exact_horizons_reuse_rejects_symlinked_response(tmp_path):
 
     with pytest.raises(CadenceArchiveRecoveryError, match="symlink_rejected"):
         _ExactHorizonsReuse(Budgeted()).get(url, params)
+
+
+def test_proposal_reconciliation_preserves_measured_truth_statuses():
+    outcomes = _reconcile_proposal_outcomes(
+        [
+            {
+                "proposal_outcomes": [
+                    {
+                        "queue_position": 1,
+                        "preparation_id": "prep-1",
+                        "object_number": 42,
+                        "schedule_id": "schedule-1",
+                        "status": "final_truth_measured",
+                        "failure": None,
+                    }
+                ]
+            }
+        ],
+        [
+            {
+                "original_queue_position": 1,
+                "preparation_id": "prep-1",
+                "object_number": 42,
+                "schedule_id": "schedule-1",
+            },
+            {
+                "original_queue_position": 2,
+                "preparation_id": "prep-2",
+                "object_number": 99,
+                "schedule_id": "schedule-2",
+            },
+        ],
+        {"prep-1": {"status": "prepared"}, "prep-2": {"status": "not_attempted_resource_cap"}},
+    )
+
+    assert [row["status"] for row in outcomes] == [
+        "final_truth_measured",
+        "not_attempted_resource_cap",
+    ]
