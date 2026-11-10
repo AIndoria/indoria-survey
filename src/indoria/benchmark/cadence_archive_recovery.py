@@ -1921,9 +1921,15 @@ def reconcile_distinct_preparation_inventory(
         current_windows = {row["preparation_id"]: dict(row) for row in current_inventory["windows"]}
         if set(windows_by_pid) != set(selected_prep_ids) - {POSITION_33_ID}:
             raise CadenceArchiveRecoveryError("tranche1_completed_window_population_mismatch")
-        if set(current_windows) != {POSITION_33_ID}:
+        if set(current_windows) != {CORRECTED_ID, POSITION_33_ID}:
             raise CadenceArchiveRecoveryError("position33_window_population_mismatch")
-        windows_by_pid.update(current_windows)
+        if current_windows[CORRECTED_ID].get("quality") != windows_by_pid[CORRECTED_ID].get(
+            "quality"
+        ) or current_windows[CORRECTED_ID].get("crowding") != windows_by_pid[CORRECTED_ID].get(
+            "crowding"
+        ):
+            raise CadenceArchiveRecoveryError("position15_crowding_recomputation_mismatch")
+        windows_by_pid[POSITION_33_ID] = current_windows[POSITION_33_ID]
         windows = [windows_by_pid[pid] for pid in selected_prep_ids]
         if len(windows) != 32 or {row["preparation_id"] for row in windows} != set(
             selected_prep_ids
@@ -2125,6 +2131,7 @@ def reconcile_distinct_preparation_inventory(
                 ],
                 "upper_quartile_cut": crowding_cut,
                 "computed_once_over_complete_distinct_population": True,
+                "position15_recomputed_historical_value_exact_match": True,
             },
             "minimum_evaluation": {
                 "minimums_met": selection["minimums_met"],
