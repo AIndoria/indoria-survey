@@ -578,7 +578,7 @@ def _select_cadence_cases(cases: list[dict], selection: dict) -> dict:
         key=lambda item: (
             item["window_start_utc"],
             int(item["object_number"]),
-            tuple(tuple(str(v) for v in row) for row in item["product_tuple"]),
+            tuple(tuple(v for v in row) for row in item["product_tuple"]),
         ),
     )
     primary = {

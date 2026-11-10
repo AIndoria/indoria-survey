@@ -188,6 +188,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     cadence_recovery_run.add_argument("--planning-commit", required=True)
     cadence_recovery_run.add_argument("--binding-sha256", required=True)
+    cadence_reconcile = benchmark_sub.add_parser("cadence-first-distinct-reconcile")
+    cadence_reconcile.add_argument(
+        "--config", type=Path, default=Path("configs/phase03/cadence-first.toml")
+    )
+    cadence_reconcile.add_argument(
+        "--parent-inventory",
+        type=Path,
+        default=Path(
+            "data/derived/phase03-cadence-first-v1/archive-recovery/distinct-preparation/parents/tranche1-cumulative-inventory.json"
+        ),
+    )
     export = benchmark_sub.add_parser("export")
     export.add_argument("--freeze", type=Path, required=True)
     export.add_argument("--case-id", required=True)

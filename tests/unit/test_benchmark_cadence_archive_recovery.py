@@ -9,6 +9,8 @@ from indoria.benchmark.cadence_archive_recovery import (
     _ExactHorizonsReuse,
     _reconcile_proposal_outcomes,
     _recovery_scope,
+    _RetainedHorizonsOnly,
+    _verify_observation_science_equivalence,
 )
 from indoria.benchmark.cadence_execution import _request_key
 from indoria.provenance.hashing import sha256_file
@@ -166,6 +168,93 @@ def test_exact_horizons_reuse_rejects_symlinked_response(tmp_path):
 
     with pytest.raises(CadenceArchiveRecoveryError, match="symlink_rejected"):
         _ExactHorizonsReuse(Budgeted()).get(url, params)
+
+
+def test_retained_horizons_only_reuses_exact_response_and_has_no_request_fallback(tmp_path):
+    response = tmp_path / "response.txt"
+    response.write_bytes(b"exact previously retained Horizons response")
+    url = "https://ssd.jpl.nasa.gov/api/horizons.api"
+    params = [("COMMAND", "789"), ("TIME_TYPE", "UT")]
+    digest, size = sha256_file(response)
+    client = _RetainedHorizonsOnly(
+        tmp_path,
+        {
+            "operations": {
+                "horizons/final/789": {
+                    "service": "horizons",
+                    "request_key": _request_key(url, params),
+                    "status": "complete",
+                    "request_evidence": {
+                        "response_path": "response.txt",
+                        "response_sha256": digest,
+                        "response_size_bytes": size,
+                    },
+                }
+            }
+        },
+    )
+
+    path, evidence = client.get(url, params)
+
+    assert path == response
+    assert evidence["response_sha256"] == digest
+    assert not hasattr(client, "request")
+
+
+def test_offline_observation_equivalence_ignores_transport_only_changes():
+    from indoria.benchmark.cadence_archive_recovery import (
+        _observation_scientific_payload,
+    )
+
+    base = {
+        "schema_name": "observation_set",
+        "schema_version": 1,
+        "plan_sha256": "a" * 64,
+        "config_sha256": "b" * 64,
+        "selection_config_sha256": "c" * 64,
+        "status": "success",
+        "temporal_selection": {"selected_identities": [["exposure-1"]]},
+        "set_quality": {"registration_scatter_arcsec": 0.2},
+        "exposures": [
+            {
+                "exposure_id": "exposure-1",
+                "science": {
+                    "sha256": "d" * 64,
+                    "size_bytes": 100,
+                    "request_evidence": {"cache_hit": False, "attempts": [1]},
+                },
+                "mask": {
+                    "sha256": "e" * 64,
+                    "size_bytes": 200,
+                    "request_evidence": {"cache_hit": False, "attempts": [1]},
+                },
+            }
+        ],
+    }
+    offline = {
+        **base,
+        "code_head": "f" * 40,
+        "created_at_utc": "later wrapper time",
+        "exposures": [
+            {
+                **base["exposures"][0],
+                "science": {
+                    **base["exposures"][0]["science"],
+                    "request_evidence": {"cache_hit": True, "attempts": []},
+                },
+                "mask": {
+                    **base["exposures"][0]["mask"],
+                    "request_evidence": {"cache_hit": True, "attempts": []},
+                },
+            }
+        ],
+    }
+
+    assert _verify_observation_science_equivalence(base, offline)
+    assert _observation_scientific_payload(base) == _observation_scientific_payload(offline)
+    changed = {**offline, "set_quality": {"registration_scatter_arcsec": 0.3}}
+    with pytest.raises(CadenceArchiveRecoveryError, match="science_mismatch"):
+        _verify_observation_science_equivalence(base, changed)
 
 
 def test_proposal_reconciliation_preserves_measured_truth_statuses():

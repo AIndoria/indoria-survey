@@ -191,6 +191,33 @@ def test_case_selection_has_no_per_stratum_or_exact_group_cap():
     assert result["selection_counts"]["primary_stratum_counts"]["slow"] == 5
 
 
+def test_case_selection_uses_the_exact_product_tuple_without_string_coercion():
+    earlier = _case(0, strata=["slow"])
+    later = _case(1, strata=["slow"])
+    shared_start = earlier["window_start_utc"]
+    for item in (earlier, later):
+        item["window_start_utc"] = shared_start
+        item["object_number"] = 42
+    earlier["product_tuple"] = [["pid", 2, 10, 1, "zr"]]
+    later["product_tuple"] = [["pid", 10, 10, 1, "zr"]]
+    selection = {
+        "target_cases": 2,
+        "minimum_cases": 1,
+        "minimum_objects": 1,
+        "minimum_windows": 1,
+        "minimum_nights": 1,
+        "minimum_strata": 1,
+        "minimum_bright_clean": 0,
+        "max_cases_per_object": 2,
+        "max_cases_per_window": 1,
+        "max_cases_per_night": 3,
+    }
+
+    result = _select_cadence_cases([later, earlier], selection)
+
+    assert result["cases"][0]["case_id"] == earlier["case_id"]
+
+
 def test_missing_skybot_position_error_uses_frozen_quarter_degree_substitute():
     from astropy.time import Time, TimeDelta
 
