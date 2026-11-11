@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from indoria.cli.motion import run_motion
-from indoria.errors import CapacityError, FitsError
+from indoria.errors import CapacityError
 from indoria.experiments import workflow
 from indoria.experiments.config import load_phase02_config
 from indoria.experiments.provenance import environment_identity
@@ -278,65 +278,36 @@ def test_linker_capacity_failure_preserves_candidate_and_preparation_evidence(
     assert any(path.endswith(".npz") for path in output_paths)
 
 
-def test_prepared_override_preserves_phase02_candidate_and_tracklet_results(tmp_path, monkeypatch):
-    root = _workspace(tmp_path / "prepared-override")
+def test_detect_link_always_prepares_from_frozen_products(tmp_path, monkeypatch):
+    root = _workspace(tmp_path / "detect-link-prepares-products")
     config = load_phase02_config(root / "configs/phase02/detect-link.toml", root)
     original_prepare = workflow.prepare_exposure
-    prepared = []
+    prepared_count = 0
 
     def capture_prepare(*args, **kwargs):
+        nonlocal prepared_count
         item = original_prepare(*args, **kwargs)
-        prepared.append(item)
+        prepared_count += 1
         return item
 
     monkeypatch.setattr(workflow, "prepare_exposure", capture_prepare)
     observations = Path("data/fixtures/phase02/observation-set.json")
-    baseline = run_detect_link(root, "prepared-override-baseline", config, observations)
-    assert len(prepared) == 6
-
-    def forbid_reprepare(*_args, **_kwargs):
-        raise AssertionError("prepared override must reuse the validated Phase 02 inputs")
-
-    monkeypatch.setattr(workflow, "prepare_exposure", forbid_reprepare)
-    reused = run_detect_link(
-        root,
-        "prepared-override-reused",
-        config,
-        observations,
-        prepared_override=prepared,
-    )
+    baseline = run_detect_link(root, "detect-link-products-first", config, observations)
+    assert prepared_count == 6
 
     def table(run, name):
         return json.loads((root / run["run_path"] / name).read_text("utf-8"))
 
     baseline_candidates = table(baseline, "candidates.json")
-    reused_candidates = table(reused, "candidates.json")
-    assert baseline_candidates["detections"] == reused_candidates["detections"]
-    assert baseline_candidates["stationary_groups"] == reused_candidates["stationary_groups"]
-    assert (
-        baseline_candidates["stationary_detection_ids"]
-        == reused_candidates["stationary_detection_ids"]
-    )
     baseline_links = table(baseline, "tracklets.json")
-    reused_links = table(reused, "tracklets.json")
-    assert baseline_links["tracklets"] == reused_links["tracklets"]
-    baseline_counts = dict(baseline_links["counts"])
-    reused_counts = dict(reused_links["counts"])
-    for nondeterministic in ("linker_elapsed_seconds", "peak_rss_bytes"):
-        baseline_counts.pop(nondeterministic)
-        reused_counts.pop(nondeterministic)
-    assert baseline_counts == reused_counts
+    assert baseline_candidates["detections"]
+    assert "tracklets" in baseline_links
 
-    wrong = list(prepared)
-    wrong[0] = SimpleNamespace(**{**vars(wrong[0]), "exposure_id": "wrong-exposure"})
-    with pytest.raises(FitsError, match="prepared_override_does_not_match_frozen_observation"):
-        run_detect_link(
-            root,
-            "prepared-override-mismatch",
-            config,
-            observations,
-            prepared_override=wrong,
-        )
+
+def test_detect_link_has_no_prepared_exposure_injection_parameter():
+    import inspect
+
+    assert "prepared_override" not in inspect.signature(run_detect_link).parameters
 
 
 def test_small_deterministic_tier_a_run_and_streamed_post_output_evaluation(tmp_path, monkeypatch):

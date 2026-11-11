@@ -219,7 +219,6 @@ def run_motion(root: Path, args, *, transport=None) -> dict:
                     run_id,
                     config,
                     args.observations,
-                    prepared_override=getattr(args, "prepared_exposures", None),
                 )
             except BaseException as error:
                 _persist_failed_run(

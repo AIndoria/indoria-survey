@@ -61,6 +61,21 @@ def test_cli_argument_and_replay_failures_are_structured_json(tmp_path, capsys):
             "--workspace",
             str(tmp_path),
             "motion",
+            "detect-link",
+            "--observations",
+            "obs.json",
+            "--prepared-exposures",
+            "caller-state.json",
+        ],
+        capsys,
+    )
+    assert code == ConfigurationError.exit_code and error["error"] == ConfigurationError.code
+
+    code, error = _call(
+        [
+            "--workspace",
+            str(tmp_path),
+            "motion",
             "evaluate",
             "--truth",
             "t.json",

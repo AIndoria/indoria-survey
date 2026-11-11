@@ -1051,7 +1051,6 @@ def run_native_window_campaign(
                                         config=PHASE02_CONFIG,
                                         run_id=f"p04-native-{wid}",
                                         observations=Path(obs_path.relative_to(root).as_posix()),
-                                        prepared_exposures=prepared,
                                     ),
                                 )
                                 record["candidate_run"] = _verify_motion_run(
