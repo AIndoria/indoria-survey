@@ -80,6 +80,7 @@ class TruthClient:
         initial_request_count: int = 0,
         initial_elapsed_seconds: float = 0.0,
         cache_directory: Path | None = None,
+        preserve_invalid_skybot_positions: bool = False,
         transport=None,
     ):
         self.root = root.resolve()
@@ -106,6 +107,7 @@ class TruthClient:
         self.max_bytes = max_bytes
         self.max_requests = max_requests
         self.attempts_per_request = attempts_per_request
+        self.preserve_invalid_skybot_positions = bool(preserve_invalid_skybot_positions)
         self.request_count = initial_request_count
         self.initial_request_count = initial_request_count
         self.initial_elapsed_seconds = initial_elapsed_seconds
@@ -250,7 +252,10 @@ class TruthClient:
                             raise ValueError
                         body = response_path.read_bytes()
                         if url == SKYBOT_URL:
-                            rows = parse_skybot(body)
+                            rows = parse_skybot(
+                                body,
+                                preserve_invalid_positions=self.preserve_invalid_skybot_positions,
+                            )
                             actual_semantics = (
                                 "complete_nonempty" if rows else "complete_empty_http_200"
                             )
@@ -293,12 +298,31 @@ class TruthClient:
             raise TruthRequestError("truth_request_cap_exceeded")
         self.request_count += 1
         attempts = []
+        request_evidence_start = len(self.evidence)
         for n in range(1, self.attempts_per_request + 1):
             if time.monotonic() >= self.deadline:
+                self.evidence.append(
+                    {
+                        "request_url": url,
+                        "request_params": params,
+                        "request_key": request_key,
+                        "attempts": attempts.copy(),
+                        "status": "deadline_before_attempt",
+                    }
+                )
                 raise TruthRequestError("truth_deadline_exceeded")
             if self.started:
                 delay = max(0, 1 - (time.monotonic() - self.started[-1]))
                 if time.monotonic() + delay >= self.deadline:
+                    self.evidence.append(
+                        {
+                            "request_url": url,
+                            "request_params": params,
+                            "request_key": request_key,
+                            "attempts": attempts.copy(),
+                            "status": "deadline_before_attempt",
+                        }
+                    )
                     raise TruthRequestError("truth_deadline_exceeded")
                 time.sleep(delay)
             self.started.append(time.monotonic())
@@ -456,7 +480,10 @@ class TruthClient:
                     response_semantics = "complete_nonempty"
                     if url == SKYBOT_URL:
                         try:
-                            skybot_rows = parse_skybot(body)
+                            skybot_rows = parse_skybot(
+                                body,
+                                preserve_invalid_positions=self.preserve_invalid_skybot_positions,
+                            )
                         except (TypeError, ValueError) as error:
                             self.evidence.append(
                                 {
@@ -554,4 +581,47 @@ class TruthClient:
                         }
                     )
                     raise TruthRequestError("truth_retry_budget_exhausted") from e
+            except TruthRequestError as error:
+                if len(self.evidence) == request_evidence_start:
+                    attempts.append(
+                        {
+                            "attempt": n,
+                            "error": type(error).__name__,
+                            "status": "transport_or_response_contract_failure",
+                            "bytes": self.max_bytes,
+                            "elapsed_seconds": time.monotonic() - t0,
+                        }
+                    )
+                    self.evidence.append(
+                        {
+                            "request_url": url,
+                            "request_params": params,
+                            "request_key": request_key,
+                            "attempts": attempts.copy(),
+                            "status": str(error),
+                        }
+                    )
+                raise
+            except Exception as error:
+                if len(self.evidence) == request_evidence_start:
+                    attempts.append(
+                        {
+                            "attempt": n,
+                            "error": type(error).__name__,
+                            "status": "unclassified_transport_failure",
+                            "bytes": self.max_bytes,
+                            "elapsed_seconds": time.monotonic() - t0,
+                        }
+                    )
+                    self.evidence.append(
+                        {
+                            "request_url": url,
+                            "request_params": params,
+                            "request_key": request_key,
+                            "attempts": attempts.copy(),
+                            "status": "unclassified_transport_failure",
+                            "error": str(error)[:500],
+                        }
+                    )
+                raise TruthRequestError("truth_unclassified_transport_failure") from error
         raise TruthRequestError("truth_retry_budget_exhausted")

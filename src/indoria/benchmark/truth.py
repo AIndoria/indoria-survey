@@ -112,7 +112,7 @@ def _numbered(value: Any) -> int | None:
     return None
 
 
-def parse_skybot(body: bytes) -> list[dict]:
+def parse_skybot(body: bytes, *, preserve_invalid_positions: bool = False) -> list[dict]:
     try:
         data = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -156,22 +156,46 @@ def parse_skybot(body: bytes) -> list[dict]:
                 raise ValueError
             if not (0 <= ra_deg < 360 and -90 <= dec <= 90):
                 raise ValueError
-        except (KeyError, TypeError, ValueError) as e:
-            raise ValueError("invalid SkyBoT coordinate units/value") from e
-        rows.append(
-            {
-                "number": number,
-                "name": str(item.get("Name", "")),
-                "ra_deg": ra_deg,
-                "dec_deg": dec,
-                "raw": item,
-            }
+        except (KeyError, TypeError, ValueError):
+            if not preserve_invalid_positions:
+                raise ValueError("invalid SkyBoT coordinate units/value") from None
+            ra_deg = dec = None
+        row = {
+            "number": number,
+            "name": str(item.get("Name", "")),
+            "ra_deg": ra_deg,
+            "dec_deg": dec,
+            "raw": item,
+        }
+        if preserve_invalid_positions:
+            row["position_status"] = (
+                "invalid_or_unavailable_conservatively_retained"
+                if ra_deg is None or dec is None
+                else "valid"
+            )
+        rows.append(row)
+    if preserve_invalid_positions:
+        rows.sort(
+            key=lambda r: (
+                r["number"],
+                hashlib.sha256(
+                    json.dumps(
+                        r["raw"], sort_keys=True, separators=(",", ":"), default=str
+                    ).encode()
+                ).hexdigest(),
+            )
         )
-    rows.sort(key=lambda r: r["number"])
+    else:
+        rows.sort(key=lambda r: r["number"])
     return rows
 
 
-def parse_skybot_response(body: bytes | None, response_semantics: str) -> list[dict]:
+def parse_skybot_response(
+    body: bytes | None,
+    response_semantics: str,
+    *,
+    preserve_invalid_positions: bool = False,
+) -> list[dict]:
     """Validate transport semantics against the actual bounded SkyBoT result bytes."""
     if response_semantics == "complete_empty_http_204":
         if body is not None:
@@ -181,7 +205,7 @@ def parse_skybot_response(body: bytes | None, response_semantics: str) -> list[d
         raise ValueError("SkyBoT response has no complete successful transport semantics")
     if body is None or not body:
         raise ValueError("SkyBoT HTTP 200 requires its actual nonempty JSON body")
-    rows = parse_skybot(body)
+    rows = parse_skybot(body, preserve_invalid_positions=preserve_invalid_positions)
     expected = "complete_nonempty" if rows else "complete_empty_http_200"
     if response_semantics != expected:
         raise ValueError("SkyBoT response semantics disagree with parsed numbered asteroid rows")
