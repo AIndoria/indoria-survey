@@ -307,15 +307,12 @@ def _load_products(root: Path, freeze_a: dict) -> tuple[dict, dict]:
             raise Phase05TruthError("duplicate_phase05_product_identity")
         products[key] = item
     db_path = root / DATABASE_PATH
-    expected = next(
-        (
-            item.get("sha256")
-            for item in freeze_a.get("metadata_parents", {}).values()
-            if item.get("path") == DATABASE_PATH.as_posix()
-        ),
-        None,
-    )
-    if expected is None or sha256_file(db_path)[0] != expected:
+    database_parents = [
+        item
+        for item in freeze_a.get("metadata_parents", {}).values()
+        if isinstance(item, dict) and item.get("path") == DATABASE_PATH.as_posix()
+    ]
+    if len(database_parents) != 1 or sha256_file(db_path)[0] != database_parents[0].get("sha256"):
         raise Phase05TruthError("normalized_metadata_database_parent_mismatch")
     rows = {}
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
