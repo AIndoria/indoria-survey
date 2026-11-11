@@ -1588,7 +1588,8 @@ def build_combined_roster(
             "previous_roster_reconstruction_selected_window_sha256": _canonical_sha(
                 previous_selected
             ),
-            "no_object_truth_or_detection_outcomes_used": True,
+            "historical_successful_truth_status_used_only_for_freshness_exclusions": True,
+            "no_new_truth_or_detection_outcomes_used_as_query_or_selection_signals": True,
             "no_product_acquisition_or_tier_b_or_blind_execution_performed": True,
         },
     }
