@@ -27,6 +27,7 @@ from astropy.io import fits
 from astropy.time import Time, TimeDelta
 from astropy.wcs import WCS
 
+from indoria.benchmark.cadence_first import CadenceGroupKey, parse_metadata_csv
 from indoria.benchmark.score import (
     _detection_match_maps,
     _offset_east_north_arcsec,
@@ -306,21 +307,123 @@ def _load_products(root: Path, freeze_a: dict) -> tuple[dict, dict]:
         if key in products:
             raise Phase05TruthError("duplicate_phase05_product_identity")
         products[key] = item
+    metadata_parents = freeze_a.get("metadata_parents", {})
     db_path = root / DATABASE_PATH
     database_parents = [
         item
-        for item in freeze_a.get("metadata_parents", {}).values()
+        for item in metadata_parents.values()
         if isinstance(item, dict) and item.get("path") == DATABASE_PATH.as_posix()
     ]
-    if len(database_parents) != 1 or sha256_file(db_path)[0] != database_parents[0].get("sha256"):
+    if len(database_parents) != 1 or sha256_file(db_path) != (
+        database_parents[0].get("sha256"),
+        database_parents[0].get("size_bytes"),
+    ):
         raise Phase05TruthError("normalized_metadata_database_parent_mismatch")
-    rows = {}
+    needed_keys: set[str] = set()
+    for window in freeze_a.get("ordered_windows", []):
+        for exposure in window.get("preparation", {}).get("exposures", []):
+            try:
+                identity = json.loads(exposure["metadata_identity"])
+                if not isinstance(identity, list) or len(identity) != 5:
+                    raise ValueError
+                key = json.dumps(
+                    [
+                        str(identity[0]),
+                        int(identity[1]),
+                        int(identity[2]),
+                        int(identity[3]),
+                        str(identity[4]),
+                    ],
+                    separators=(",", ":"),
+                )
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+                raise Phase05TruthError("freeze_a_metadata_identity_invalid") from error
+            needed_keys.add(key)
+    rows: dict[str, dict] = {}
+    corpus_parents = [
+        item
+        for item in metadata_parents.values()
+        if isinstance(item, dict)
+        and item.get("path") == "data/derived/phase03-cadence-first-v1/ibe-corpus.json"
+    ]
+    if needed_keys and len(corpus_parents) != 1:
+        raise Phase05TruthError("retained_metadata_corpus_parent_missing")
+    if corpus_parents:
+        corpus_parent = corpus_parents[0]
+        corpus_path = Path(corpus_parent["path"])
+        if (
+            corpus_path.is_absolute()
+            or ".." in corpus_path.parts
+            or sha256_file(root / corpus_path)
+            != (corpus_parent.get("sha256"), corpus_parent.get("size_bytes"))
+        ):
+            raise Phase05TruthError("retained_metadata_corpus_parent_mismatch")
+        corpus = _read(root / corpus_path)
+        if (
+            corpus.get("inventory_complete") is not True
+            or corpus.get("truth_or_detector_outputs_consulted") is not False
+        ):
+            raise Phase05TruthError("retained_metadata_corpus_not_complete_truth_free")
+        responses = metadata_parents.get("phase03_selected_response_parents", [])
+        if not isinstance(responses, list):
+            raise Phase05TruthError("retained_metadata_response_parents_invalid")
+        for response_parent in responses:
+            response = response_parent.get("response", {})
+            response_path = Path(str(response.get("path", "")))
+            if (
+                response_path.is_absolute()
+                or ".." in response_path.parts
+                or sha256_file(root / response_path)
+                != (response.get("sha256"), response.get("size_bytes"))
+            ):
+                raise Phase05TruthError("retained_metadata_response_parent_mismatch")
+            key = CadenceGroupKey(
+                str(response_parent["utc_night"]), int(response_parent["field_id"])
+            )
+            for row in parse_metadata_csv((root / response_path).read_bytes(), key):
+                product_key = json.dumps(
+                    [
+                        str(row["filefracday"]),
+                        int(row["field"]),
+                        int(row["ccdid"]),
+                        int(row["qid"]),
+                        str(row["filtercode"]),
+                    ],
+                    separators=(",", ":"),
+                )
+                if product_key not in needed_keys:
+                    continue
+                previous = rows.get(product_key)
+                if previous is not None and previous != row:
+                    raise Phase05TruthError("retained_metadata_product_identity_conflict")
+                rows[product_key] = row
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        for identity, row in connection.execute("SELECT product_key,row_json FROM products"):
-            rows[str(identity)] = json.loads(row)
+        connection.execute("PRAGMA query_only=ON")
+        for identity in sorted(needed_keys - set(rows)):
+            found = connection.execute(
+                "SELECT row_json FROM products WHERE product_key = ?", (identity,)
+            ).fetchall()
+            if len(found) != 1:
+                raise Phase05TruthError("frozen_window_metadata_exact_join_failed")
+            row = json.loads(found[0][0])
+            row_key = json.dumps(
+                [
+                    str(row["filefracday"]),
+                    int(row["field"]),
+                    int(row["ccdid"]),
+                    int(row["qid"]),
+                    str(row["filtercode"]),
+                ],
+                separators=(",", ":"),
+            )
+            if row_key != identity:
+                raise Phase05TruthError("expanded_metadata_row_identity_mismatch")
+            rows[identity] = row
     finally:
         connection.close()
+    if set(rows) != needed_keys:
+        raise Phase05TruthError("freeze_a_metadata_rows_incomplete")
     return products, rows
 
 
