@@ -977,7 +977,18 @@ def validate_record(value: object, *, require_success: bool = False) -> dict:
                 != query_hashes
             ):
                 raise ValueError("observation-set metadata parents are incomplete")
-            if value["set_quality"].get("registration_scatter_arcsec") is None or not isinstance(
+            if selection_mode == "phase05_frozen_blind_roster_v1":
+                if (
+                    value["set_quality"].get("registration_status")
+                    != "computed_by_blind_phase02_execution"
+                    or value["set_quality"].get("registration_scatter_arcsec") is not None
+                    or value["set_quality"].get("registration") != []
+                    or value["set_quality"].get("roi_pixels") != 1024
+                ):
+                    raise ValueError(
+                        "Phase 05 input must leave source registration to blind engine"
+                    )
+            elif value["set_quality"].get("registration_scatter_arcsec") is None or not isinstance(
                 value["set_quality"].get("registration"), list
             ):
                 raise ValueError("observation-set registration evidence is missing")
@@ -1241,6 +1252,7 @@ def _observation_selection_mode(selection: object) -> str:
         "object_aware_first_most_proximity_v1",
         "cadence_first_predeclared_six_exposure_v1",
         "phase04_frozen_roster_pretruth_v1",
+        "phase05_frozen_blind_roster_v1",
     }:
         expected = {"method", "member_count", "selected_identities", "skipped_intervening"}
     else:
