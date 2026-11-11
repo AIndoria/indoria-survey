@@ -7,6 +7,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import selectors
 import shutil
@@ -91,6 +92,16 @@ def _canonical_json(value: Any) -> bytes:
 
 def _sha(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def _prior_campaign_active_seconds(freeze: dict) -> float:
+    value = freeze.get("cumulative_resource_ledger", {}).get("campaign_active_seconds_pre_freeze_a")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Phase05BlindError("cumulative_campaign_active_ledger_invalid")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise Phase05BlindError("cumulative_campaign_active_ledger_invalid")
+    return result
 
 
 def _utcnow() -> str:
@@ -1474,6 +1485,7 @@ def run_phase05_blind(
     if freeze_path != FREEZE_A_PATH:
         raise Phase05BlindError("noncanonical_freeze_a_path_rejected")
     freeze, product_progress, old_corpus, expanded_corpus = _verify_freeze_a(root)
+    prior_campaign_active = _prior_campaign_active_seconds(freeze)
     binding, attestation, code = _verify_binding(
         root,
         binding_path.resolve(strict=True),
@@ -1517,6 +1529,7 @@ def run_phase05_blind(
         "execution_binding_sha256": binding["binding_sha256"],
         "code_head": code["git_head"],
         "network_and_truth_access": False,
+        "preexisting_campaign_active_seconds": prior_campaign_active,
         "active_seconds": 0.0,
         "output_bytes": 0,
         "windows": result_states,
@@ -1630,7 +1643,7 @@ def run_phase05_blind(
                 bundle_row,
                 code=code,
                 execution_root=execution_root,
-                active_seconds_before=active,
+                active_seconds_before=prior_campaign_active + active,
                 progress=progress,
             )
         except Exception as error:  # noqa: BLE001 - every started row must remain in Freeze B
@@ -1688,7 +1701,11 @@ def run_phase05_blind(
         active += float(run_result["process"]["elapsed_seconds"])
         output_bytes += int(run_result["output_bytes"])
         results_by_case[case_id] = run_result
-        if active >= MAX_BLIND_ACTIVE_SECONDS or output_bytes >= MAX_TOTAL_OUTPUT_BYTES:
+        if (
+            active >= MAX_BLIND_ACTIVE_SECONDS
+            or prior_campaign_active + active >= MAX_CAMPAIGN_ACTIVE_SECONDS
+            or output_bytes >= MAX_TOTAL_OUTPUT_BYTES
+        ):
             campaign_cap_reached = True
         if run_result["process"].get("failure_code") in {
             "resource_control_unverified",
@@ -1702,6 +1719,7 @@ def run_phase05_blind(
         {
             "status": "complete_one_pass",
             "active_seconds": active,
+            "campaign_active_seconds_total": prior_campaign_active + active,
             "output_bytes": output_bytes,
             "finished_at_utc": _utcnow(),
         }
@@ -1709,6 +1727,8 @@ def run_phase05_blind(
     atomic_json(progress_path, progress)
     resource_totals = {
         "active_seconds": active,
+        "campaign_active_seconds_pre_freeze_a": prior_campaign_active,
+        "campaign_active_seconds_total": prior_campaign_active + active,
         "output_bytes": output_bytes,
         "max_window_rss_bytes": max(
             (int(result.get("process", {}).get("peak_cgroup_bytes", 0)) for result in results),

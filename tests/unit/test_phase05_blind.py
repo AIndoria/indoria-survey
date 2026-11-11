@@ -9,6 +9,7 @@ from indoria.phase05.blind import (
     _canonical_json,
     _parse_frozen_metadata_rows,
     _persist_bundle_manifest,
+    _prior_campaign_active_seconds,
     _sha,
     _validate_blind_result,
     build_freeze_b,
@@ -145,6 +146,20 @@ def test_frozen_metadata_parser_fails_closed_on_schema_and_conflicting_identity(
 def test_blind_result_rejects_truth_access():
     with pytest.raises(Phase05BlindError, match="truth_access_flag_invalid"):
         _validate_blind_result(_result(0, "success", truth_access=True))
+
+
+def test_prior_campaign_active_charge_is_required_and_finite():
+    assert (
+        _prior_campaign_active_seconds(
+            {"cumulative_resource_ledger": {"campaign_active_seconds_pre_freeze_a": 12.5}}
+        )
+        == 12.5
+    )
+    for value in (None, True, -1, float("inf"), "12"):
+        with pytest.raises(Phase05BlindError, match="cumulative_campaign_active_ledger_invalid"):
+            _prior_campaign_active_seconds(
+                {"cumulative_resource_ledger": {"campaign_active_seconds_pre_freeze_a": value}}
+            )
 
 
 def test_bundle_manifest_round_trip_validates_record_digest_not_file_format(tmp_path):
