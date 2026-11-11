@@ -47,6 +47,23 @@ def _target_scenario_count(truth_record: dict) -> int:
     return count
 
 
+def _gain_summary_fields(truth_bundle: dict) -> dict:
+    """Expose optional scalar gain metadata without collapsing per-exposure evidence."""
+    return {
+        "gain_e_per_unit": truth_bundle.get("gain_e_per_unit"),
+        "gain_source": truth_bundle.get("gain_source"),
+        "gain_limitation": truth_bundle.get("gain_limitation"),
+    }
+
+
+def _scenario_wall_seconds(result: dict) -> float:
+    """Read legacy elapsed time or the Tier-B wall-time field without inventing timing."""
+    elapsed = result.get("elapsed_seconds")
+    if elapsed is None:
+        elapsed = result.get("wall_seconds", 0.0)
+    return float(elapsed)
+
+
 def _run_image_sequence(
     sequence, images: tuple[np.ndarray, ...], scenario_id: str, config, *, gain: float | None
 ) -> dict:
@@ -409,7 +426,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path, *, allow_partial: bool 
             scenario_id = truth_bundle["scenario"]["scenario_id"]
             if result.get("scenario_id") != scenario_id:
                 raise ValueError("scenario result order/identity differs from frozen truth")
-            scenario_elapsed_seconds.append(float(result.get("elapsed_seconds", 0.0)))
+            scenario_elapsed_seconds.append(_scenario_wall_seconds(result))
             scen = truth_bundle["scenario"]
             if truth_bundle.get("unavailable_reason"):
                 unavailable_scenarios += 1
@@ -519,9 +536,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path, *, allow_partial: bool 
                     "available_exposures": scen["available_exposures"],
                     "missing_exposure_index": scen["missing_exposure_index"],
                     "gain_mode": truth_bundle["gain_mode"],
-                    "gain_e_per_unit": truth_bundle["gain_e_per_unit"],
-                    "gain_source": truth_bundle["gain_source"],
-                    "gain_limitation": truth_bundle["gain_limitation"],
+                    **_gain_summary_fields(truth_bundle),
                     "requested_pre_render_target_snr": scen["target_snr"],
                     "total_non_dropped_appearances": len(all_visible_rows),
                     "visible_appearances": len(visible_rows),

@@ -4,7 +4,11 @@ from types import SimpleNamespace
 
 from indoria.experiments.config import load_phase02_config
 from indoria.experiments.schemas import canonical_sha256
-from indoria.experiments.tier_a import _target_scenario_count
+from indoria.experiments.tier_a import (
+    _gain_summary_fields,
+    _scenario_wall_seconds,
+    _target_scenario_count,
+)
 from indoria.phase05.tier_b_campaign import (
     ACCEPTED_DETECT_LINK_SHA256,
     BACKGROUND_ORDER,
@@ -169,3 +173,32 @@ def test_evaluator_target_denominator_uses_frozen_tier_population():
         assert "differs from truth rows" in str(error)
     else:
         raise AssertionError("mismatched frozen truth denominator was accepted")
+
+
+def test_evaluator_keeps_omitted_scalar_gain_optional():
+    assert _gain_summary_fields(
+        {
+            "gain_mode": "omitted",
+            "gain_by_exposure": [{"mode": "omitted"}, {"mode": "omitted"}],
+        }
+    ) == {
+        "gain_e_per_unit": None,
+        "gain_limitation": None,
+        "gain_source": None,
+    }
+    assert _gain_summary_fields(
+        {
+            "gain_e_per_unit": 1.25,
+            "gain_limitation": None,
+            "gain_source": "authoritative fixture",
+        }
+    ) == {
+        "gain_e_per_unit": 1.25,
+        "gain_limitation": None,
+        "gain_source": "authoritative fixture",
+    }
+
+
+def test_evaluator_uses_tier_b_wall_time_field():
+    assert _scenario_wall_seconds({"wall_seconds": 12.5}) == 12.5
+    assert _scenario_wall_seconds({"elapsed_seconds": 9.0, "wall_seconds": 12.5}) == 9.0
