@@ -1,6 +1,10 @@
 from dataclasses import replace
 
+import pytest
+
+from indoria.benchmark.cadence_first import CadenceGroupKey, metadata_query_params
 from indoria.phase05.roster import (
+    Phase05RosterError,
     WindowCandidate,
     _dense_segments,
     _positive_object_aware_groups,
@@ -9,6 +13,7 @@ from indoria.phase05.roster import (
     _select_candidates,
     _slots,
     _successful_truth_groups,
+    _validate_request_params,
 )
 
 
@@ -65,6 +70,22 @@ def test_truth_freshness_uses_only_successful_nonempty_groups():
         "complete_empty_http_200": 1,
         "failed": 1,
     }
+
+
+def test_retained_ibe_request_must_match_exact_metadata_contract():
+    key = CadenceGroupKey("2018-06-15", 700)
+    params = list(metadata_query_params(key, (0.0, 0.0)).items())
+
+    _validate_request_params(params, key)
+
+    wrong_filter = [
+        (name, value.replace("filtercode='zr'", "filtercode='zg'") if name == "WHERE" else value)
+        for name, value in params
+    ]
+    with pytest.raises(Phase05RosterError, match="request_contract_mismatch"):
+        _validate_request_params(wrong_filter, key)
+    with pytest.raises(Phase05RosterError, match="params_invalid"):
+        _validate_request_params([["WHERE"]], key)
 
 
 def test_object_aware_freshness_projects_positive_rows_without_object_ids():

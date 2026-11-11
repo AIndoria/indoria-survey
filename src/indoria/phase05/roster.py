@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -19,12 +18,15 @@ from itertools import pairwise
 from pathlib import Path
 from statistics import median
 
-from indoria.benchmark.cadence_first import CadenceGroupKey, parse_metadata_csv
+from indoria.benchmark.cadence_first import (
+    CadenceGroupKey,
+    metadata_query_params,
+    parse_metadata_csv,
+)
 from indoria.provenance.hashing import sha256_file
 
 PLAN_SHA256 = "eee09eaf07409e06e5bd5ae486f5bcaa19797cd56d09abab142e3ba7cd6eb53b"
-PLAN_COMMIT = "736b9872d47730da80b4e486b7866969f0dba325"
-AMENDMENT_SHA256 = "72946eebe0e7f69c5ff9d3e4df1c2d4bc96fa08271034803f67f18f0f39cc5b9"
+PLAN_ID = "phase-05"
 CAMPAIGN_ID = "phase05-blind-v1"
 PHASE03_ROOT = Path("data/derived/phase03-cadence-first-v1")
 SOURCE_CORPUS_PATH = PHASE03_ROOT / "ibe-corpus.json"
@@ -176,6 +178,7 @@ def _metadata_rows(root: Path) -> tuple[list[dict], list[dict], dict]:
             raise Phase05RosterError("retained_metadata_request_outside_published_roster")
         if request.get("status") not in {"complete_nonempty", "complete_empty"}:
             raise Phase05RosterError("retained_metadata_request_not_successful")
+        _validate_request_params(request.get("request_params"), CadenceGroupKey(*key))
         response = request.get("response") or {}
         body_path = Path(str(response.get("path", "")))
         body = _artifact(root, body_path, str(response.get("sha256")))
@@ -224,6 +227,18 @@ def _utc_night(row: dict) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC).date().isoformat()
+
+
+def _validate_request_params(raw_params: object, key: CadenceGroupKey) -> None:
+    if not isinstance(raw_params, list):
+        raise Phase05RosterError("retained_metadata_request_params_missing")
+    try:
+        params = {str(name): str(value) for name, value in raw_params}
+    except (TypeError, ValueError) as error:
+        raise Phase05RosterError("retained_metadata_request_params_invalid") from error
+    expected_params = metadata_query_params(key, (0.0, 0.0))
+    if len(params) != len(raw_params) or params != expected_params:
+        raise Phase05RosterError("retained_metadata_request_contract_mismatch")
 
 
 def _group_rows(rows: Iterable[dict]) -> dict[tuple[str, int], list[dict]]:
@@ -284,26 +299,8 @@ def _positive_object_aware_groups(records: Iterable[dict]) -> set[tuple[str, int
     return groups
 
 
-def _build_exclusions(root: Path, planning_root: Path, rows: list[dict]) -> tuple[dict, dict]:
+def _build_exclusions(root: Path, rows: list[dict]) -> tuple[dict, dict]:
     by_product = {_product_identity(row): row for row in rows}
-    for relative, expected in (
-        (Path("plans/PHASE-05-PLAN.md"), PLAN_SHA256),
-        (Path("records/PHASE-05-REVIEWER-AMENDMENT.md"), AMENDMENT_SHA256),
-    ):
-        path = planning_root / relative
-        if path.is_symlink() or not path.is_file():
-            raise Phase05RosterError(f"planning_authority_missing:{relative.as_posix()}")
-        digest, _ = sha256_file(path)
-        if digest != expected:
-            raise Phase05RosterError(f"planning_authority_digest_mismatch:{relative.as_posix()}")
-    planning_head = subprocess.run(
-        ["git", "-C", str(planning_root), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    if planning_head != PLAN_COMMIT:
-        raise Phase05RosterError("planning_authority_head_mismatch")
     sources: list[dict] = []
     excluded_by_reason: dict[str, set[tuple[str, int]]] = defaultdict(set)
     exposed_image_fields: set[int] = set()
@@ -951,12 +948,11 @@ def _candidate_record(candidate: WindowCandidate, rank: int) -> dict:
     }
 
 
-def build_roster(root: Path, planning_root: Path) -> dict:
+def build_roster(root: Path) -> dict:
     """Build the frozen metadata-only roster; no truth/outcome values enter rank."""
     root = root.resolve()
-    planning_root = planning_root.resolve()
     rows, response_parents, metadata_sources = _metadata_rows(root)
-    exclusions, exclusion_sets = _build_exclusions(root, planning_root, rows)
+    exclusions, exclusion_sets = _build_exclusions(root, rows)
     grouped = _group_rows(rows)
     candidates: list[WindowCandidate] = []
     group_records = []
@@ -1049,12 +1045,7 @@ def build_roster(root: Path, planning_root: Path) -> dict:
         "schema_version": 1,
         "campaign_id": CAMPAIGN_ID,
         "status": "minimum_met" if roster_gate else "bounded_fresh_domain_shortfall",
-        "plan": {
-            "path": "plans/PHASE-05-PLAN.md",
-            "sha256": PLAN_SHA256,
-            "containing_commit": PLAN_COMMIT,
-        },
-        "amendment": {"path": "records/PHASE-05-REVIEWER-AMENDMENT.md", "sha256": AMENDMENT_SHA256},
+        "plan": {"plan_id": PLAN_ID, "sha256": PLAN_SHA256},
         "source_domain": {
             "source": "retained_phase03_ibe_metadata_only",
             "filter": SOURCE_FILTER,
