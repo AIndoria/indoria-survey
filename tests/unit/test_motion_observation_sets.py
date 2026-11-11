@@ -9,6 +9,7 @@ from indoria.archive.observation_sets import (
     retryable_terminal_request,
 )
 from indoria.experiments.schemas import _observation_selection_mode
+from indoria.experiments.workflow import _query_metadata_rows
 
 
 def _row(index, minute, *, field="700", ccd="1", qid="1", filtercode="zr"):
@@ -25,6 +26,95 @@ def _row(index, minute, *, field="700", ccd="1", qid="1", filtercode="zr"):
         "obsjd": str(jd),
         "exptime": "30",
     }
+
+
+def test_metadata_only_query_parser_preserves_exact_requested_phase05_rows():
+    columns = [
+        "pid",
+        "filefracday",
+        "field",
+        "ccdid",
+        "qid",
+        "rcid",
+        "filtercode",
+        "nid",
+        "expid",
+        "imgtypecode",
+        "obsdate",
+        "obsjd",
+        "exptime",
+        "infobits",
+    ]
+    values = [
+        "100",
+        "20200102196597",
+        "612",
+        "1",
+        "1",
+        "0",
+        "zr",
+        "1",
+        "100",
+        "o",
+        "2020-01-02",
+        "2458850.69",
+        "30",
+        "0",
+    ]
+    body = (",".join(columns) + "\n" + ",".join(values) + "\n").encode()
+    artifact = {"request_params": {"COLUMNS": ",".join(columns)}}
+
+    parsed = _query_metadata_rows(body, artifact)
+
+    assert parsed == [dict(zip(columns, values, strict=True))]
+
+
+def test_metadata_only_query_parser_fails_closed_on_row_or_contract_mismatch():
+    columns = [
+        "pid",
+        "filefracday",
+        "field",
+        "ccdid",
+        "qid",
+        "rcid",
+        "filtercode",
+        "nid",
+        "expid",
+        "imgtypecode",
+        "obsdate",
+        "obsjd",
+        "exptime",
+        "infobits",
+    ]
+    values = [
+        "100",
+        "20200102196597",
+        "612",
+        "1",
+        "1",
+        "0",
+        "zr",
+        "1",
+        "100",
+        "o",
+        "2020-01-02",
+        "2458850.69",
+        "30",
+        "0",
+    ]
+    artifact = {"request_params": {"COLUMNS": ",".join(columns)}}
+    with pytest.raises(ValueError, match="header differs"):
+        _query_metadata_rows(
+            (",".join(columns[:-1]) + "\n" + ",".join(values[:-1]) + "\n").encode(),
+            artifact,
+        )
+    invalid = [*values]
+    invalid[11] = "nan"
+    with pytest.raises(ValueError, match="numeric value"):
+        _query_metadata_rows(
+            (",".join(columns) + "\n" + ",".join(invalid) + "\n").encode(),
+            artifact,
+        )
 
 
 def test_observation_windows_keep_exact_grouping_and_earliest_valid_start():

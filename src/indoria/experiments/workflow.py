@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import time
@@ -38,6 +40,93 @@ def _file_artifact(path: Path, root: Path, *, kind: str, media_type: str) -> dic
     }
 
 
+def _query_metadata_rows(body: bytes, artifact: dict) -> list[dict[str, str]]:
+    """Validate a retained query CSV against the exact requested column contract.
+
+    Phase 02's original search includes sky-position columns. Phase 05's frozen
+    metadata-only archive request intentionally omits them; those values are
+    not used by the blind engine. In that case, validate and compare every
+    returned source column without inventing unavailable fields.
+    """
+    params = artifact.get("request_params") or {}
+    declared = params.get("COLUMNS") if isinstance(params, dict) else None
+    if not isinstance(declared, str) or not declared.strip():
+        from indoria.archive.irsa import parse_csv
+
+        return [item.row for item in parse_csv(body)]
+    columns = [item.strip() for item in declared.split(",")]
+    if not columns or any(not item for item in columns) or len(columns) != len(set(columns)):
+        raise ValueError("invalid retained query column declaration")
+    original_columns = {
+        "pid",
+        "filefracday",
+        "field",
+        "ccdid",
+        "qid",
+        "filtercode",
+        "imgtypecode",
+        "obsdate",
+        "obsjd",
+        "exptime",
+        "ra",
+        "dec",
+    }
+    if original_columns.issubset(columns):
+        from indoria.archive.irsa import parse_csv
+
+        return [item.row for item in parse_csv(body)]
+    phase05_required = {
+        "pid",
+        "filefracday",
+        "field",
+        "ccdid",
+        "qid",
+        "rcid",
+        "filtercode",
+        "nid",
+        "expid",
+        "imgtypecode",
+        "obsdate",
+        "obsjd",
+        "exptime",
+        "infobits",
+    }
+    if set(columns) != phase05_required:
+        raise ValueError("unsupported retained metadata-only query schema")
+    reader = csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
+    if reader.fieldnames != columns:
+        raise ValueError("retained query header differs from request contract")
+    rows: dict[tuple[str, ...], dict[str, str]] = {}
+    for row in reader:
+        if None in row or any(row.get(key) in (None, "") for key in columns):
+            raise ValueError("retained metadata-only row is truncated or null")
+        typed = {key: str(row[key]) for key in columns}
+        if (
+            len(typed["filefracday"]) != 14
+            or not typed["filefracday"].isdigit()
+            or typed["filtercode"] not in {"zg", "zr", "zi"}
+            or typed["imgtypecode"] != "o"
+        ):
+            raise ValueError("retained metadata-only identity is invalid")
+        try:
+            for key in ("pid", "field", "ccdid", "qid", "rcid", "nid", "expid", "infobits"):
+                int(typed[key])
+            if not math.isfinite(float(typed["obsjd"])) or float(typed["exptime"]) <= 0:
+                raise ValueError("retained metadata-only time or exposure is invalid")
+            if not math.isfinite(float(typed["exptime"])):
+                raise ValueError("retained metadata-only exposure is invalid")
+        except ValueError as error:
+            raise ValueError("retained metadata-only numeric value is invalid") from error
+        identity = tuple(
+            typed[key] for key in ("filefracday", "field", "ccdid", "qid", "filtercode")
+        )
+        previous = rows.get(identity)
+        if previous is not None and previous != typed:
+            raise ValueError("conflicting duplicate retained metadata identity")
+        rows[identity] = typed
+    return [rows[key] for key in sorted(rows)]
+
+
 def _observation_value(path: Path, root: Path) -> dict:
     try:
         value = json.loads(path.read_text("utf-8"))
@@ -45,11 +134,9 @@ def _observation_value(path: Path, root: Path) -> dict:
         if value["schema_name"] != "observation_set":
             raise ValueError("wrong record family")
         query_rows = {}
-        from indoria.archive.irsa import parse_csv
-
         for artifact in value["query_artifacts"]:
             query_file = verify_artifact(artifact, root)
-            rows = [x.row for x in parse_csv(query_file.read_bytes())]
+            rows = _query_metadata_rows(query_file.read_bytes(), artifact)
             query_rows[artifact["sha256"]] = rows
         for exposure in value["exposures"]:
             parent_hash = exposure["query_artifact_sha256"]

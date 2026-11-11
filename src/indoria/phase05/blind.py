@@ -1374,6 +1374,254 @@ def _validate_blind_result(result: dict) -> dict:
     return result
 
 
+def _load_preserved_partial_run(
+    root: Path,
+    execution_root: Path,
+    freeze: dict,
+    binding: dict,
+    code: dict,
+) -> tuple[list[dict], dict, dict[str, dict], float, int, list[dict]]:
+    """Resume this exact pre-Freeze-B parser failure without rerunning prior cases."""
+    contract = binding.get("resume_from_partial_execution")
+    expected_contract = {
+        "progress_path": "data/derived/phase05/blind-v1-execution-v3/progress.json",
+        "progress_sha256": "a23c012366046b8bf31679044ff778e16966e7d64b20e49a984bc132af1267b7",
+        "snapshot_path": "data/derived/phase05/blind-v1-execution-v3/pre-continuation-progress.json",
+        "snapshot_sha256": "a23c012366046b8bf31679044ff778e16966e7d64b20e49a984bc132af1267b7",
+        "previous_code_head": "5240145951d1f64714bfb90c1cfe998415d02bad",
+        "previous_binding_sha256": "ba50ec3c1b3cc7e1ffdd407e463828e82596837098c486185fd706f95161878f",
+        "previous_binding_attestation_sha256": "b08bb6f35ebec450fdd38db295164a0053224ae1c9766d8a56bc8e8de58a9617",
+        "preexisting_result_ordinals": [0, 1],
+        "unattempted_unavailable_ordinals": [2, 3],
+        "next_unattempted_available_ordinal": 4,
+        "no_prior_case_rerun": True,
+    }
+    if contract != expected_contract:
+        raise Phase05BlindError("partial_run_continuation_contract_mismatch")
+    progress_path = execution_root / "progress.json"
+    snapshot_path = root / contract["snapshot_path"]
+    if (
+        not progress_path.is_file()
+        or progress_path.is_symlink()
+        or sha256_file(progress_path)[0] != contract["progress_sha256"]
+        or not snapshot_path.is_file()
+        or snapshot_path.is_symlink()
+        or sha256_file(snapshot_path)[0] != contract["snapshot_sha256"]
+        or snapshot_path.read_bytes() != progress_path.read_bytes()
+    ):
+        raise Phase05BlindError("partial_run_progress_snapshot_mismatch")
+    progress = _read_json(progress_path)
+    if (
+        progress.get("status") != "ready_for_one_pass"
+        or progress.get("campaign_id") != CAMPAIGN_ID
+        or progress.get("freeze_a_sha256") != FREEZE_A_SHA256
+        or progress.get("execution_binding_sha256") != contract["previous_binding_sha256"]
+        or progress.get("code_head") != contract["previous_code_head"]
+        or progress.get("network_and_truth_access") is not False
+        or len(progress.get("windows", [])) != MAX_WINDOWS
+    ):
+        raise Phase05BlindError("partial_run_progress_parent_mismatch")
+    old_states = progress["windows"]
+    if [int(item.get("ordinal", -1)) for item in old_states] != list(range(MAX_WINDOWS)):
+        raise Phase05BlindError("partial_run_progress_order_invalid")
+    bundle_rows: list[dict] = []
+    previous_results: dict[str, dict] = {}
+    previous_active = 0.0
+    previous_output_bytes = 0
+    for ordinal, (window, state) in enumerate(
+        zip(freeze["ordered_windows"], old_states, strict=True)
+    ):
+        case_id = _case_id(window)
+        available = window["preparation"].get("status") == "prepared" and all(
+            item.get("status") == "downloaded" for item in window["products"]
+        )
+        if (
+            int(window["ordinal"]) != ordinal
+            or state.get("case_id") != case_id
+            or state.get("window_id") != window["window_id"]
+        ):
+            raise Phase05BlindError("partial_run_case_order_or_identity_mismatch")
+        if available:
+            bundle_path_value = state.get("bundle_path")
+            bundle_path = root / str(bundle_path_value or "")
+            bundle_root = bundle_path.parent
+            if (
+                not isinstance(bundle_path_value, str)
+                or bundle_path.is_symlink()
+                or not bundle_path.is_file()
+                or sha256_file(bundle_path)[0] != state.get("bundle_sha256")
+            ):
+                raise Phase05BlindError("partial_run_bundle_parent_mismatch")
+            bundle_record = _read_json(bundle_path)
+            validate_bundle_record(bundle_record, "blind_bundle")
+            if (
+                bundle_record.get("case_id") != case_id
+                or bundle_record.get("engine_head") != contract["previous_code_head"]
+                or bundle_record.get("engine_plan_sha256") != PHASE02_PLAN_SHA256
+            ):
+                raise Phase05BlindError("partial_run_bundle_identity_mismatch")
+            for item in bundle_record["inputs"]:
+                rel = Path(item["path"])
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise Phase05BlindError("partial_run_bundle_input_path_invalid")
+                item_path = bundle_root / rel
+                if (
+                    item_path.is_symlink()
+                    or not item_path.is_file()
+                    or sha256_file(item_path) != (str(item["sha256"]), int(item["size_bytes"]))
+                ):
+                    raise Phase05BlindError("partial_run_bundle_input_hash_mismatch")
+            observation_path = bundle_root / bundle_record["observation_set"]
+            bundle_rows.append(
+                {
+                    "ordinal": ordinal,
+                    "case_id": case_id,
+                    "window_id": window["window_id"],
+                    "available": True,
+                    "bundle_path": bundle_path.relative_to(root).as_posix(),
+                    "bundle_sha256": sha256_file(bundle_path)[0],
+                    "bundle_size_bytes": bundle_path.stat().st_size,
+                    "bundle_inputs": bundle_record["inputs"],
+                    "observation_set_path": observation_path.relative_to(root).as_posix(),
+                    "observation_set_sha256": sha256_file(observation_path)[0],
+                }
+            )
+            if ordinal in contract["preexisting_result_ordinals"]:
+                result_path_value = state.get("result_path")
+                result_path = root / str(result_path_value or "")
+                if (
+                    state.get("status") != "failed"
+                    or state.get("attempt_count") != 1
+                    or not isinstance(result_path_value, str)
+                    or result_path.is_symlink()
+                    or not result_path.is_file()
+                    or sha256_file(result_path)[0] != state.get("result_sha256")
+                ):
+                    raise Phase05BlindError("partial_run_prior_result_missing_or_changed")
+                result = _validate_blind_result(_read_json(result_path))
+                if (
+                    result.get("ordinal") != ordinal
+                    or result.get("case_id") != case_id
+                    or result.get("window_id") != window["window_id"]
+                    or result.get("failure_code") != "exit_5"
+                    or result.get("failure_stage") != "before_preparation"
+                    or result.get("truth_access") is not False
+                    or result.get("process", {}).get("network_namespace") != "bwrap-unshare-all"
+                    or result.get("process", {}).get("truth_or_evaluator_vault_mounted")
+                    is not False
+                    or result.get("process", {}).get("catalog_client_imports") is not False
+                    or result.get("process", {}).get("effective_limits", {}).get("memory_max_bytes")
+                    != MAX_RSS_BYTES
+                ):
+                    raise Phase05BlindError("partial_run_prior_result_contract_mismatch")
+                if result.get("bundle") != {
+                    "path": bundle_rows[-1]["bundle_path"],
+                    "sha256": bundle_rows[-1]["bundle_sha256"],
+                    "size_bytes": bundle_rows[-1]["bundle_size_bytes"],
+                }:
+                    raise Phase05BlindError("partial_run_prior_result_bundle_mismatch")
+                for artifact in result.get("artifacts", []):
+                    artifact_path = Path(str(artifact.get("path", "")))
+                    if artifact_path.is_absolute() or ".." in artifact_path.parts:
+                        raise Phase05BlindError("partial_run_result_artifact_path_invalid")
+                    actual = root / artifact_path
+                    if (
+                        actual.is_symlink()
+                        or not actual.is_file()
+                        or sha256_file(actual)
+                        != (str(artifact.get("sha256")), int(artifact.get("size_bytes", -1)))
+                    ):
+                        raise Phase05BlindError("partial_run_result_artifact_hash_mismatch")
+                prior_out_dir = execution_root / "outputs" / case_id
+                actual_files = {
+                    item.resolve().relative_to(root.resolve()).as_posix()
+                    for item in prior_out_dir.rglob("*")
+                    if item.is_file() and not item.is_symlink()
+                }
+                recorded_files = {item["path"] for item in result.get("artifacts", [])}
+                if actual_files != recorded_files:
+                    raise Phase05BlindError("partial_run_result_output_inventory_mismatch")
+                previous_results[case_id] = result
+                previous_active += float(result["process"]["elapsed_seconds"])
+                previous_output_bytes += int(result["output_bytes"])
+                state["execution_code_head"] = contract["previous_code_head"]
+                state["execution_binding_sha256"] = contract["previous_binding_sha256"]
+                state["execution_attempted"] = True
+            else:
+                if (
+                    state.get("status") != "ready"
+                    or state.get("attempt_count") != 0
+                    or state.get("result_path") is not None
+                ):
+                    raise Phase05BlindError("partial_run_unexpected_available_attempt")
+                state["execution_code_head"] = None
+                state["execution_binding_sha256"] = None
+                state["execution_attempted"] = False
+        else:
+            if (
+                state.get("status") != "product_unavailable"
+                or state.get("attempt_count") != 0
+                or state.get("result_path") is not None
+                or state.get("bundle_path") is not None
+            ):
+                raise Phase05BlindError("partial_run_unexpected_unavailable_attempt")
+            bundle_rows.append(
+                {
+                    "ordinal": ordinal,
+                    "case_id": case_id,
+                    "window_id": window["window_id"],
+                    "available": False,
+                    "bundle_path": None,
+                    "bundle_sha256": None,
+                    "observation_set_sha256": None,
+                }
+            )
+            state["execution_code_head"] = None
+            state["execution_binding_sha256"] = None
+            state["execution_attempted"] = False
+    if sorted(int(item["ordinal"]) for item in old_states if item.get("attempt_count") == 1) != [
+        0,
+        1,
+    ]:
+        raise Phase05BlindError("partial_run_attempt_population_mismatch")
+    segments = [
+        {
+            "ordinals": [0, 1],
+            "code_head": contract["previous_code_head"],
+            "binding_sha256": contract["previous_binding_sha256"],
+            "attestation_sha256": contract["previous_binding_attestation_sha256"],
+            "outcome": "preparation_validation_failures_preserved",
+            "rerun": False,
+        },
+        {
+            "ordinals": list(range(2, MAX_WINDOWS)),
+            "code_head": code["git_head"],
+            "binding_sha256": binding["binding_sha256"],
+            "outcome": "continued_frozen_order_once",
+            "pre_freeze_unavailable_ordinals": [2, 3],
+            "rerun": False,
+        },
+    ]
+    progress.update(
+        {
+            "status": "resuming_pre_freeze_one_pass",
+            "original_progress_sha256": contract["progress_sha256"],
+            "preexisting_blind_active_seconds": previous_active,
+            "preexisting_blind_output_bytes": previous_output_bytes,
+            "execution_binding_sha256": binding["binding_sha256"],
+            "code_head": code["git_head"],
+            "execution_segments": segments,
+            "active_seconds": previous_active,
+            "output_bytes": previous_output_bytes,
+            "resumed_at_utc": _utcnow(),
+        }
+    )
+    for state in progress["windows"]:
+        state.setdefault("execution_attempted", False)
+    progress_path.write_bytes(_canonical_json(progress) + b"\n")
+    return bundle_rows, progress, previous_results, previous_active, previous_output_bytes, segments
+
+
 def build_freeze_b(
     root: Path,
     freeze: dict,
@@ -1392,6 +1640,9 @@ def build_freeze_b(
     expected_case_ids = {item["case_id"] for item in bundle_rows}
     if len(ledger_rows) != MAX_WINDOWS or set(ledger_by_case) != expected_case_ids:
         raise Phase05BlindError("freeze_b_result_ledger_population_invalid")
+    execution_provenance = resource_totals.get("window_execution_provenance", {})
+    if execution_provenance and set(execution_provenance) != expected_case_ids:
+        raise Phase05BlindError("freeze_b_execution_provenance_population_invalid")
     for row in ledger_rows:
         relative = Path(str(row.get("result_path", "")))
         if relative.is_absolute() or ".." in relative.parts:
@@ -1437,6 +1688,7 @@ def build_freeze_b(
                 "output_bytes": result["output_bytes"],
                 "artifacts": result["artifacts"],
                 "summary": result["summary"],
+                "execution_provenance": execution_provenance.get(result["case_id"]),
                 "network_namespace": result["process"].get("network_namespace"),
                 "truth_access": False,
             }
@@ -1459,6 +1711,7 @@ def build_freeze_b(
         "prior_campaign_charges_preserved": True,
         "ordered_case_count": MAX_WINDOWS,
         "ordered_cases": cases,
+        "execution_segments": resource_totals.get("execution_segments", []),
         "success_count": sum(item["status"] == "success" for item in cases),
         "failure_count": sum(item["status"] != "success" for item in cases),
         "truth_access": False,
@@ -1479,6 +1732,7 @@ def run_phase05_blind(
     *,
     freeze_path: Path = FREEZE_A_PATH,
     output_root: Path = BLIND_OUTPUT_ROOT,
+    resume_existing: bool = False,
 ) -> dict:
     """Build sanitized inputs, run each available frozen row once, and seal Freeze B."""
     root = workspace.resolve()
@@ -1494,58 +1748,94 @@ def run_phase05_blind(
         old_corpus,
     )
     execution_root = root / output_root
-    if execution_root.is_symlink() or execution_root.exists() and any(execution_root.iterdir()):
-        raise Phase05BlindError("phase05_blind_output_root_not_empty")
-    bundle_root = execution_root / "bundles"
-    bundle_rows = build_bundles(
-        root,
-        freeze,
-        product_progress,
-        old_corpus,
-        expanded_corpus,
-        code=code,
-        bundle_root=bundle_root,
-    )
-    result_states = []
-    for bundle_row in bundle_rows:
-        result_states.append(
-            {
-                "ordinal": bundle_row["ordinal"],
-                "case_id": bundle_row["case_id"],
-                "window_id": bundle_row["window_id"],
-                "status": "ready" if bundle_row["available"] else "product_unavailable",
-                "failure_code": None if bundle_row["available"] else "freeze_a_product_unavailable",
-                "attempt_count": 0,
-                "bundle_path": bundle_row["bundle_path"],
-                "bundle_sha256": bundle_row["bundle_sha256"],
-            }
+    if binding.get("execution_output_root") not in (None, output_root.as_posix()):
+        raise Phase05BlindError("blind_output_root_binding_mismatch")
+    if resume_existing:
+        if output_root.as_posix() != "data/derived/phase05/blind-v1-execution-v3":
+            raise Phase05BlindError("partial_run_resume_root_not_authorized")
+        (
+            bundle_rows,
+            progress,
+            results_by_case,
+            active,
+            output_bytes,
+            execution_segments,
+        ) = _load_preserved_partial_run(root, execution_root, freeze, binding, code)
+        progress_path = execution_root / "progress.json"
+        atomic_json(progress_path, progress)
+    else:
+        if execution_root.is_symlink() or execution_root.exists() and any(execution_root.iterdir()):
+            raise Phase05BlindError("phase05_blind_output_root_not_empty")
+        bundle_root = execution_root / "bundles"
+        bundle_rows = build_bundles(
+            root,
+            freeze,
+            product_progress,
+            old_corpus,
+            expanded_corpus,
+            code=code,
+            bundle_root=bundle_root,
         )
-    progress = {
-        "schema_name": "phase05_blind_execution_progress",
-        "schema_version": 1,
-        "campaign_id": CAMPAIGN_ID,
-        "status": "ready_for_one_pass",
-        "freeze_a_sha256": FREEZE_A_SHA256,
-        "execution_binding_sha256": binding["binding_sha256"],
-        "code_head": code["git_head"],
-        "network_and_truth_access": False,
-        "preexisting_campaign_active_seconds": prior_campaign_active,
-        "active_seconds": 0.0,
-        "output_bytes": 0,
-        "windows": result_states,
-    }
-    progress_path = execution_root / "progress.json"
-    progress_path.parent.mkdir(parents=True, exist_ok=True)
-    if progress_path.exists():
-        raise Phase05BlindError("blind_progress_already_exists_no_rerun")
-    atomic_json(progress_path, progress)
-    results_by_case = {}
-    active = 0.0
-    output_bytes = 0
-    campaign_cap_reached = False
+        result_states = []
+        for bundle_row in bundle_rows:
+            result_states.append(
+                {
+                    "ordinal": bundle_row["ordinal"],
+                    "case_id": bundle_row["case_id"],
+                    "window_id": bundle_row["window_id"],
+                    "status": "ready" if bundle_row["available"] else "product_unavailable",
+                    "failure_code": None
+                    if bundle_row["available"]
+                    else "freeze_a_product_unavailable",
+                    "attempt_count": 0,
+                    "bundle_path": bundle_row["bundle_path"],
+                    "bundle_sha256": bundle_row["bundle_sha256"],
+                    "execution_code_head": None,
+                    "execution_binding_sha256": None,
+                    "execution_attempted": False,
+                }
+            )
+        progress = {
+            "schema_name": "phase05_blind_execution_progress",
+            "schema_version": 1,
+            "campaign_id": CAMPAIGN_ID,
+            "status": "ready_for_one_pass",
+            "freeze_a_sha256": FREEZE_A_SHA256,
+            "execution_binding_sha256": binding["binding_sha256"],
+            "code_head": code["git_head"],
+            "network_and_truth_access": False,
+            "preexisting_campaign_active_seconds": prior_campaign_active,
+            "active_seconds": 0.0,
+            "output_bytes": 0,
+            "windows": result_states,
+        }
+        progress_path = execution_root / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        if progress_path.exists():
+            raise Phase05BlindError("blind_progress_already_exists_no_rerun")
+        atomic_json(progress_path, progress)
+        results_by_case = {}
+        active = 0.0
+        output_bytes = 0
+        execution_segments = [
+            {
+                "ordinals": list(range(MAX_WINDOWS)),
+                "code_head": code["git_head"],
+                "binding_sha256": binding["binding_sha256"],
+                "outcome": "single_ordered_execution_pass",
+                "rerun": False,
+            }
+        ]
+    campaign_cap_reached = (
+        active >= MAX_BLIND_ACTIVE_SECONDS
+        or prior_campaign_active + active >= MAX_CAMPAIGN_ACTIVE_SECONDS
+        or output_bytes >= MAX_TOTAL_OUTPUT_BYTES
+    )
     campaign_stop_code = "campaign_resource_cap"
     for window, bundle_row in zip(freeze["ordered_windows"], bundle_rows, strict=True):
         case_id = bundle_row["case_id"]
+        if case_id in results_by_case:
+            continue
         if not bundle_row["available"]:
             result_body = {
                 "schema_name": "phase05_blind_window_result",
@@ -1570,7 +1860,11 @@ def run_phase05_blind(
                 "artifacts": [],
                 "truth_access": False,
                 "freeze_a_unavailable_products": [
-                    {"ordinal": item["ordinal"], "sha256": item["sha256"], "status": item["status"]}
+                    {
+                        key: item[key]
+                        for key in ("ordinal", "sha256", "status", "product_identity")
+                        if key in item
+                    }
                     for item in window["products"]
                     if item["status"] != "downloaded"
                 ],
@@ -1586,10 +1880,21 @@ def run_phase05_blind(
                     "result_path": result_path.relative_to(root).as_posix(),
                     "result_sha256": sha256_file(result_path)[0],
                     "output_bytes": 0,
+                    "execution_code_head": None,
+                    "execution_binding_sha256": None,
+                    "execution_attempted": False,
                 }
             )
             atomic_json(progress_path, progress)
             results_by_case[case_id] = result
+            progress.update(
+                {
+                    "active_seconds": active,
+                    "output_bytes": output_bytes,
+                    "campaign_active_seconds_total": prior_campaign_active + active,
+                }
+            )
+            atomic_json(progress_path, progress)
             continue
         if campaign_cap_reached:
             fail_code = (
@@ -1630,6 +1935,13 @@ def run_phase05_blind(
             atomic_json(result_path, result)
             state = next(item for item in progress["windows"] if item["case_id"] == case_id)
             state.update({"status": "failed", "failure_code": fail_code, "attempt_count": 0})
+            state.update(
+                {
+                    "execution_code_head": code["git_head"],
+                    "execution_binding_sha256": binding["binding_sha256"],
+                    "execution_attempted": False,
+                }
+            )
             state["result_path"] = result_path.relative_to(root).as_posix()
             state["result_sha256"] = sha256_file(result_path)[0]
             atomic_json(progress_path, progress)
@@ -1693,11 +2005,20 @@ def run_phase05_blind(
                     "result_sha256": sha256_file(result_path)[0],
                     "output_bytes": result_body["output_bytes"],
                     "active_seconds": elapsed,
+                    "execution_code_head": code["git_head"],
+                    "execution_binding_sha256": binding["binding_sha256"],
+                    "execution_attempted": True,
                 }
             )
             atomic_json(progress_path, progress)
             campaign_cap_reached = True
             campaign_stop_code = "runner_boundary_failure"
+        else:
+            state = next(item for item in progress["windows"] if item["case_id"] == case_id)
+            state["execution_code_head"] = code["git_head"]
+            state["execution_binding_sha256"] = binding["binding_sha256"]
+            state["execution_attempted"] = True
+            atomic_json(progress_path, progress)
         active += float(run_result["process"]["elapsed_seconds"])
         output_bytes += int(run_result["output_bytes"])
         results_by_case[case_id] = run_result
@@ -1713,6 +2034,14 @@ def run_phase05_blind(
             "fail_closed_cgroup_limit_mismatch",
         }:
             campaign_cap_reached = True
+        progress.update(
+            {
+                "active_seconds": active,
+                "campaign_active_seconds_total": prior_campaign_active + active,
+                "output_bytes": output_bytes,
+            }
+        )
+        atomic_json(progress_path, progress)
     results = [results_by_case[item["case_id"]] for item in bundle_rows]
     windows = progress["windows"]
     progress.update(
@@ -1727,8 +2056,12 @@ def run_phase05_blind(
     atomic_json(progress_path, progress)
     resource_totals = {
         "active_seconds": active,
+        "new_active_seconds": active - float(progress.get("preexisting_blind_active_seconds", 0.0)),
         "campaign_active_seconds_pre_freeze_a": prior_campaign_active,
         "campaign_active_seconds_total": prior_campaign_active + active,
+        "preexisting_blind_active_seconds": float(
+            progress.get("preexisting_blind_active_seconds", 0.0)
+        ),
         "output_bytes": output_bytes,
         "max_window_rss_bytes": max(
             (int(result.get("process", {}).get("peak_cgroup_bytes", 0)) for result in results),
@@ -1739,6 +2072,16 @@ def run_phase05_blind(
         "network_requests": 0,
         "truth_requests": 0,
         "windows": windows,
+        "execution_segments": execution_segments,
+        "window_execution_provenance": {
+            item["case_id"]: {
+                "code_head": item.get("execution_code_head"),
+                "binding_sha256": item.get("execution_binding_sha256"),
+                "execution_attempted": bool(item.get("execution_attempted", False)),
+                "attempt_count": int(item.get("attempt_count", 0)),
+            }
+            for item in windows
+        },
     }
     freeze_b = build_freeze_b(
         root,
