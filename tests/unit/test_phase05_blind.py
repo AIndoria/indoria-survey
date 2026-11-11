@@ -12,6 +12,7 @@ from indoria.phase05.blind import (
     _prior_campaign_active_seconds,
     _sha,
     _validate_blind_result,
+    build_bundles,
     build_freeze_b,
 )
 from indoria.provenance.hashing import sha256_file
@@ -191,6 +192,87 @@ def test_bundle_manifest_round_trip_validates_record_digest_not_file_format(tmp_
 
     assert persisted == record
     assert sha256_file(path)[0] != hashlib.sha256(_canonical_json(record)).hexdigest()
+
+
+def test_build_bundles_can_skip_only_already_attempted_ordinals(tmp_path, monkeypatch):
+    from indoria.phase05 import blind
+
+    windows = []
+    for ordinal in range(24):
+        identity = [f"20200101{ordinal:06d}", "612", "1", "1", "zr"]
+        available = ordinal < 22
+        windows.append(
+            {
+                "ordinal": ordinal,
+                "window_id": f"window-{ordinal}",
+                "physical_window": {"product_identities": [identity]},
+                "preparation": {"status": "prepared" if available else "unavailable"},
+                "products": [{"status": "downloaded" if available else "not_found"}],
+            }
+        )
+
+    def fake_build_observation(*_args, **_kwargs):
+        return {"synthetic": True}
+
+    def fake_export(
+        _root, destination, _observation, _config, *, engine_head, engine_plan_sha256, case_id
+    ):
+        destination.mkdir(parents=True)
+        observation = destination / "observation-set.json"
+        observation.write_text("{}", encoding="utf-8")
+        config = destination / "configs/phase02/detect-link.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("config", encoding="utf-8")
+        inputs = []
+        for path, kind, media in (
+            (observation, "observation_set", "application/json"),
+            (config, "config", "application/toml"),
+        ):
+            digest, size = sha256_file(path)
+            inputs.append(
+                {
+                    "path": path.relative_to(destination).as_posix(),
+                    "size_bytes": size,
+                    "sha256": digest,
+                    "kind": kind,
+                    "media_type": media,
+                }
+            )
+        return seal_bundle_record(
+            {
+                "schema_name": "blind_bundle",
+                "schema_version": 1,
+                "status": "success",
+                "created_at_utc": "2026-11-11T00:00:00Z",
+                "case_id": case_id,
+                "observation_set": "observation-set.json",
+                "config": "configs/phase02/detect-link.toml",
+                "inputs": inputs,
+                "engine_head": engine_head,
+                "engine_plan_sha256": engine_plan_sha256,
+            }
+        )
+
+    monkeypatch.setattr(blind, "build_observation_set", fake_build_observation)
+    monkeypatch.setattr(blind, "export_bundle", fake_export)
+    rows = build_bundles(
+        tmp_path,
+        {"ordered_windows": windows},
+        {},
+        {},
+        {},
+        code={"git_head": "e" * 40},
+        bundle_root=tmp_path / "bundles",
+        skip_ordinals=set(range(5)),
+    )
+
+    assert len(rows) == 24
+    assert [row["ordinal"] for row in rows] == list(range(24))
+    assert all(rows[index]["skipped_for_preserved_attempt"] for index in range(5))
+    assert all(rows[index]["bundle_path"] is None for index in range(5))
+    assert all(rows[index]["available"] for index in range(5))
+    assert all(rows[index]["bundle_path"] for index in range(5, 22))
+    assert all(not rows[index]["available"] for index in (22, 23))
 
 
 def test_freeze_b_preserves_full_order_and_unavailable_denominator(tmp_path):

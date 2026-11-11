@@ -710,6 +710,7 @@ def build_bundles(
     *,
     code: dict,
     bundle_root: Path,
+    skip_ordinals: set[int] | None = None,
 ) -> list[dict]:
     if bundle_root.exists() and any(bundle_root.iterdir()):
         raise Phase05BlindError("bundle_root_already_populated")
@@ -720,6 +721,20 @@ def build_bundles(
         available = window["preparation"].get("status") == "prepared" and all(
             item.get("status") == "downloaded" for item in window["products"]
         )
+        if skip_ordinals is not None and ordinal in skip_ordinals:
+            records.append(
+                {
+                    "ordinal": ordinal,
+                    "case_id": case_id,
+                    "window_id": window["window_id"],
+                    "available": available,
+                    "bundle_path": None,
+                    "bundle_sha256": None,
+                    "observation_set_sha256": None,
+                    "skipped_for_preserved_attempt": True,
+                }
+            )
+            continue
         if not available:
             records.append(
                 {
@@ -1622,6 +1637,305 @@ def _load_preserved_partial_run(
     return bundle_rows, progress, previous_results, previous_active, previous_output_bytes, segments
 
 
+def _load_preserved_runner_failure_run(
+    root: Path,
+    execution_root: Path,
+    freeze: dict,
+    binding: dict,
+    code: dict,
+    fresh_bundle_rows: list[dict],
+) -> tuple[list[dict], dict, dict[str, dict], float, int, list[dict]]:
+    """Continue only never-started rows after an immutable pre-bwrap runner failure."""
+    contract = binding.get("resume_after_pre_bwrap_runner_failure")
+    expected_contract = {
+        "prior_output_root": "data/derived/phase05/blind-v1-execution-v3",
+        "prior_freeze_b_path": "data/derived/phase05/blind-v1-execution-v3/freeze-b.json",
+        "prior_freeze_b_file_sha256": "df920efe150cf6f2e24ed07aa2a1d3ed55a0d0ab253f3d1456d254400093401b",
+        "prior_freeze_b_sha256": "53a8d7a4c004770be864891410725ceedb1aff566f2e1f17b4f3c3b0ad0cdbc8",
+        "prior_progress_path": "data/derived/phase05/blind-v1-execution-v3/progress.json",
+        "prior_progress_sha256": "d9f213aff4e92c5f5349d195c986285a062fc2d7af449c055aac0502ce39a3ea",
+        "prior_code_head": "0adc6ad368df69ad80a639705db11ae17ef4b588",
+        "prior_binding_sha256": "e7e029df5815a205c46d971e130a057858cecddcb532a9a36d7858f858798f6b",
+        "prior_binding_attestation_sha256": "a4303b7e1b8775cdeb3c00dd3300285fa083ca9b01e1655704df70f861bbaf37",
+        "already_attempted_ordinals": [0, 1, 4],
+        "unavailable_ordinals": [2, 3],
+        "not_started_ordinals": list(range(5, MAX_WINDOWS)),
+        "next_eligible_ordinal": 5,
+        "no_prior_case_rerun": True,
+        "prior_freeze_b_uncommitted_before_truth": True,
+    }
+    if contract != expected_contract:
+        raise Phase05BlindError("runner_failure_continuation_contract_mismatch")
+    if len(fresh_bundle_rows) != MAX_WINDOWS or [
+        row["ordinal"] for row in fresh_bundle_rows
+    ] != list(range(MAX_WINDOWS)):
+        raise Phase05BlindError("runner_failure_fresh_bundle_order_invalid")
+    if any(
+        (execution_root / name).exists()
+        for name in ("progress.json", "results", "outputs", "freeze-b.json")
+    ):
+        raise Phase05BlindError("runner_failure_continuation_root_already_started")
+    prior_freeze_path = root / contract["prior_freeze_b_path"]
+    prior_progress_path = root / contract["prior_progress_path"]
+    if (
+        prior_freeze_path.is_symlink()
+        or not prior_freeze_path.is_file()
+        or sha256_file(prior_freeze_path)[0] != contract["prior_freeze_b_file_sha256"]
+        or prior_progress_path.is_symlink()
+        or not prior_progress_path.is_file()
+        or sha256_file(prior_progress_path)[0] != contract["prior_progress_sha256"]
+    ):
+        raise Phase05BlindError("runner_failure_prior_freeze_or_progress_changed")
+    prior_freeze_b = _read_json(prior_freeze_path)
+    prior_body = {key: value for key, value in prior_freeze_b.items() if key != "freeze_b_sha256"}
+    if (
+        prior_freeze_b.get("freeze_b_sha256") != contract["prior_freeze_b_sha256"]
+        or _sha(prior_body) != contract["prior_freeze_b_sha256"]
+        or prior_freeze_b.get("parent_freeze_a_file_sha256") != FREEZE_A_FILE_SHA256
+        or prior_freeze_b.get("parent_freeze_a_sha256") != FREEZE_A_SHA256
+        or prior_freeze_b.get("code_head") != contract["prior_code_head"]
+        or prior_freeze_b.get("execution_binding_sha256") != contract["prior_binding_sha256"]
+        or prior_freeze_b.get("truth_access") is not False
+        or prior_freeze_b.get("resource_totals", {}).get("truth_requests") != 0
+        or len(prior_freeze_b.get("ordered_cases", [])) != MAX_WINDOWS
+    ):
+        raise Phase05BlindError("runner_failure_prior_freeze_contract_invalid")
+    prior_progress = _read_json(prior_progress_path)
+    if (
+        prior_progress.get("status") != "complete_one_pass"
+        or prior_progress.get("campaign_id") != CAMPAIGN_ID
+        or prior_progress.get("freeze_a_sha256") != FREEZE_A_SHA256
+        or prior_progress.get("code_head") != contract["prior_code_head"]
+        or prior_progress.get("execution_binding_sha256") != contract["prior_binding_sha256"]
+        or prior_progress.get("network_and_truth_access") is not False
+        or len(prior_progress.get("windows", [])) != MAX_WINDOWS
+    ):
+        raise Phase05BlindError("runner_failure_prior_progress_contract_invalid")
+
+    execution_root.mkdir(parents=True, exist_ok=True)
+    prior_results: dict[str, dict] = {}
+    bundle_rows = list(fresh_bundle_rows)
+    states: list[dict] = []
+    copied_active = 0.0
+    copied_output_bytes = 0
+    prior_cases = prior_freeze_b["ordered_cases"]
+    prior_states = prior_progress["windows"]
+    for ordinal, (window, old_case, old_state, fresh_row) in enumerate(
+        zip(freeze["ordered_windows"], prior_cases, prior_states, fresh_bundle_rows, strict=True)
+    ):
+        case_id = _case_id(window)
+        if (
+            ordinal != int(window["ordinal"])
+            or int(old_case.get("ordinal", -1)) != ordinal
+            or int(old_state.get("ordinal", -1)) != ordinal
+            or old_case.get("case_id") != case_id
+            or old_state.get("case_id") != case_id
+            or old_case.get("window_id") != window["window_id"]
+            or old_state.get("window_id") != window["window_id"]
+        ):
+            raise Phase05BlindError("runner_failure_prior_case_order_invalid")
+        if ordinal in (0, 1, 2, 3, 4):
+            result_path_value = old_state.get("result_path")
+            result_path = root / str(result_path_value or "")
+            if (
+                not isinstance(result_path_value, str)
+                or result_path.is_symlink()
+                or not result_path.is_file()
+                or sha256_file(result_path)[0] != old_state.get("result_sha256")
+                or old_case.get("result_path") != result_path_value
+                or old_case.get("result_sha256") != old_state.get("result_sha256")
+            ):
+                raise Phase05BlindError("runner_failure_preserved_result_missing_or_changed")
+            result_bytes = result_path.read_bytes()
+            result = _validate_blind_result(_read_json(result_path))
+            if (
+                result.get("ordinal") != ordinal
+                or result.get("case_id") != case_id
+                or result.get("window_id") != window["window_id"]
+                or result.get("truth_access") is not False
+            ):
+                raise Phase05BlindError("runner_failure_preserved_result_identity_invalid")
+            if ordinal in (0, 1):
+                process = result.get("process", {})
+                if (
+                    result.get("failure_code") != "exit_5"
+                    or result.get("failure_stage") != "before_preparation"
+                    or process.get("network_namespace") != "bwrap-unshare-all"
+                    or process.get("truth_or_evaluator_vault_mounted") is not False
+                    or process.get("catalog_client_imports") is not False
+                    or process.get("effective_limits", {}).get("memory_max_bytes") != MAX_RSS_BYTES
+                    or process.get("effective_limits", {}).get("memory_swap_max_bytes") != "0"
+                    or old_state.get("attempt_count") != 1
+                ):
+                    raise Phase05BlindError("runner_failure_prior_sandbox_result_invalid")
+            elif ordinal in (2, 3):
+                if (
+                    result.get("failure_code") != "freeze_a_product_unavailable"
+                    or old_state.get("attempt_count") != 0
+                ):
+                    raise Phase05BlindError("runner_failure_prior_unavailable_result_invalid")
+            else:
+                if (
+                    result.get("failure_code") != "runner_boundary:Phase05BlindError"
+                    or result.get("failure_stage") != "runner_boundary"
+                    or result.get("failure_detail") != "blind_bundle_code_or_case_mismatch"
+                    or result.get("process", {}).get("network_namespace")
+                    != "not_verified_runner_failure"
+                    or result.get("process", {}).get("attempt_count") != 1
+                    or result.get("artifacts") != []
+                    or old_state.get("attempt_count") != 1
+                ):
+                    raise Phase05BlindError("runner_failure_prior_pre_bwrap_result_invalid")
+            copied_path = execution_root / "results" / f"{case_id}.json"
+            copied_path.parent.mkdir(parents=True, exist_ok=True)
+            copied_path.write_bytes(result_bytes)
+            prior_results[case_id] = result
+            if result.get("process", {}).get("elapsed_seconds") is not None:
+                copied_active += float(result["process"]["elapsed_seconds"])
+            copied_output_bytes += int(result.get("output_bytes", 0))
+            state = {
+                "ordinal": ordinal,
+                "case_id": case_id,
+                "window_id": window["window_id"],
+                "status": result["status"],
+                "failure_code": result.get("failure_code"),
+                "attempt_count": int(old_state.get("attempt_count", 0)),
+                "result_path": copied_path.relative_to(root).as_posix(),
+                "result_sha256": sha256_file(copied_path)[0],
+                "output_bytes": int(result.get("output_bytes", 0)),
+                "active_seconds": float(result.get("process", {}).get("elapsed_seconds", 0.0)),
+                "execution_code_head": old_case.get("execution_provenance", {}).get("code_head"),
+                "execution_binding_sha256": old_case.get("execution_provenance", {}).get(
+                    "binding_sha256"
+                ),
+                "execution_attempted": int(old_state.get("attempt_count", 0)) > 0,
+            }
+            if ordinal in (0, 1, 4):
+                old_bundle = old_case.get("bundle")
+                if not isinstance(old_bundle, dict):
+                    raise Phase05BlindError("runner_failure_prior_bundle_missing")
+                old_bundle_path = root / str(old_bundle.get("path", ""))
+                if (
+                    old_bundle_path.is_symlink()
+                    or not old_bundle_path.is_file()
+                    or sha256_file(old_bundle_path)[0] != old_bundle.get("sha256")
+                    or old_bundle_path.stat().st_size != int(old_bundle.get("size_bytes", -1))
+                ):
+                    raise Phase05BlindError("runner_failure_prior_bundle_changed")
+                old_bundle_record = validate_bundle_record(
+                    _read_json(old_bundle_path), "blind_bundle"
+                )
+                if old_bundle_record.get("case_id") != case_id:
+                    raise Phase05BlindError("runner_failure_prior_bundle_case_invalid")
+                observation_path = old_bundle_path.parent / old_bundle_record["observation_set"]
+                bundle_rows[ordinal] = {
+                    "ordinal": ordinal,
+                    "case_id": case_id,
+                    "window_id": window["window_id"],
+                    "available": True,
+                    "bundle_path": old_bundle_path.relative_to(root).as_posix(),
+                    "bundle_sha256": old_bundle["sha256"],
+                    "bundle_size_bytes": int(old_bundle["size_bytes"]),
+                    "bundle_inputs": old_bundle_record["inputs"],
+                    "observation_set_path": observation_path.relative_to(root).as_posix(),
+                    "observation_set_sha256": old_case["observation_set_sha256"],
+                }
+            else:
+                if old_case.get("bundle") is not None:
+                    raise Phase05BlindError("runner_failure_unavailable_bundle_invalid")
+                bundle_rows[ordinal] = fresh_row
+            states.append(state)
+        elif ordinal in range(5, MAX_WINDOWS):
+            if (
+                old_state.get("attempt_count") != 0
+                or old_state.get("status") != "failed"
+                or old_case.get("failure_stage") != "not_started_campaign_cap"
+                or old_case.get("network_namespace") != "not_started"
+                or old_case.get("truth_access") is not False
+                or fresh_row.get("available") is not True
+                or fresh_row.get("skipped_for_preserved_attempt") is True
+            ):
+                raise Phase05BlindError("runner_failure_not_started_window_contract_invalid")
+            state = {
+                "ordinal": ordinal,
+                "case_id": case_id,
+                "window_id": window["window_id"],
+                "status": "ready",
+                "failure_code": None,
+                "attempt_count": 0,
+                "bundle_path": fresh_row["bundle_path"],
+                "bundle_sha256": fresh_row["bundle_sha256"],
+                "execution_code_head": None,
+                "execution_binding_sha256": None,
+                "execution_attempted": False,
+            }
+            if fresh_row.get("bundle_path") is None:
+                raise Phase05BlindError("runner_failure_unattempted_bundle_missing")
+            states.append(state)
+        else:
+            raise Phase05BlindError("runner_failure_unexpected_queue_ordinal")
+
+    segments = [
+        {
+            "ordinals": [0, 1],
+            "code_head": "5240145951d1f64714bfb90c1cfe998415d02bad",
+            "binding_sha256": "ba50ec3c1b3cc7e1ffdd407e463828e82596837098c486185fd706f95161878f",
+            "attestation_sha256": "b08bb6f35ebec450fdd38db295164a0053224ae1c9766d8a56bc8e8de58a9617",
+            "outcome": "one_time_preparation_validation_failures_preserved",
+            "sandbox_started": True,
+            "rerun": False,
+        },
+        {
+            "ordinals": [2, 3],
+            "code_head": None,
+            "binding_sha256": None,
+            "outcome": "freeze_a_products_unavailable",
+            "sandbox_started": False,
+            "rerun": False,
+        },
+        {
+            "ordinals": [4],
+            "code_head": contract["prior_code_head"],
+            "binding_sha256": contract["prior_binding_sha256"],
+            "attestation_sha256": contract["prior_binding_attestation_sha256"],
+            "outcome": "one_time_pre_bwrap_bundle_identity_failure_preserved",
+            "sandbox_started": False,
+            "rerun": False,
+        },
+        {
+            "ordinals": list(range(5, MAX_WINDOWS)),
+            "code_head": code["git_head"],
+            "binding_sha256": binding["binding_sha256"],
+            "outcome": "continue_each_unattempted_available_row_in_frozen_order",
+            "run_order": list(range(5, MAX_WINDOWS)),
+            "rerun": False,
+        },
+    ]
+    progress = {
+        "schema_name": "phase05_blind_execution_progress",
+        "schema_version": 1,
+        "campaign_id": CAMPAIGN_ID,
+        "status": "resuming_after_preserved_pre_bwrap_runner_failure",
+        "freeze_a_sha256": FREEZE_A_SHA256,
+        "execution_binding_sha256": binding["binding_sha256"],
+        "code_head": code["git_head"],
+        "network_and_truth_access": False,
+        "preexisting_campaign_active_seconds": _prior_campaign_active_seconds(freeze),
+        "preexisting_blind_active_seconds": copied_active,
+        "preexisting_blind_output_bytes": copied_output_bytes,
+        "original_failed_freeze_b_file_sha256": contract["prior_freeze_b_file_sha256"],
+        "original_failed_freeze_b_sha256": contract["prior_freeze_b_sha256"],
+        "original_progress_sha256": contract["prior_progress_sha256"],
+        "active_seconds": copied_active,
+        "campaign_active_seconds_total": _prior_campaign_active_seconds(freeze) + copied_active,
+        "output_bytes": copied_output_bytes,
+        "execution_segments": segments,
+        "windows": states,
+    }
+    atomic_json(execution_root / "progress.json", progress)
+    return bundle_rows, progress, prior_results, copied_active, copied_output_bytes, segments
+
+
 def build_freeze_b(
     root: Path,
     freeze: dict,
@@ -1751,16 +2065,46 @@ def run_phase05_blind(
     if binding.get("execution_output_root") not in (None, output_root.as_posix()):
         raise Phase05BlindError("blind_output_root_binding_mismatch")
     if resume_existing:
-        if output_root.as_posix() != "data/derived/phase05/blind-v1-execution-v3":
-            raise Phase05BlindError("partial_run_resume_root_not_authorized")
-        (
-            bundle_rows,
-            progress,
-            results_by_case,
-            active,
-            output_bytes,
-            execution_segments,
-        ) = _load_preserved_partial_run(root, execution_root, freeze, binding, code)
+        if binding.get("resume_after_pre_bwrap_runner_failure") is not None:
+            if output_root.as_posix() != "data/derived/phase05/blind-v1-execution-v4":
+                raise Phase05BlindError("runner_failure_resume_root_not_authorized")
+            if (
+                execution_root.is_symlink()
+                or execution_root.exists()
+                and any(execution_root.iterdir())
+            ):
+                raise Phase05BlindError("runner_failure_continuation_root_not_empty")
+            fresh_bundle_rows = build_bundles(
+                root,
+                freeze,
+                product_progress,
+                old_corpus,
+                expanded_corpus,
+                code=code,
+                bundle_root=execution_root / "bundles",
+                skip_ordinals=set(range(5)),
+            )
+            (
+                bundle_rows,
+                progress,
+                results_by_case,
+                active,
+                output_bytes,
+                execution_segments,
+            ) = _load_preserved_runner_failure_run(
+                root, execution_root, freeze, binding, code, fresh_bundle_rows
+            )
+        else:
+            if output_root.as_posix() != "data/derived/phase05/blind-v1-execution-v3":
+                raise Phase05BlindError("partial_run_resume_root_not_authorized")
+            (
+                bundle_rows,
+                progress,
+                results_by_case,
+                active,
+                output_bytes,
+                execution_segments,
+            ) = _load_preserved_partial_run(root, execution_root, freeze, binding, code)
         progress_path = execution_root / "progress.json"
         atomic_json(progress_path, progress)
     else:
