@@ -44,6 +44,7 @@ from indoria.benchmark.truth import (
     parse_skybot_response,
     require_horizons_observer,
     skybot_params,
+    utc_time_stamp,
 )
 from indoria.benchmark.truth_client import TruthClient, TruthRequestError
 from indoria.experiments.provenance import source_identity
@@ -76,6 +77,8 @@ RAW_TRUTH_ROOT = Path("data/raw/phase05-truth-v1")
 SKYBOT_QUEUE_PATH = TRUTH_ROOT / "skybot-queue.json"
 SKYBOT_RESULTS_PATH = TRUTH_ROOT / "skybot-results.json"
 HORIZONS_QUEUE_PATH = TRUTH_ROOT / "horizons-queue.json"
+HORIZONS_PROGRESS_PATH = TRUTH_ROOT / "horizons-results-progress.json"
+HORIZONS_REPARSE_PATH = TRUTH_ROOT / "horizons-results-offline-reparse.json"
 TRUTH_INVENTORY_PATH = TRUTH_ROOT / "truth-inventory.json"
 RESOURCE_LEDGER_PATH = TRUTH_ROOT / "resource-ledger.json"
 SCORING_ATTEMPT_PATH = TRUTH_ROOT / "score-attempt.json"
@@ -85,6 +88,12 @@ SKYBOT_COMMITMENT = "reports/evidence/phase05/truth-v1/skybot-queue-commitment.j
 TRUTH_BINDING = "reports/evidence/phase05/truth-v1/post-freeze-truth-binding.json"
 SKYBOT_RESULTS_COMMITMENT = "reports/evidence/phase05/truth-v1/skybot-results-commitment.json"
 HORIZONS_QUEUE_COMMITMENT = "reports/evidence/phase05/truth-v1/horizons-queue-commitment.json"
+HORIZONS_RESPONSE_COMMITMENT = (
+    "reports/evidence/phase05/truth-v1/horizons-response-corpus-commitment.json"
+)
+HORIZONS_BUILD_FAILURE_RECORD = (
+    "reports/evidence/phase05/truth-v1/horizons-inventory-build-failure.json"
+)
 SCORER_FREEZE_COMMITMENT = "reports/evidence/phase05/truth-v1/scorer-freeze.json"
 TRUTH_INVENTORY_COMMITMENT = "reports/evidence/phase05/truth-v1/truth-inventory-commitment.json"
 SCORE_COMMITMENT = "reports/evidence/phase05/truth-v1/sealed-score-commitment.json"
@@ -1413,6 +1422,18 @@ def _time_for_stamp(stamp: str) -> Time:
     return Time(stamp.removesuffix("Z"), format="isot", scale="utc")
 
 
+def _utc_midpoint_from_tai_mjd(midpoint_tai_mjd: float) -> str:
+    """Render the FITS midpoint at millisecond precision without losing leap seconds."""
+    try:
+        value = float(midpoint_tai_mjd)
+        if not math.isfinite(value):
+            raise ValueError
+        stamp = utc_time_stamp(Time(value, format="mjd", scale="tai"), milliseconds=True)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise Phase05TruthError("prepared_exposure_midpoint_time_invalid") from error
+    return stamp + "Z"
+
+
 def run_horizons(root: Path, planning_root: Path, *, code_head: str) -> dict:
     gate = _verify_gate(root, planning_root, require_code_head=code_head)
     queue = _read(root / HORIZONS_QUEUE_PATH)
@@ -1684,7 +1705,21 @@ def _canonical_truth_rows(
     mids = [horizon_item["ephemeris"][int(i)] for i in index]
     appearances = []
     geometric, unmasked, uncertainty_ok = [], [], []
+    requested_midpoint_stamps = [
+        horizon_item["times_utc"][int(index)] for index in horizon_item["time_indices"]["midpoint"]
+    ]
+    if len(requested_midpoint_stamps) != len(prepared):
+        raise Phase05TruthError("horizons_midpoint_time_index_count_mismatch")
     for idx, (exposure, crop, prediction) in enumerate(zip(prepared, cropped, mids, strict=True)):
+        midpoint_stamp = _utc_midpoint_from_tai_mjd(exposure.midpoint_tai_mjd)
+        expected_midpoint_stamp = requested_midpoint_stamps[idx]
+        midpoint_delta_seconds = abs(
+            (
+                _time_for_stamp(midpoint_stamp).tai - _time_for_stamp(expected_midpoint_stamp).tai
+            ).to_value(u.s)
+        )
+        if midpoint_delta_seconds > 0.001:
+            raise Phase05TruthError("prepared_midpoint_differs_from_frozen_horizons_time")
         x, y = crop.wcs.world_to_pixel_values(
             float(prediction["ra_deg"]), float(prediction["dec_deg"])
         )
@@ -1729,7 +1764,7 @@ def _canonical_truth_rows(
         appearances.append(
             {
                 "exposure_id": exposure.exposure_id,
-                "midpoint_utc": exposure.midpoint_utc,
+                "midpoint_utc": expected_midpoint_stamp,
                 "midpoint_prediction": row,
                 "geometry": {
                     "x_roi": float(x) if finite else None,
@@ -1954,6 +1989,336 @@ def _build_truth_inventory(
             "min_span_minutes": 20.0,
         },
         "catalog_coverage_partial_where_overflow_or_failed": True,
+    }
+
+
+def reparse_horizons_offline(root: Path, planning_root: Path, *, code_head: str) -> dict:
+    """Rebuild truth inventory from the already-sealed Horizons response corpus.
+
+    This correction path deliberately has no transport client and never changes
+    the request ledger or retained request/response progress. It exists for the
+    governed pre-scoring midpoint projection repair only.
+    """
+    gate = _verify_gate(root, planning_root, require_code_head=code_head)
+    if (root / TRUTH_INVENTORY_PATH).exists() or (root / SCORING_ATTEMPT_PATH).exists():
+        raise Phase05TruthError("offline_horizons_reparse_requires_unscored_unsealed_inventory")
+    if (root / SCORE_PATH).exists():
+        raise Phase05TruthError("offline_horizons_reparse_score_already_exists")
+
+    queue = _read(root / HORIZONS_QUEUE_PATH)
+    if queue.get("queue_sha256") != _sha(
+        {key: value for key, value in queue.items() if key != "queue_sha256"}
+    ):
+        raise Phase05TruthError("horizons_queue_digest_mismatch")
+    if queue.get("freeze_b_file_sha256") != FREEZE_B_FILE_SHA256:
+        raise Phase05TruthError("horizons_queue_parent_mismatch")
+    if (root / HORIZONS_QUEUE_PATH).is_symlink():
+        raise Phase05TruthError("horizons_queue_symlink_rejected")
+
+    queue_commit = _read_remote_planning_record(planning_root, HORIZONS_QUEUE_COMMITMENT)
+    _require_record_digest(queue_commit)
+    queue_file_sha, queue_size = sha256_file(root / HORIZONS_QUEUE_PATH)
+    if (
+        queue_commit.get("horizons_queue_sha256") != queue["queue_sha256"]
+        or queue_commit.get("horizons_queue_file_sha256") != queue_file_sha
+        or queue_commit.get("horizons_queue_size_bytes") != queue_size
+        or queue_commit.get("freeze_a_file_sha256") != FREEZE_A_FILE_SHA256
+        or queue_commit.get("freeze_b_file_sha256") != FREEZE_B_FILE_SHA256
+        or queue_commit.get("horizons_requests_performed_at_freeze") != 0
+    ):
+        raise Phase05TruthError("offline_horizons_queue_commitment_mismatch")
+
+    truth_binding = _read_remote_planning_record(planning_root, TRUTH_BINDING)
+    _require_record_digest(truth_binding)
+    if (
+        truth_binding.get("code_head") != queue.get("code_head")
+        or truth_binding.get("horizons_queue_sha256") != queue["queue_sha256"]
+        or truth_binding.get("freeze_a_file_sha256") != FREEZE_A_FILE_SHA256
+        or truth_binding.get("freeze_b_file_sha256") != FREEZE_B_FILE_SHA256
+        or truth_binding.get("truth_requests_performed_at_binding") != 0
+    ):
+        raise Phase05TruthError("offline_horizons_original_binding_mismatch")
+
+    response_commit = _read_remote_planning_record(planning_root, HORIZONS_RESPONSE_COMMITMENT)
+    _require_record_digest(response_commit)
+    failure_record = _read_remote_planning_record(planning_root, HORIZONS_BUILD_FAILURE_RECORD)
+    _require_record_digest(failure_record)
+    if (
+        response_commit.get("status") != "immutable_responses_sealed_before_parser_correction"
+        or response_commit.get("scorer_entered") is not False
+        or response_commit.get("scorer_invocations") != 0
+        or response_commit.get("truth_inventory_sealed") is not False
+        or response_commit.get("request_code_head") != queue.get("code_head")
+        or response_commit.get("horizons_queue_sha256") != queue["queue_sha256"]
+        or response_commit.get("response_body_count") != 236
+        or response_commit.get("result_count") != 236
+        or response_commit.get("result_status_counts") != {"complete": 236, "failed": 0}
+        or response_commit.get("freeze_a_file_sha256") != FREEZE_A_FILE_SHA256
+        or response_commit.get("freeze_b_file_sha256") != FREEZE_B_FILE_SHA256
+        or failure_record.get("response_corpus_commitment_sha256")
+        != response_commit.get("record_sha256")
+        or failure_record.get("score_artifact_exists") is not False
+        or failure_record.get("score_attempt_exists") is not False
+        or failure_record.get("horizons_requests_completed") != 236
+        or failure_record.get("horizons_requests_failed") != 0
+        or failure_record.get("source_requests_repeated_after_failure") != 0
+    ):
+        raise Phase05TruthError("offline_horizons_response_corpus_or_failure_record_mismatch")
+
+    progress_path = root / HORIZONS_PROGRESS_PATH
+    if progress_path.is_symlink() or sha256_file(progress_path) != (
+        response_commit.get("results_progress_file_sha256"),
+        response_commit.get("results_progress_size_bytes"),
+    ):
+        raise Phase05TruthError("offline_horizons_progress_parent_hash_mismatch")
+    progress = _read(progress_path)
+    if (
+        progress.get("horizons_queue_sha256") != queue["queue_sha256"]
+        or not isinstance(progress.get("results"), list)
+        or len(progress["results"]) != 236
+    ):
+        raise Phase05TruthError("offline_horizons_progress_queue_mismatch")
+
+    ledger_path = root / RESOURCE_LEDGER_PATH
+    if ledger_path.is_symlink() or sha256_file(ledger_path) != (
+        response_commit.get("resource_ledger_file_sha256"),
+        response_commit.get("resource_ledger_size_bytes"),
+    ):
+        raise Phase05TruthError("offline_horizons_ledger_parent_hash_mismatch")
+    ledger = _read(ledger_path)
+    _validate_resource_ledger(ledger)
+    if (
+        ledger.get("freeze_a_file_sha256") != FREEZE_A_FILE_SHA256
+        or ledger.get("freeze_b_file_sha256") != FREEZE_B_FILE_SHA256
+        or ledger.get("skybot_logical_requests") != 22
+        or ledger.get("horizons_logical_requests") != 236
+        or ledger.get("attempt_count") != 258
+        or len(ledger.get("requests", [])) != 258
+        or any(row.get("status") != "complete" for row in ledger.get("requests", []))
+        or ledger.get("source_response_bytes")
+        != response_commit.get("resource_totals", {}).get("source_response_bytes")
+        or ledger.get("truth_active_seconds")
+        != response_commit.get("resource_totals", {}).get("truth_active_seconds")
+    ):
+        raise Phase05TruthError("offline_horizons_cumulative_ledger_mismatch")
+
+    skybot_commit = _read_remote_planning_record(planning_root, SKYBOT_RESULTS_COMMITMENT)
+    _require_record_digest(skybot_commit)
+    skybot_queue_commit = _read_remote_planning_record(planning_root, SKYBOT_COMMITMENT)
+    _require_record_digest(skybot_queue_commit)
+    skybot_results_path = root / SKYBOT_RESULTS_PATH
+    if skybot_results_path.is_symlink() or sha256_file(skybot_results_path) != (
+        skybot_commit.get("results_file_sha256"),
+        skybot_commit.get("results_file_size_bytes"),
+    ):
+        raise Phase05TruthError("offline_horizons_skybot_results_file_mismatch")
+    skybot_queue_path = root / SKYBOT_QUEUE_PATH
+    if skybot_queue_path.is_symlink() or sha256_file(skybot_queue_path) != (
+        skybot_queue_commit.get("queue_file_sha256"),
+        skybot_queue_commit.get("queue_file_size_bytes"),
+    ):
+        raise Phase05TruthError("offline_horizons_skybot_queue_file_mismatch")
+    if (
+        response_commit.get("skybot_queue_sha256") != skybot_commit.get("skybot_queue_sha256")
+        or response_commit.get("skybot_results_sha256")
+        != skybot_commit.get("skybot_results_sha256")
+        or truth_binding.get("skybot_results_sha256") != skybot_commit.get("skybot_results_sha256")
+    ):
+        raise Phase05TruthError("offline_horizons_skybot_parent_mismatch")
+
+    manifest = response_commit.get("response_manifest")
+    ordered = queue.get("ordered_requests")
+    if (
+        not isinstance(manifest, list)
+        or not isinstance(ordered, list)
+        or len(manifest) != 236
+        or len(ordered) != 236
+    ):
+        raise Phase05TruthError("offline_horizons_manifest_or_queue_count_mismatch")
+    manifest_by_ordinal = {row.get("ordinal"): row for row in manifest}
+    ledger_by_request = {row.get("request_sha256"): row for row in ledger["requests"]}
+    source_bytes, source_evidence = load_i41_observatory_source(root)
+    reparsed_results = []
+    result_manifest = []
+    for index, item in enumerate(ordered):
+        progress_row = progress["results"][index]
+        ordinal = item.get("ordinal")
+        request = item.get("request", {})
+        request_sha = request.get("request_sha256")
+        manifest_row = manifest_by_ordinal.get(ordinal)
+        ledger_row = ledger_by_request.get(request_sha)
+        if (
+            ordinal != index
+            or progress_row.get("ordinal") != ordinal
+            or progress_row.get("window_id") != item.get("window_id")
+            or progress_row.get("object_number") != item.get("object_number")
+            or progress_row.get("request_sha256") != request_sha
+            or progress_row.get("status") != "complete"
+            or manifest_row is None
+            or manifest_row.get("window_id") != item.get("window_id")
+            or manifest_row.get("object_number") != item.get("object_number")
+            or manifest_row.get("request_sha256") != request_sha
+            or manifest_row.get("status") != "complete"
+            or manifest_row.get("http_status") != 200
+            or ledger_row is None
+            or ledger_row.get("service") != "horizons"
+            or ledger_row.get("status") != "complete"
+            or ledger_row.get("window_id") != item.get("window_id")
+            or ledger_row.get("object_number") != item.get("object_number")
+            or ledger_row.get("ordinal") != ordinal
+            or ledger_row.get("request") != request
+        ):
+            raise Phase05TruthError("offline_horizons_request_identity_or_ledger_mismatch")
+        manifest_attempts = manifest_row.get("attempts")
+        ledger_attempts = ledger_row.get("transport_evidence", {}).get("attempts")
+        if (
+            not isinstance(manifest_attempts, list)
+            or not isinstance(ledger_attempts, list)
+            or len(manifest_attempts) != 1
+            or len(manifest_attempts) != len(ledger_attempts)
+            or any(
+                any(
+                    manifest_attempt.get(key) != ledger_attempt.get(key)
+                    for key in ("attempt", "bytes", "elapsed_seconds", "status")
+                )
+                for manifest_attempt, ledger_attempt in zip(
+                    manifest_attempts, ledger_attempts, strict=True
+                )
+            )
+        ):
+            raise Phase05TruthError("offline_horizons_attempt_manifest_mismatch")
+        artifact = progress_row.get("response_artifact")
+        relative = Path(str(artifact.get("path", ""))) if isinstance(artifact, dict) else Path(".")
+        if (
+            not isinstance(artifact, dict)
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or relative.name != "response"
+            or relative.parent.name != manifest_row.get("response_sha256")
+            or relative.parts
+            != (
+                "data",
+                "raw",
+                "phase05-truth-v1",
+                "sha256",
+                manifest_row.get("response_sha256"),
+                "response",
+            )
+        ):
+            raise Phase05TruthError("offline_horizons_response_path_invalid")
+        body_path = root / relative
+        path_parts = [
+            root / Path(*relative.parts[:index]) for index in range(1, len(relative.parts))
+        ]
+        if any(path.is_symlink() for path in path_parts) or body_path.is_symlink():
+            raise Phase05TruthError("offline_horizons_response_symlink_rejected")
+        body = body_path.read_bytes()
+        body_sha = hashlib.sha256(body).hexdigest()
+        body_size = len(body)
+        if (
+            body_sha != manifest_row.get("response_sha256")
+            or body_size != manifest_row.get("response_size_bytes")
+            or body_sha != artifact.get("sha256")
+            or body_size != artifact.get("size_bytes")
+            or body_size > MAX_RESPONSE_BYTES
+            or artifact.get("request_sha256") != request_sha
+            or ledger_row.get("response_body_sha256") != body_sha
+            or ledger_row.get("response_body_size_bytes") != body_size
+            or ledger_row.get("transport_evidence", {}).get("response_sha256") != body_sha
+            or ledger_row.get("transport_evidence", {}).get("response_size_bytes") != body_size
+        ):
+            raise Phase05TruthError("offline_horizons_response_hash_or_size_mismatch")
+        observer = require_horizons_observer(
+            body, source_bytes=source_bytes, source_evidence=source_evidence
+        )
+        requested_utc = [_time_for_stamp(stamp) for stamp in item["times_utc"]]
+        ephemeris = parse_horizons_ephemeris(
+            body, expected_number=int(item["object_number"]), requested_utc=requested_utc
+        )
+        reparsed_results.append(
+            {
+                "ordinal": ordinal,
+                "window_id": item["window_id"],
+                "object_number": item["object_number"],
+                "status": "complete",
+                "request_sha256": request_sha,
+                "evidence": progress_row.get("evidence"),
+                "response_artifact": {
+                    "path": relative.as_posix(),
+                    "sha256": body_sha,
+                    "size_bytes": body_size,
+                    "request_sha256": request_sha,
+                },
+                "observer_metadata": observer,
+                "ephemeris": ephemeris,
+            }
+        )
+        result_manifest.append(
+            {
+                "ordinal": ordinal,
+                "request_sha256": request_sha,
+                "response_sha256": body_sha,
+                "response_size_bytes": body_size,
+                "ephemeris_rows": len(ephemeris),
+            }
+        )
+
+    deterministic_results_sha = _sha(reparsed_results)
+    reparse = {
+        "schema_name": "phase05_horizons_offline_reparse",
+        "schema_version": 1,
+        "campaign_id": CAMPAIGN_ID,
+        "original_request_code_head": response_commit.get("request_code_head"),
+        "corrected_code_head": code_head,
+        "freeze_a_file_sha256": FREEZE_A_FILE_SHA256,
+        "freeze_b_file_sha256": FREEZE_B_FILE_SHA256,
+        "horizons_queue_sha256": queue["queue_sha256"],
+        "response_corpus_commitment_sha256": response_commit["record_sha256"],
+        "original_failure_record_sha256": failure_record["record_sha256"],
+        "progress_file_sha256": response_commit["results_progress_file_sha256"],
+        "resource_ledger_file_sha256": response_commit["resource_ledger_file_sha256"],
+        "resource_accounting_unchanged": True,
+        "source_requests_repeated": 0,
+        "result_count": len(reparsed_results),
+        "all_results_complete": len(reparsed_results) == 236,
+        "response_manifest": result_manifest,
+        "parsed_results_sha256": deterministic_results_sha,
+        "results": reparsed_results,
+    }
+    reparse["record_sha256"] = _sha(reparse)
+    _write(root / HORIZONS_REPARSE_PATH, reparse)
+
+    inventory = _build_truth_inventory(
+        root, gate["freeze_a"], queue, reparsed_results, planning_root
+    )
+    inventory["created_at_utc"] = _now()
+    inventory["offline_reparse_record_sha256"] = reparse["record_sha256"]
+    inventory["horizons_response_corpus_commitment_sha256"] = response_commit["record_sha256"]
+    inventory["original_inventory_failure_record_sha256"] = failure_record["record_sha256"]
+    inventory["resource_ledger"] = {
+        key: ledger[key]
+        for key in (
+            "skybot_logical_requests",
+            "horizons_logical_requests",
+            "attempt_count",
+            "source_response_bytes",
+            "truth_active_seconds",
+            "pre_truth_source_response_bytes",
+            "pre_truth_campaign_active_seconds",
+            "requests",
+            "limits",
+        )
+    }
+    inventory["resource_ledger_file_sha256"] = response_commit["resource_ledger_file_sha256"]
+    inventory["record_sha256"] = _sha(inventory)
+    _write(root / TRUTH_INVENTORY_PATH, inventory)
+    return {
+        "truth_inventory_sha256": inventory["record_sha256"],
+        "offline_reparse_sha256": reparse["record_sha256"],
+        "parsed_results_sha256": deterministic_results_sha,
+        "horizons_requests_repeated": 0,
+        "horizons_requests_reparsed": len(reparsed_results),
+        "resource_ledger_file_sha256": response_commit["resource_ledger_file_sha256"],
     }
 
 
@@ -2864,6 +3229,7 @@ def main(argv: list[str] | None = None) -> int:
         "run-skybot",
         "build-horizons-queue",
         "run-horizons",
+        "reparse-horizons-offline",
         "score-once",
         "replay-score",
     ):
@@ -2924,6 +3290,10 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
+        return 0
+    if args.command == "reparse-horizons-offline":
+        result = reparse_horizons_offline(root, planning_root, code_head=args.code_head)
+        print(json.dumps(result))
         return 0
     if args.command == "replay-score":
         result = replay_score(root, planning_root, code_head=args.code_head)

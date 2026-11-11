@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from astropy.time import Time
 
 from indoria.benchmark.truth import SKYBOT_URL, parse_skybot_response
 from indoria.benchmark.truth_client import TruthClient, TruthRequestError
@@ -13,6 +14,7 @@ from indoria.phase05.truth import (
     _reserve_request_row,
     _settle,
     _skybot_screen,
+    _utc_midpoint_from_tai_mjd,
 )
 
 
@@ -147,6 +149,20 @@ def test_phase06_handoff_distinguishes_incomplete_truth_from_scoped_nonassociati
         "unmatched",
         [],
     )
+
+
+@pytest.mark.parametrize(
+    "utc_stamp",
+    (
+        "2016-12-31T23:59:59.123",
+        "2016-12-31T23:59:60.123",
+        "2017-01-01T00:00:00.123",
+        "2020-01-01T12:34:56.789",
+    ),
+)
+def test_prepared_tai_midpoint_converts_to_canonical_utc_with_leap_and_ms(utc_stamp):
+    original = Time(utc_stamp, format="isot", scale="utc")
+    assert _utc_midpoint_from_tai_mjd(float(original.tai.mjd)) == utc_stamp + "Z"
 
 
 def test_truth_client_cache_preserves_invalid_numbered_skybot_positions(tmp_path):
