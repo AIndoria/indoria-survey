@@ -1868,45 +1868,50 @@ def _build_truth_inventory(
     windows_by_id = {x["window_id"]: x for x in freeze_a["ordered_windows"]}
     requests_by_ordinal = {x["ordinal"]: x for x in queue["ordered_requests"]}
     results_by_ordinal = {x["ordinal"]: x for x in horizons_results}
-    prepared_cache: dict[str, tuple[list, list, list[dict]]] = {}
-    object_windows = []
-    for ordinal, item in requests_by_ordinal.items():
-        result = results_by_ordinal.get(ordinal)
-        if result is None or result.get("status") != "complete":
-            object_windows.append(
-                {
+    requests_by_window: dict[str, list[dict]] = {}
+    for item in queue["ordered_requests"]:
+        requests_by_window.setdefault(item["window_id"], []).append(item)
+    object_windows_by_ordinal = {}
+    for window_id, window_requests in requests_by_window.items():
+        window = windows_by_id[window_id]
+        complete_requests = [
+            item
+            for item in window_requests
+            if results_by_ordinal.get(item["ordinal"], {}).get("status") == "complete"
+        ]
+        if complete_requests:
+            prepared, cropped, _transforms = _prepared_window(root, window, products, rows)
+        for item in window_requests:
+            ordinal = item["ordinal"]
+            result = results_by_ordinal.get(ordinal)
+            if result is None or result.get("status") != "complete":
+                object_windows_by_ordinal[ordinal] = {
                     "window_id": item["window_id"],
                     "object_number": item["object_number"],
                     "truth_status": "unavailable",
                     "failure": None if result is None else result.get("error"),
                     "horizons_request_sha256": item["request"]["request_sha256"],
                 }
+                continue
+            result_copy = dict(item)
+            result_copy["ephemeris"] = result["ephemeris"]
+            _, truth_record = _canonical_truth_rows(root, window, result_copy, prepared, cropped)
+            case_id = hashlib.sha256(
+                f"{item['window_id']}:{item['object_number']}".encode()
+            ).hexdigest()[:24]
+            truth_record.update(
+                {
+                    "case_id": case_id,
+                    "window_id": item["window_id"],
+                    "object_number": int(item["object_number"]),
+                    "observer_metadata": result["observer_metadata"],
+                    "horizons_source": result["response_artifact"],
+                    "skybot_source": item.get("skybot_response_artifact"),
+                    "horizons_request_sha256": item["request"]["request_sha256"],
+                    "skybot_screening": item["screening"],
+                }
             )
-            continue
-        window = windows_by_id[item["window_id"]]
-        if item["window_id"] not in prepared_cache:
-            prepared_cache[item["window_id"]] = _prepared_window(root, window, products, rows)
-        prepared, cropped, _transforms = prepared_cache[item["window_id"]]
-        result_copy = dict(item)
-        result_copy["ephemeris"] = result["ephemeris"]
-        _, truth_record = _canonical_truth_rows(root, window, result_copy, prepared, cropped)
-        case_id = hashlib.sha256(
-            f"{item['window_id']}:{item['object_number']}".encode()
-        ).hexdigest()[:24]
-        truth_record.update(
-            {
-                "case_id": case_id,
-                "window_id": item["window_id"],
-                "object_number": int(item["object_number"]),
-                "observer_metadata": result["observer_metadata"],
-                "horizons_source": result["response_artifact"],
-                "skybot_source": item.get("skybot_response_artifact"),
-                "horizons_request_sha256": item["request"]["request_sha256"],
-                "skybot_screening": item["screening"],
-            }
-        )
-        object_windows.append(
-            {
+            object_windows_by_ordinal[ordinal] = {
                 "case_id": case_id,
                 "window_id": item["window_id"],
                 "window_ordinal": item["window_ordinal"],
@@ -1916,7 +1921,9 @@ def _build_truth_inventory(
                 "horizons_request_sha256": item["request"]["request_sha256"],
                 "eligibility": truth_record["eligibility"],
             }
-        )
+        if complete_requests:
+            del prepared, cropped, _transforms
+    object_windows = [object_windows_by_ordinal[ordinal] for ordinal in sorted(requests_by_ordinal)]
     screening = json.loads(json.dumps(queue["screening_by_window"]))
     skybot_queue = _read(root / SKYBOT_QUEUE_PATH)
     skybot_results = _read(root / SKYBOT_RESULTS_PATH)
@@ -1924,9 +1931,6 @@ def _build_truth_inventory(
     skybot_result_by_window = {
         item["window_id"]: item for item in skybot_results.get("results", [])
     }
-    requests_by_window: dict[str, list[dict]] = {}
-    for request in queue["ordered_requests"]:
-        requests_by_window.setdefault(request["window_id"], []).append(request)
     results_by_request = {
         (item.get("window_id"), item.get("object_number")): item for item in horizons_results
     }

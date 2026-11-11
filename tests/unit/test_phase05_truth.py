@@ -9,12 +9,16 @@ from indoria.benchmark.truth_client import TruthClient, TruthRequestError
 from indoria.phase05.truth import (
     MAX_RESPONSE_BYTES,
     RESOURCE_LEDGER_PATH,
+    SKYBOT_QUEUE_PATH,
+    SKYBOT_RESULTS_PATH,
     Phase05TruthError,
+    _build_truth_inventory,
     _phase06_association_status,
     _reserve_request_row,
     _settle,
     _skybot_screen,
     _utc_midpoint_from_tai_mjd,
+    _write,
 )
 
 
@@ -163,6 +167,94 @@ def test_phase06_handoff_distinguishes_incomplete_truth_from_scoped_nonassociati
 def test_prepared_tai_midpoint_converts_to_canonical_utc_with_leap_and_ms(utc_stamp):
     original = Time(utc_stamp, format="isot", scale="utc")
     assert _utc_midpoint_from_tai_mjd(float(original.tai.mjd)) == utc_stamp + "Z"
+
+
+def test_truth_inventory_window_scoping_preserves_queue_order_and_releases_preparation(
+    tmp_path, monkeypatch
+):
+    import gc
+    import weakref
+
+    from indoria.phase05 import truth
+
+    class PreparedProbe:
+        pass
+
+    prepared_refs = []
+    prepare_calls = []
+
+    def prepare_window(_root, window, _products, _rows):
+        gc.collect()
+        assert all(ref() is None for ref in prepared_refs)
+        probe = PreparedProbe()
+        prepared_refs.append(weakref.ref(probe))
+        prepare_calls.append(window["window_id"])
+        return [probe], [probe], []
+
+    monkeypatch.setattr(truth, "_load_products", lambda _root, _freeze: ({}, {}))
+    monkeypatch.setattr(truth, "_prepared_window", prepare_window)
+    monkeypatch.setattr(
+        truth,
+        "_canonical_truth_rows",
+        lambda _root, window, item, _prepared, _cropped: (
+            [],
+            {"eligibility": {"eligible": True}, "window_id": window["window_id"]},
+        ),
+    )
+    _write(tmp_path / SKYBOT_QUEUE_PATH, {"queue": []})
+    _write(tmp_path / SKYBOT_RESULTS_PATH, {"results": []})
+    requests = []
+    results = []
+    for ordinal, window_id, object_number in (
+        (0, "window-a", 101),
+        (1, "window-b", 202),
+        (2, "window-a", 303),
+    ):
+        request_sha = f"request-{ordinal}"
+        requests.append(
+            {
+                "ordinal": ordinal,
+                "window_id": window_id,
+                "window_ordinal": 0 if window_id == "window-a" else 1,
+                "object_number": object_number,
+                "request": {"request_sha256": request_sha},
+                "screening": {},
+            }
+        )
+        results.append(
+            {
+                "ordinal": ordinal,
+                "window_id": window_id,
+                "object_number": object_number,
+                "request_sha256": request_sha,
+                "status": "complete",
+                "ephemeris": [],
+                "observer_metadata": {},
+                "response_artifact": {},
+            }
+        )
+    queue = {
+        "ordered_requests": requests,
+        "queue_sha256": "queue",
+        "skybot_queue_sha256": "skybot-queue",
+        "skybot_results_sha256": "skybot-results",
+        "screening_by_window": {"window-a": {}, "window-b": {}},
+    }
+    inventory = _build_truth_inventory(
+        tmp_path,
+        {
+            "ordered_windows": [
+                {"window_id": "window-a"},
+                {"window_id": "window-b"},
+            ]
+        },
+        queue,
+        results,
+        tmp_path,
+    )
+
+    assert prepare_calls == ["window-a", "window-b"]
+    assert [row["object_number"] for row in inventory["object_windows"]] == [101, 202, 303]
 
 
 def test_truth_client_cache_preserves_invalid_numbered_skybot_positions(tmp_path):
