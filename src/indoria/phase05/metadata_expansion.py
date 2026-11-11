@@ -998,6 +998,20 @@ def _validate_schema_evidence(root: Path) -> dict:
     return {"path": SOURCE_SCHEMA_PATH.as_posix(), "sha256": digest}
 
 
+def _normalized_group_rows(database: sqlite3.Connection, group_key: tuple[str, int]) -> list[dict]:
+    try:
+        return [
+            json.loads(row_json)
+            for (row_json,) in database.execute(
+                "SELECT row_json FROM products WHERE utc_night=? AND field_id=? "
+                "ORDER BY obsjd, expid, ccdid, qid, product_key",
+                group_key,
+            )
+        ]
+    except (sqlite3.DatabaseError, json.JSONDecodeError) as error:
+        raise MetadataExpansionError("normalized_metadata_group_read_failed") from error
+
+
 def create_response_corpus(
     root: Path,
     *,
@@ -1376,17 +1390,7 @@ def build_combined_roster(
             domain = "retained_2018"
         else:
             domain = "expanded_2019"
-            try:
-                group_rows = [
-                    json.loads(row_json)
-                    for (row_json,) in database.execute(
-                        "SELECT row_json FROM products WHERE utc_night=? AND field_id=? "
-                        "ORDER BY obsjd, expid, filefracday, ccdid, qid, product_key",
-                        group_key,
-                    )
-                ]
-            except (sqlite3.DatabaseError, json.JSONDecodeError) as error:
-                raise MetadataExpansionError("normalized_metadata_group_read_failed") from error
+            group_rows = _normalized_group_rows(database, group_key)
         source_group_counts[domain] += 1
         slots, inconsistent = _slots(group_rows)
         segments = _dense_segments(slots)

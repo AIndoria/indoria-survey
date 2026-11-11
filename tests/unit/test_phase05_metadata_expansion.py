@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
 
 import pytest
 
@@ -13,6 +14,7 @@ from indoria.phase05.metadata_expansion import (
     _calculated_budget_total,
     _iter_partition_csv,
     _load_or_create_ledger,
+    _normalized_group_rows,
     _retry_after,
     build_request_queue,
     parse_partition_csv,
@@ -127,6 +129,26 @@ def test_retry_after_supports_seconds_and_http_dates_fail_closed():
     assert _retry_after("2.5") == 2.5
     assert _retry_after("invalid") is None
     assert _retry_after(None) is None
+
+
+def test_normalized_sqlite_group_reader_uses_existing_columns_and_stable_order():
+    database = sqlite3.connect(":memory:")
+    database.execute(
+        "CREATE TABLE products (product_key TEXT, utc_night TEXT, field_id INTEGER, "
+        "expid INTEGER, obsjd REAL, ccdid INTEGER, qid INTEGER, row_json TEXT)"
+    )
+    database.executemany(
+        "INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ('["late"]', "2019-02-01", 700, 2, 2458515.51, 11, 4, '{"expid":2}'),
+            ('["early"]', "2019-02-01", 700, 1, 2458515.50, 11, 4, '{"expid":1}'),
+        ],
+    )
+
+    rows = _normalized_group_rows(database, ("2019-02-01", 700))
+
+    assert rows == [{"expid": 1}, {"expid": 2}]
+    database.close()
 
 
 def test_interrupted_attempt_carries_a_conservative_byte_charge_forward(tmp_path):
