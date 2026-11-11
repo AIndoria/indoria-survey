@@ -31,6 +31,7 @@ from indoria.phase05.products import (
     WINDOWS_CAP,
     _canonical_sha,
     _close_product_queue_after_rss_event,
+    _load_accepted_phase02_config,
     _phase05_disk_usage_from_checkpoint,
     _proc_tree_rss_bytes,
     _product_key,
@@ -176,6 +177,13 @@ def test_product_identity_is_canonical_and_typed() -> None:
     assert _product_key(("20190110370961", "262", 1, 1, "zr")) == (
         '["20190110370961",262,1,1,"zr"]'
     )
+
+
+def test_accepted_phase02_config_loads_with_explicit_workspace() -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    config, digest = _load_accepted_phase02_config(project_root)
+    assert digest == "0642a5e8911c2c1f9b9fe027f332056a9b764badc1eb8f1a2bfea9d96050c521"
+    assert int(config.values["preparation"]["roi_pixels"]) == 1024
 
 
 def test_interrupted_product_reservation_is_charged_conservatively(tmp_path: Path) -> None:

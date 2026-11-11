@@ -76,8 +76,8 @@ PER_WINDOW_SECONDS = 900
 ROSTER_COMMIT = "f68366279efba946bb4344f944116594f3450218"
 ROSTER_COMMITMENT_SHA256 = "b864a1e5a64c3f5e5e763cebd9b273ec305ab7aef68a8aa603abfc6c712d616f"
 PLANNING_ROSTER_PATH = "reports/evidence/phase05/metadata-expansion-v1/combined-roster.json"
-PLANNING_QUEUE_PATH = "reports/evidence/phase05/product-acquisition-v1/product-queue.json"
-PLANNING_BINDING_PATH = "reports/evidence/phase05/product-acquisition-v1/execution-binding.json"
+PLANNING_QUEUE_PATH = "reports/evidence/phase05/product-acquisition-v1/product-queue-v2.json"
+PLANNING_BINDING_PATH = "reports/evidence/phase05/product-acquisition-v1/execution-binding-v2.json"
 
 
 class Phase05ProductError(ValueError):
@@ -134,6 +134,14 @@ def _product_key(identity: list[Any] | tuple[Any, ...]) -> str:
         [str(identity[0]), int(identity[1]), int(identity[2]), int(identity[3]), str(identity[4])],
         separators=(",", ":"),
     )
+
+
+def _load_accepted_phase02_config(root: Path):
+    config = load_phase02_config(root / PHASE02_CONFIG, root)
+    digest = config.source_sha256
+    if digest != PHASE02_CONFIG_SHA256:
+        raise Phase05ProductError("accepted_phase02_config_hash_mismatch")
+    return config, digest
 
 
 def _validate_roster(root: Path, roster_path: Path = ROSTER_PATH) -> tuple[dict, dict]:
@@ -829,9 +837,7 @@ def run_product_acquisition(
     if actual_code.get("git_dirty") is not False or actual_code.get("git_head") != code_head:
         raise Phase05ProductError("product_acquisition_requires_exact_clean_bound_code")
     phase00 = load_phase00_config(root / PHASE00_CONFIG, root)
-    _phase02, phase02_sha = load_phase02_config(root / PHASE02_CONFIG)
-    if phase02_sha != PHASE02_CONFIG_SHA256:
-        raise Phase05ProductError("accepted_phase02_config_hash_mismatch")
+    _phase02, _phase02_sha = _load_accepted_phase02_config(root)
     target = _resolve_project_path(root, state_path)
     if target.exists():
         state = _read_json(target)
@@ -1239,11 +1245,8 @@ def prepare_frozen_windows(
         or len(str(state.get("planning_push_attestation_sha256", ""))) != 64
     ):
         raise Phase05ProductError("preparation_planning_push_proof_missing")
-    phase02, phase02_sha = load_phase02_config(root / PHASE02_CONFIG)
-    if (
-        phase02_sha != PHASE02_CONFIG_SHA256
-        or int(phase02.values["preparation"]["roi_pixels"]) != 1024
-    ):
+    phase02, _phase02_sha = _load_accepted_phase02_config(root)
+    if int(phase02.values["preparation"]["roi_pixels"]) != 1024:
         raise Phase05ProductError("accepted_phase02_roi_contract_invalid")
     product_by_ordinal = {int(item["ordinal"]): item for item in state["products"]}
     windows = list(state.get("windows", []))
