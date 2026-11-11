@@ -744,10 +744,7 @@ def build_bundles(
             case_id=case_id,
         )
         manifest_path = destination / "bundle.json"
-        atomic_json(manifest_path, record)
-        if sha256_file(manifest_path)[0] != hashlib.sha256(_canonical_json(record)).hexdigest():
-            raise Phase05BlindError("bundle_manifest_hash_mismatch")
-        validate_bundle_record(_read_json(manifest_path), "blind_bundle")
+        _persist_bundle_manifest(manifest_path, record)
         bundle_descriptor = _artifact(
             manifest_path,
             root,
@@ -777,6 +774,16 @@ def build_bundles(
     if [item["ordinal"] for item in records] != list(range(MAX_WINDOWS)):
         raise Phase05BlindError("bundle_order_changed")
     return records
+
+
+def _persist_bundle_manifest(manifest_path: Path, record: dict) -> dict:
+    """Persist and validate a bundle record without confusing file and record hashes."""
+    atomic_json(manifest_path, record)
+    persisted = _read_json(manifest_path)
+    if persisted != record:
+        raise Phase05BlindError("bundle_manifest_roundtrip_mismatch")
+    validate_bundle_record(persisted, "blind_bundle")
+    return persisted
 
 
 def _read_cgroup_file(cgroup: Path, name: str) -> str | None:

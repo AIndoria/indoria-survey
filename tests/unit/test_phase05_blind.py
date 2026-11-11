@@ -3,13 +3,17 @@ import json
 
 import pytest
 
+from indoria.benchmark.schemas import seal_record as seal_bundle_record
 from indoria.phase05.blind import (
     Phase05BlindError,
+    _canonical_json,
     _parse_frozen_metadata_rows,
+    _persist_bundle_manifest,
     _sha,
     _validate_blind_result,
     build_freeze_b,
 )
+from indoria.provenance.hashing import sha256_file
 
 
 def _csv(columns, rows):
@@ -141,6 +145,37 @@ def test_frozen_metadata_parser_fails_closed_on_schema_and_conflicting_identity(
 def test_blind_result_rejects_truth_access():
     with pytest.raises(Phase05BlindError, match="truth_access_flag_invalid"):
         _validate_blind_result(_result(0, "success", truth_access=True))
+
+
+def test_bundle_manifest_round_trip_validates_record_digest_not_file_format(tmp_path):
+    record = seal_bundle_record(
+        {
+            "schema_name": "blind_bundle",
+            "schema_version": 1,
+            "status": "success",
+            "created_at_utc": "2026-11-11T00:00:00Z",
+            "case_id": "case-0",
+            "observation_set": "data/derived/phase03/observation-set.json",
+            "config": "configs/phase02/detect-link.toml",
+            "inputs": [
+                {
+                    "path": "data/derived/phase03/observation-set.json",
+                    "size_bytes": 1,
+                    "sha256": "a" * 64,
+                    "kind": "observation_set",
+                    "media_type": "application/json",
+                }
+            ],
+            "engine_head": "b" * 40,
+            "engine_plan_sha256": "c" * 64,
+        }
+    )
+    path = tmp_path / "bundle.json"
+
+    persisted = _persist_bundle_manifest(path, record)
+
+    assert persisted == record
+    assert sha256_file(path)[0] != hashlib.sha256(_canonical_json(record)).hexdigest()
 
 
 def test_freeze_b_preserves_full_order_and_unavailable_denominator(tmp_path):
