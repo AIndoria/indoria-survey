@@ -31,6 +31,22 @@ def _disable_stationary(detection: Detection) -> Detection:
     return Detection(**values)
 
 
+def _target_scenario_count(truth_record: dict) -> int:
+    """Use the frozen truth-set denominator, including bounded Tier B studies."""
+    scenarios = truth_record.get("scenarios")
+    count = truth_record.get("target_scenario_count", len(tier_a_scenarios()))
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid frozen scenario denominator")
+    population = truth_record.get("scenario_count")
+    if type(population) is not int or population < 0:
+        raise ValueError("invalid frozen scenario population")
+    if scenarios is not None and len(scenarios) != population:
+        raise ValueError("frozen scenario population differs from truth rows")
+    if population > count:
+        raise ValueError("frozen scenario population exceeds target denominator")
+    return count
+
+
 def _run_image_sequence(
     sequence, images: tuple[np.ndarray, ...], scenario_id: str, config, *, gain: float | None
 ) -> dict:
@@ -598,7 +614,7 @@ def evaluate_tier_a(root: Path, run_manifest_path: Path, *, allow_partial: bool 
         "schema_version": 1,
         "tier": tier,
         "scenario_count": len(cells),
-        "target_scenario_count": len(tier_a_scenarios()),
+        "target_scenario_count": _target_scenario_count(truth_record),
         "gain_stratified": {
             mode: {
                 "scenario_count": sum(cell.get("gain_mode") == mode for cell in cells),
