@@ -10,6 +10,7 @@ from indoria.phase05.metadata_expansion import (
     METADATA_COLUMNS,
     RESPONSE_BODY_CAP,
     MetadataExpansionError,
+    _calculated_budget_total,
     _iter_partition_csv,
     _load_or_create_ledger,
     _retry_after,
@@ -167,3 +168,27 @@ def test_interrupted_attempt_carries_a_conservative_byte_charge_forward(tmp_path
     assert attempt["bytes_charged"] == RESPONSE_BODY_CAP
     assert attempt["bytes_reserved"] == 0
     assert recovered["response_bytes_charged"] == RESPONSE_BODY_CAP
+
+
+def test_in_progress_attempt_budget_reservation_can_transition_to_actual_bytes():
+    ledger = {
+        "response_bytes_charged": RESPONSE_BODY_CAP,
+        "requests": [
+            {
+                "attempts": [
+                    {
+                        "status": "in_progress_unknown",
+                        "bytes_charged": 0,
+                        "bytes_reserved": RESPONSE_BODY_CAP,
+                    }
+                ]
+            }
+        ],
+    }
+
+    ledger["requests"][0]["attempts"][0].update(
+        status="complete_response", bytes_charged=17, bytes_reserved=0
+    )
+    ledger["response_bytes_charged"] = _calculated_budget_total(ledger)
+
+    assert ledger["response_bytes_charged"] == 17

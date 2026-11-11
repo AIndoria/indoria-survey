@@ -501,6 +501,13 @@ def _load_or_create_ledger(
 
 
 def _budget_total(ledger: dict) -> int:
+    total = _calculated_budget_total(ledger)
+    if total != int(ledger.get("response_bytes_charged", -1)):
+        raise MetadataExpansionError("metadata_ledger_bytes_do_not_reconcile")
+    return total
+
+
+def _calculated_budget_total(ledger: dict) -> int:
     total = sum(
         int(attempt.get("bytes_charged", 0))
         + (
@@ -511,8 +518,6 @@ def _budget_total(ledger: dict) -> int:
         for request in ledger["requests"]
         for attempt in request.get("attempts", [])
     )
-    if total != int(ledger.get("response_bytes_charged", -1)):
-        raise MetadataExpansionError("metadata_ledger_bytes_do_not_reconcile")
     return total
 
 
@@ -723,7 +728,7 @@ def acquire_metadata(
                 ledger["logical_requests_started"] += 1
             existing["attempts"].append(attempt_record)
             ledger["request_attempts_started"] += 1
-            ledger["response_bytes_charged"] = _budget_total(ledger)
+            ledger["response_bytes_charged"] = _calculated_budget_total(ledger)
             _atomic_json(ledger_path, ledger)
             last_started_utc = started_at_utc
             request_url = queued["url"]
@@ -764,7 +769,7 @@ def acquire_metadata(
                     "error": error,
                 }
             )
-            ledger["response_bytes_charged"] = _budget_total(ledger)
+            ledger["response_bytes_charged"] = _calculated_budget_total(ledger)
             retry = (
                 error is not None
                 and not truncated
