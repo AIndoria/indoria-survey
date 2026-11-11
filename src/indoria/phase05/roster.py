@@ -618,6 +618,7 @@ def _build_exclusions(root: Path, rows: list[dict]) -> tuple[dict, dict]:
         "phase03_object_aware_positive_groups": object_aware_positive_groups,
         "products": excluded_products,
         "exposures": excluded_exposures,
+        "phase02_excluded_filefracdays": excluded_filefracdays,
         "metadata_only_requests": 123,
         "truth_stage_a_status_counts": dict(stage_a_statuses),
     }
