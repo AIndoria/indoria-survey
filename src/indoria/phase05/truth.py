@@ -2484,6 +2484,49 @@ def _common_area_time_metrics(root: Path, freeze_a: dict, freeze_b: dict) -> dic
     }
 
 
+def _phase05_case_summary(case: dict) -> dict:
+    """Return a validated workload summary, allowing frozen null summaries only."""
+    summary = case.get("summary")
+    if summary is None:
+        return {}
+    if not isinstance(summary, dict):
+        raise Phase05TruthError("freeze_b_case_summary_not_object")
+    return summary
+
+
+def _phase05_window_workload_entry(case: dict, table: dict | None) -> dict:
+    """Project frozen per-window workload without inventing data for failures."""
+    summary = _phase05_case_summary(case)
+    detections = [] if table is None else table["candidate_table"].get("detections", [])
+    tracks = [] if table is None else table["tracklet_table"].get("tracklets", [])
+    return {
+        "ordinal": case["ordinal"],
+        "window_id": case["window_id"],
+        "execution_status": case["status"],
+        "failure_code": case.get("failure_code"),
+        "failure_stage": case.get("failure_stage"),
+        "raw_detections": len(detections),
+        "eligible_detections": sum(x.get("eligible") is True for x in detections),
+        "stationary_groups": len(
+            [] if table is None else table["candidate_table"].get("stationary_groups", [])
+        ),
+        "accepted_tracklets": len(tracks),
+        "linker_counters": summary.get("linker_counts", {}),
+        "runtime_seconds": case.get("execution_provenance", {}).get("elapsed_seconds"),
+        "peak_rss_bytes": case.get("execution_provenance", {}).get("peak_rss_bytes"),
+    }
+
+
+def _phase05_linker_totals(cases: list[dict]) -> dict:
+    totals = Counter()
+    for case in cases:
+        summary = _phase05_case_summary(case)
+        for key, value in summary.get("linker_counts", {}).items():
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                totals[key] += value
+    return dict(totals)
+
+
 def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory: dict) -> dict:
     """Apply the accepted Phase 03 matching/recovery semantics to frozen Phase 05 outputs."""
     candidate_tables, _tracklet_index = _load_candidate_tables(root, freeze_b)
@@ -2646,28 +2689,8 @@ def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory
     output_by_window = {row["window_id"]: row for row in candidate_tables}
     window_workload = []
     for case in freeze_b["ordered_cases"]:
-        summary = case.get("summary", {})
         table = output_by_window.get(case["window_id"])
-        detections = [] if table is None else table["candidate_table"].get("detections", [])
-        tracks = [] if table is None else table["tracklet_table"].get("tracklets", [])
-        window_workload.append(
-            {
-                "ordinal": case["ordinal"],
-                "window_id": case["window_id"],
-                "execution_status": case["status"],
-                "failure_code": case.get("failure_code"),
-                "failure_stage": case.get("failure_stage"),
-                "raw_detections": len(detections),
-                "eligible_detections": sum(x.get("eligible") is True for x in detections),
-                "stationary_groups": len(
-                    [] if table is None else table["candidate_table"].get("stationary_groups", [])
-                ),
-                "accepted_tracklets": len(tracks),
-                "linker_counters": summary.get("linker_counts", {}),
-                "runtime_seconds": case.get("execution_provenance", {}).get("elapsed_seconds"),
-                "peak_rss_bytes": case.get("execution_provenance", {}).get("peak_rss_bytes"),
-            }
-        )
+        window_workload.append(_phase05_window_workload_entry(case, table))
     residual_arr = np.asarray(all_residuals, dtype=float)
     velocity_matrix = _velocity_residual_matrix(all_velocity_vectors)
     speed_errors = [
@@ -2680,12 +2703,7 @@ def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory
         for row in all_velocity_vectors
         if row.get("direction_error_deg") is not None
     ]
-    linker_totals = Counter()
-    for case in freeze_b["ordered_cases"]:
-        summary = case.get("summary", {})
-        for key, value in summary.get("linker_counts", {}).items():
-            if isinstance(value, (int, float)) and math.isfinite(float(value)):
-                linker_totals[key] += value
+    linker_totals = _phase05_linker_totals(freeze_b["ordered_cases"])
     area_time = _common_area_time_metrics(root, freeze_a, freeze_b)
     ledger = _read(root / RESOURCE_LEDGER_PATH)
     score = {
@@ -2767,7 +2785,7 @@ def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory
             "stationary_groups": stationary_groups,
             "accepted_tracklets": total_tracklets,
             "windows": window_workload,
-            "linker_counters": dict(linker_totals),
+            "linker_counters": linker_totals,
             "tracklet_member_support": tracklet_member_support,
             "candidate_output_bytes": freeze_b["resource_totals"]["output_bytes"],
             "runtime_seconds": freeze_b["resource_totals"]["new_active_seconds"],

@@ -13,6 +13,8 @@ from indoria.phase05.truth import (
     SKYBOT_RESULTS_PATH,
     Phase05TruthError,
     _build_truth_inventory,
+    _phase05_linker_totals,
+    _phase05_window_workload_entry,
     _phase06_association_status,
     _reserve_request_row,
     _settle,
@@ -153,6 +155,116 @@ def test_phase06_handoff_distinguishes_incomplete_truth_from_scoped_nonassociati
         "unmatched",
         [],
     )
+
+
+def test_phase05_score_workload_accepts_populated_and_null_summaries_without_inventing_counts():
+    successful = {
+        "ordinal": 0,
+        "window_id": "window-success",
+        "status": "success",
+        "summary": {"linker_counts": {"seeds": 4, "hypotheses": 2}},
+        "execution_provenance": {"elapsed_seconds": 12.5, "peak_rss_bytes": 4096},
+    }
+    failed = {
+        "ordinal": 1,
+        "window_id": "window-failed",
+        "status": "failed",
+        "failure_code": "linker_deadline",
+        "failure_stage": "linking",
+        "summary": None,
+    }
+    unavailable = {
+        "ordinal": 2,
+        "window_id": "window-unavailable",
+        "status": "unavailable",
+        "failure_code": "product_unavailable",
+        "failure_stage": "preparation",
+        "summary": None,
+    }
+    not_started = {
+        "ordinal": 3,
+        "window_id": "window-not-started",
+        "status": "failed",
+        "failure_code": "campaign_resource_cap",
+        "failure_stage": "not_started_campaign_cap",
+        "summary": None,
+    }
+    successful_table = {
+        "candidate_table": {
+            "detections": [{"eligible": True}, {"eligible": False}],
+            "stationary_groups": [{"group_id": "stationary-1"}],
+        },
+        "tracklet_table": {"tracklets": [{"tracklet_id": "track-1"}]},
+    }
+
+    entries = [
+        _phase05_window_workload_entry(successful, successful_table),
+        _phase05_window_workload_entry(failed, None),
+        _phase05_window_workload_entry(unavailable, None),
+        _phase05_window_workload_entry(not_started, None),
+    ]
+    totals = _phase05_linker_totals([successful, failed, unavailable, not_started])
+
+    assert entries[0]["linker_counters"] == {"seeds": 4, "hypotheses": 2}
+    assert entries[0]["raw_detections"] == 2
+    assert entries[0]["eligible_detections"] == 1
+    assert entries[0]["stationary_groups"] == 1
+    assert entries[0]["accepted_tracklets"] == 1
+    assert entries[1] == {
+        "ordinal": 1,
+        "window_id": "window-failed",
+        "execution_status": "failed",
+        "failure_code": "linker_deadline",
+        "failure_stage": "linking",
+        "raw_detections": 0,
+        "eligible_detections": 0,
+        "stationary_groups": 0,
+        "accepted_tracklets": 0,
+        "linker_counters": {},
+        "runtime_seconds": None,
+        "peak_rss_bytes": None,
+    }
+    assert entries[2]["execution_status"] == "unavailable"
+    assert entries[2]["failure_code"] == "product_unavailable"
+    assert entries[2]["failure_stage"] == "preparation"
+    assert entries[2]["raw_detections"] == 0
+    assert entries[2]["accepted_tracklets"] == 0
+    assert entries[2]["linker_counters"] == {}
+    assert entries[3]["execution_status"] == "failed"
+    assert entries[3]["failure_code"] == "campaign_resource_cap"
+    assert entries[3]["failure_stage"] == "not_started_campaign_cap"
+    assert entries[3]["raw_detections"] == 0
+    assert entries[3]["eligible_detections"] == 0
+    assert entries[3]["accepted_tracklets"] == 0
+    assert entries[3]["linker_counters"] == {}
+    assert totals == {"seeds": 4, "hypotheses": 2}
+    assert _phase05_linker_totals([failed, unavailable, not_started]) == {}
+
+    replay_a = {"windows": entries, "linker_counters": totals}
+    replay_b = {
+        "windows": [
+            _phase05_window_workload_entry(successful, successful_table),
+            _phase05_window_workload_entry(failed, None),
+            _phase05_window_workload_entry(unavailable, None),
+            _phase05_window_workload_entry(not_started, None),
+        ],
+        "linker_counters": _phase05_linker_totals([successful, failed, unavailable, not_started]),
+    }
+    assert replay_a == replay_b
+
+
+@pytest.mark.parametrize("summary", ([], "bad", 0, False))
+def test_phase05_score_workload_rejects_non_null_malformed_summary(summary):
+    case = {
+        "ordinal": 0,
+        "window_id": "window-malformed",
+        "status": "failed",
+        "summary": summary,
+    }
+    with pytest.raises(Phase05TruthError, match="freeze_b_case_summary_not_object"):
+        _phase05_window_workload_entry(case, None)
+    with pytest.raises(Phase05TruthError, match="freeze_b_case_summary_not_object"):
+        _phase05_linker_totals([case])
 
 
 @pytest.mark.parametrize(
