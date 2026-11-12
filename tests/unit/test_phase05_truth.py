@@ -253,6 +253,24 @@ def test_phase05_score_workload_accepts_populated_and_null_summaries_without_inv
     assert replay_a == replay_b
 
 
+def test_phase05_score_workload_rejects_missing_or_malformed_summaries():
+    with pytest.raises(Phase05TruthError, match="freeze_b_case_summary_missing"):
+        _phase05_window_workload_entry(
+            {"ordinal": 0, "window_id": "missing", "status": "failed"}, None
+        )
+
+    with pytest.raises(Phase05TruthError, match="freeze_b_case_summary_not_object"):
+        _phase05_window_workload_entry(
+            {
+                "ordinal": 1,
+                "window_id": "malformed",
+                "status": "failed",
+                "summary": [],
+            },
+            None,
+        )
+
+
 @pytest.mark.parametrize("summary", ([], "bad", 0, False))
 def test_phase05_score_workload_rejects_non_null_malformed_summary(summary):
     case = {

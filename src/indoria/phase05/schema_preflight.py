@@ -150,7 +150,8 @@ def _validate_freeze_b(root: Path, windows: list[dict]) -> tuple[dict, str, int]
         _mapping(case, "freeze_b_case_not_object")
         _require(case.get("ordinal") == ordinal, "freeze_b_case_ordinal_mismatch")
         _require(case.get("status") in {"success", "failed", "unavailable"}, "freeze_b_case_status")
-        summary = case.get("summary")
+        _require("summary" in case, "freeze_b_summary_missing")
+        summary = case["summary"]
         _require(
             summary is None or isinstance(summary, dict), "freeze_b_summary_not_object_or_null"
         )

@@ -2486,7 +2486,9 @@ def _common_area_time_metrics(root: Path, freeze_a: dict, freeze_b: dict) -> dic
 
 def _phase05_case_summary(case: dict) -> dict:
     """Return a validated workload summary, allowing frozen null summaries only."""
-    summary = case.get("summary")
+    if "summary" not in case:
+        raise Phase05TruthError("freeze_b_case_summary_missing")
+    summary = case["summary"]
     if summary is None:
         return {}
     if not isinstance(summary, dict):
