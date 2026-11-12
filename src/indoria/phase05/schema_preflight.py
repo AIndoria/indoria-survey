@@ -615,6 +615,46 @@ def _validate_inventory(
     return inventory, complete, unavailable
 
 
+def _validate_resource_ledger(root: Path, skybot: dict) -> tuple[dict, str]:
+    path = root / phase05_truth.RESOURCE_LEDGER_PATH
+    ledger = _read_json(path)
+    _require(
+        ledger.get("schema_name") == "phase05_truth_resource_ledger",
+        "truth_resource_ledger_schema",
+    )
+    _require(ledger.get("schema_version") == 1, "truth_resource_ledger_schema_version")
+    _require(
+        ledger.get("freeze_a_file_sha256") == phase05_truth.FREEZE_A_FILE_SHA256,
+        "truth_resource_ledger_freeze_a_parent",
+    )
+    _require(
+        ledger.get("freeze_b_file_sha256") == phase05_truth.FREEZE_B_FILE_SHA256,
+        "truth_resource_ledger_freeze_b_parent",
+    )
+    _require(
+        ledger.get("skybot_results_sha256") == skybot.get("record_sha256"),
+        "truth_resource_ledger_skybot_parent",
+    )
+    integer_fields = (
+        "skybot_logical_requests",
+        "horizons_logical_requests",
+        "attempt_count",
+        "source_response_bytes",
+        "pre_truth_source_response_bytes",
+    )
+    for field in integer_fields:
+        _integer(ledger.get(field), f"truth_resource_ledger_field_not_integer:{field}")
+    for field in ("truth_active_seconds", "pre_truth_campaign_active_seconds"):
+        value = ledger.get(field)
+        _require(
+            isinstance(value, (int, float)) and not isinstance(value, bool),
+            f"truth_resource_ledger_field_not_numeric:{field}",
+        )
+    _sequence(ledger.get("requests"), "truth_resource_ledger_requests_not_array")
+    _mapping(ledger.get("limits"), "truth_resource_ledger_limits_not_object")
+    return ledger, _file_sha(path)[0]
+
+
 def validate_phase05_frozen_schemas(root: Path) -> dict:
     """Validate Phase 05 frozen record structure and hashes only.
 
@@ -629,6 +669,7 @@ def validate_phase05_frozen_schemas(root: Path) -> dict:
     phase05_truth._verify_all_blind_artifacts(root, freeze_b)
     skybot, skybot_rows = _validate_skybot(root, freeze_b)
     horizons_queue, horizons_reparse, horizons_count = _validate_horizons(root, windows, skybot)
+    resource_ledger, resource_ledger_sha = _validate_resource_ledger(root, skybot)
     inventory, complete, unavailable = _validate_inventory(
         root, windows, skybot, horizons_queue, horizons_reparse
     )
@@ -643,6 +684,7 @@ def validate_phase05_frozen_schemas(root: Path) -> dict:
         "horizons_queue_sha256": horizons_queue["queue_sha256"],
         "horizons_results_sha256": horizons_reparse["record_sha256"],
         "truth_inventory_sha256": inventory["record_sha256"],
+        "resource_ledger_file_sha256": resource_ledger_sha,
         "window_count": len(windows),
         "freeze_b_case_count": len(freeze_b["ordered_cases"]),
         "freeze_b_success_count": freeze_b["success_count"],
@@ -655,6 +697,7 @@ def validate_phase05_frozen_schemas(root: Path) -> dict:
         "truth_object_window_count": len(inventory["object_windows"]),
         "truth_complete_record_count": complete,
         "truth_unavailable_record_count": unavailable,
+        "resource_ledger_request_record_count": len(resource_ledger["requests"]),
         "record_sha256": "",
     }
     result["record_sha256"] = _canonical_sha(
