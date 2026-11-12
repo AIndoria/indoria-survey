@@ -2527,6 +2527,57 @@ def _phase05_linker_totals(cases: list[dict]) -> dict:
     return dict(totals)
 
 
+def _phase05_campaign_skybot_numbered_identities(results: dict) -> set[int]:
+    """Return numbered IDs from raw parser rows, respecting unavailable rows.
+
+    The raw parser schema uses ``number``. A failed/unavailable request has
+    ``hits: null`` and contributes no returned rows; complete responses must
+    carry a list. Malformed raw identities fail closed.
+    """
+    rows = results.get("results")
+    if not isinstance(rows, list):
+        raise Phase05TruthError("skybot_results_rows_not_array")
+    identities: set[int] = set()
+    for window in rows:
+        if not isinstance(window, dict):
+            raise Phase05TruthError("skybot_result_window_not_object")
+        hits = window.get("hits")
+        if window.get("status") == "unavailable" and hits is None:
+            continue
+        if not isinstance(hits, list):
+            raise Phase05TruthError("skybot_result_hits_not_array")
+        for item in hits:
+            if not isinstance(item, dict) or "number" not in item:
+                raise Phase05TruthError("raw_skybot_hit_number_missing")
+            raw_number = item["number"]
+            if not isinstance(raw_number, int) or isinstance(raw_number, bool) or raw_number <= 0:
+                raise Phase05TruthError("raw_skybot_hit_number_invalid")
+            identities.add(raw_number)
+    return identities
+
+
+def _phase05_screened_distinct_object_total(screening_by_window: dict) -> int:
+    """Sum observed per-window distinct counts, preserving unavailable coverage.
+
+    The frozen schema uses a null count only for ``geometry_unavailable``;
+    that row contributes no observed IDs, while its unavailable status remains
+    present in the inventory and Phase 06 coverage record.
+    """
+    if not isinstance(screening_by_window, dict):
+        raise Phase05TruthError("truth_inventory_screening_not_object")
+    total = 0
+    for screen in screening_by_window.values():
+        if not isinstance(screen, dict):
+            raise Phase05TruthError("truth_inventory_screen_not_object")
+        count = screen.get("distinct_numbered_objects")
+        if screen.get("status") == "geometry_unavailable" and count is None:
+            continue
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise Phase05TruthError("truth_inventory_distinct_numbered_count_invalid")
+        total += count
+    return total
+
+
 def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory: dict) -> dict:
     """Apply the accepted Phase 03 matching/recovery semantics to frozen Phase 05 outputs."""
     candidate_tables, _tracklet_index = _load_candidate_tables(root, freeze_b)
@@ -2704,6 +2755,9 @@ def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory
         if row.get("direction_error_deg") is not None
     ]
     linker_totals = _phase05_linker_totals(freeze_b["ordered_cases"])
+    skybot_numbered_identities = _phase05_campaign_skybot_numbered_identities(
+        _read(root / SKYBOT_RESULTS_PATH)
+    )
     area_time = _common_area_time_metrics(root, freeze_a, freeze_b)
     ledger = _read(root / RESOURCE_LEDGER_PATH)
     score = {
@@ -2723,17 +2777,10 @@ def _score_frozen_campaign(root: Path, freeze_a: dict, freeze_b: dict, inventory
             "skybot_returned_numbered_rows": sum(
                 int(x.get("skybot_rows", 0)) for x in inventory["screening_by_window"].values()
             ),
-            "skybot_distinct_numbered_objects": sum(
-                int(x.get("distinct_numbered_objects", 0))
-                for x in inventory["screening_by_window"].values()
+            "skybot_distinct_numbered_objects": _phase05_screened_distinct_object_total(
+                inventory["screening_by_window"]
             ),
-            "skybot_distinct_numbered_object_identities_campaign": len(
-                {
-                    int(item["object_number"])
-                    for window in _read(root / SKYBOT_RESULTS_PATH).get("results", [])
-                    for item in window.get("hits", [])
-                }
-            ),
+            "skybot_distinct_numbered_object_identities_campaign": len(skybot_numbered_identities),
             "skybot_geometrically_plausible_objects": sum(
                 int(x.get("plausible_objects", 0))
                 for x in inventory["screening_by_window"].values()
