@@ -1,8 +1,8 @@
 """Structural-only verification of immutable Phase 05 scoring inputs.
 
-This module deliberately does not import the scorer, matching code, or any
-metric-producing workflow. It checks record shape, parent identities, and
-artifact hashes before a governed scorer invocation.
+This module checks record shape, parent identities, and artifact hashes before
+a governed scorer invocation. It may import Phase 05 constants/path helpers,
+but does not call scoring, association, residual, or metric-producing routines.
 """
 
 from __future__ import annotations
