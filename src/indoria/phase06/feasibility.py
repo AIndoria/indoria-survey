@@ -350,7 +350,6 @@ def run_night_search(
     hypothesis_offsets_arcsec: tuple[tuple[str, float, float], ...] = (("unresolved", 0.0, 0.0),),
     exposure_indices: tuple[int, ...] | None = None,
     available_exposure_indices: tuple[int, ...] | None = None,
-    reused_search: SearchResult | None = None,
     reused_differences: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> SearchResult:
     """Run leave-one-out subtraction, fixed-template peaks, and bounded linkage."""
@@ -361,39 +360,28 @@ def run_night_search(
     available = selected if available_exposure_indices is None else available_exposure_indices
     if not set(selected).issubset(available):
         raise ValueError("searched shutters must be included in the already-open exposure set")
-    if reused_search is None:
-        if reused_differences is None:
-            diff, supported = _leave_one_out(night, available)
-        else:
-            diff, supported = reused_differences
-            if (
-                diff.shape != night.images.shape
-                or supported.shape != night.masks.shape
-                or supported.dtype != np.bool_
-                or not np.all(np.isfinite(diff))
-            ):
-                raise ValueError("reused leave-one-out difference maps are malformed")
-        all_peaks: list[tuple[Peak, ...]] = []
-        maxima = []
-        overflow_exposures = []
-        for frame in selected:
-            peaks, maximum_count, overflow = _find_peaks(diff[frame], supported[frame])
-            all_peaks.append(peaks)
-            maxima.append(maximum_count)
-            if overflow:
-                overflow_exposures.append(frame)
-        static_raw = _snr_at(night.images[0], night.static_positions_xy[0], raw=True)
-        static_diff = _snr_at(diff[0], night.static_positions_xy[0], raw=False)
+    if reused_differences is None:
+        diff, supported = _leave_one_out(night, available)
     else:
-        if len(reused_search.peaks_per_exposure) != len(selected):
-            raise ValueError("reused peak search does not match the sealed exposure roster")
-        all_peaks = list(reused_search.peaks_per_exposure)
-        maxima = list(reused_search.maxima_per_exposure)
-        overflow_exposures = list(reused_search.overflow_exposures)
-        diff = None
-        supported = None
-        static_raw = reused_search.static_raw_snr
-        static_diff = reused_search.static_difference_snr
+        diff, supported = reused_differences
+        if (
+            diff.shape != night.images.shape
+            or supported.shape != night.masks.shape
+            or supported.dtype != np.bool_
+            or not np.all(np.isfinite(diff))
+        ):
+            raise ValueError("reused leave-one-out difference maps are malformed")
+    all_peaks: list[tuple[Peak, ...]] = []
+    maxima = []
+    overflow_exposures = []
+    for frame in selected:
+        peaks, maximum_count, overflow = _find_peaks(diff[frame], supported[frame])
+        all_peaks.append(peaks)
+        maxima.append(maximum_count)
+        if overflow:
+            overflow_exposures.append(frame)
+    static_raw = _snr_at(night.images[0], night.static_positions_xy[0], raw=True)
+    static_diff = _snr_at(diff[0], night.static_positions_xy[0], raw=False)
 
     sigma_by_hypothesis: dict[str, list[tuple[int, Peak]]] = {
         name: [] for name, _, _ in hypothesis_offsets_arcsec

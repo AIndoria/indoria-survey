@@ -935,29 +935,51 @@ def _candidate_time_predictions(
 
 
 def _evaluate_translated_controls(
-    night: SyntheticNight,
-    predictions: tuple[SlotPrediction, ...],
+    nights_by_date: dict[str, SyntheticNight],
+    predictions_by_date: dict[str, tuple[SlotPrediction, ...]],
+    differences_by_date: dict[str, tuple[np.ndarray, np.ndarray]],
     offsets: tuple[tuple[float, float], ...],
+    *,
+    selected_midpoints_utc: dict[str, datetime],
+    original_midpoint_utc: datetime,
 ) -> tuple[dict[str, Any], ...]:
-    base = run_night_search(night, predictions)
     rows = []
     for index, (dx, dy) in enumerate(offsets):
-        shifted = tuple(
-            replace(
-                slot,
-                x_arcsec=slot.x_arcsec + dx,
-                y_arcsec=slot.y_arcsec + dy,
+        searches = {}
+        for date in sorted(nights_by_date):
+            shifted = tuple(
+                replace(
+                    slot,
+                    x_arcsec=slot.x_arcsec + dx,
+                    y_arcsec=slot.y_arcsec + dy,
+                )
+                for slot in predictions_by_date[date]
             )
-            for slot in predictions
+            searches[date] = run_night_search(
+                nights_by_date[date],
+                shifted,
+                reused_differences=differences_by_date[date],
+            )
+        selection = select_first_qualifying_stage1_night(
+            searches,
+            selected_midpoints_utc,
+            original_midpoint_utc=original_midpoint_utc,
         )
-        result = run_night_search(night, shifted, reused_search=base)
+        complete = all(
+            result.complete and not result.censored_exposures for result in searches.values()
+        )
         rows.append(
             {
                 "trial_id": canonical_sha256(["synthetic-translated", index, dx, dy]),
-                "complete": result.complete and not result.censored_exposures,
-                "links": len(result.links),
-                "hypotheses": result.hypotheses_evaluated,
-                "censored": list(result.censored_exposures),
+                "complete": complete,
+                "all_night_links": {date: len(result.links) for date, result in searches.items()},
+                "selected_first_qualifying_date": selection["selected_date"],
+                "links": len(selection["links"]),
+                "k_state": selection["status"],
+                "hypotheses": sum(result.hypotheses_evaluated for result in searches.values()),
+                "censored": {
+                    date: list(result.censored_exposures) for date, result in searches.items()
+                },
             }
         )
     return tuple(rows)
@@ -1349,23 +1371,29 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
         stage2_search_night
     )
 
-    stage1_narrow = _prediction_corridor(stage1_predictions[selected_date])
-    stage1_support = {
-        slot.slot_id: slot.search_support
-        for slot in stage1_predictions[selected_date]
-        if slot.search_support is not None
-    }
+    stage1_corridors = tuple(
+        _prediction_corridor(predictions) for predictions in stage1_predictions.values()
+    )
+    stage1_narrow = Rect(
+        min(rect.x_min_deg for rect in stage1_corridors),
+        max(rect.x_max_deg for rect in stage1_corridors),
+        min(rect.y_min_deg for rect in stage1_corridors),
+        max(rect.y_max_deg for rect in stage1_corridors),
+    )
     translated_mode = select_stage1_null_mode(
         target_corridor=stage1_narrow,
-        support_by_exposure=stage1_support,
-        slots_by_date={selected_date: stage1_predictions[selected_date]},
-        queue_digest=canonical_sha256(selected_stage1.selected_product_ids),
+        support_by_exposure=support_by_exposure,
+        slots_by_date=slots_by_date,
+        queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
         psf_fwhm_arcsec=2.5,
     )
     translated_trials = _evaluate_translated_controls(
-        selected_stage1.night,
-        stage1_predictions[selected_date],
+        {fixture.date: fixture.night for fixture in stage1},
+        stage1_predictions,
+        stage1_differences,
         translated_mode.translated_offsets_arcsec,
+        selected_midpoints_utc=stage1_midpoints,
+        original_midpoint_utc=origin_time + timedelta(minutes=45.0),
     )
     control_mask_hole = None
     if translated_mode.translated_offsets_arcsec:
@@ -1808,10 +1836,16 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
                 "trials_executed": len(translated_trials),
                 "valid_completions": sum(row["complete"] for row in translated_trials),
                 "comparable_links": sum(row["links"] > 0 for row in translated_trials),
-                "target_link_retained": len(
-                    run_night_search(selected_stage1.night, stage1_predictions[selected_date]).links
-                )
-                > 0,
+                "nights_replayed_per_trial": sorted(translated_trials[0]["all_night_links"])
+                if translated_trials
+                else [],
+                "total_linkage_hypotheses": sum(row["hypotheses"] for row in translated_trials),
+                "first_qualifying_date_selection_replayed": all(
+                    row["selected_first_qualifying_date"] is None
+                    or row["selected_first_qualifying_date"] in row["all_night_links"]
+                    for row in translated_trials
+                ),
+                "target_link_retained": bool(selected_links),
                 "passes": translated_mode.mode is NullMode.TRANSLATED
                 and sum(row["complete"] for row in translated_trials) >= 10
                 and sum(row["links"] > 0 for row in translated_trials) == 0,

@@ -537,6 +537,14 @@ def test_full_phase06_sequential_feasibility_passes_without_candidate_access():
     negative = suite["negative_variants"]
     assert negative["translated_control_end_to_end"]["passes"] is True
     assert negative["translated_control_end_to_end"]["control_mask_hole_censored"] is True
+    assert negative["translated_control_end_to_end"]["nights_replayed_per_trial"] == [
+        "2020-01-09",
+        "2020-01-11",
+    ]
+    assert (
+        negative["translated_control_end_to_end"]["first_qualifying_date_selection_replayed"]
+        is True
+    )
     assert negative["fewer_than_ten_both_modes"]["strengthened_withheld"] is True
     assert (
         negative["no_common_support_fails_before_acquisition"]["status"]
