@@ -156,7 +156,11 @@ def _run_bwrap_replay(
         "planning_tree": payload["planning_tree"],
         "code_tree": payload["code_tree"],
         "parent_audit": _compact_parent_audit(payload["parent_audit"]),
-        "synthetic_acceptance": payload["synthetic_feasibility"]["acceptance"],
+        "synthetic_status": payload["synthetic_feasibility"]["status"],
+        "full_approved_gate_demonstrated": payload["synthetic_feasibility"][
+            "full_approved_gate_demonstrated"
+        ],
+        "synthetic_not_demonstrated": payload["synthetic_feasibility"]["not_demonstrated"],
         "resource_measurement": measurement_payload,
         "relocated_report_sha256": payload["record_sha256"],
         "relocated_report_bytes": source_report.stat().st_size,
