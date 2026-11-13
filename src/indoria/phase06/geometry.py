@@ -197,7 +197,8 @@ def _enumerate_translated_offsets(
         raise SchemaError("translated-control cap/separation is malformed")
     if (LATTICE_INDEX_MIN, LATTICE_INDEX_MAX, LATTICE_STEP_ARCSEC) != (-120, 120, 30.0):
         raise ProvenanceError("approved translated lattice definition changed")
-    feasible = []
+    feasible: list[tuple[float, float]] = []
+    accepted_corridors: list[Rect] = []
     for ix, iy in lattice_offsets():
         dx = ix * LATTICE_STEP_ARCSEC
         dy = iy * LATTICE_STEP_ARCSEC
@@ -213,9 +214,21 @@ def _enumerate_translated_offsets(
             continue
         if not all(support.contains(shifted) for support in supports_by_exposure.values()):
             continue
+        if any(
+            shifted.overlaps(target_corridor.translated(*_arcsec_to_deg(*offset)))
+            for offset in already_used_arcsec
+        ):
+            continue
+        if any(shifted.overlaps(previous) for previous in accepted_corridors):
+            continue
         feasible.append((dx, dy))
+        accepted_corridors.append(shifted)
     feasible.sort(key=lambda item: (item[0] ** 2 + item[1] ** 2, item[0], item[1]))
     return tuple(feasible[:retain]), len(feasible)
+
+
+def _arcsec_to_deg(x_arcsec: float, y_arcsec: float) -> tuple[float, float]:
+    return x_arcsec / 3600.0, y_arcsec / 3600.0
 
 
 def _permutation_is_effective(

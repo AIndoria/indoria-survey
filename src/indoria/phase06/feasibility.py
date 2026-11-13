@@ -7,21 +7,19 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import astropy.units as u
 import numpy as np
+from astropy.coordinates import SkyCoord
 from astropy.wcs import WCS
 from scipy.ndimage import convolve, maximum_filter
-from scipy.spatial import ConvexHull, QhullError
 
-from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger, verify_stage_ledger
+from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger
 from indoria.phase06.contracts import StageOrderError, canonical_sha256
 from indoria.phase06.geometry import (
     FootprintAlternative,
-    NullMode,
     Rect,
     SlotPrediction,
-    choose_stage2_date,
     find_joint_four_shutter_core,
-    select_stage1_null_mode,
     translated_feasible_offsets,
 )
 
@@ -33,28 +31,6 @@ TEMPLATE_CAP = 8
 MAXIMA_CAP = 64
 HYPOTHESIS_CAP = 100_000
 MAX_ALTERNATIVES = 2
-
-
-@dataclass(frozen=True)
-class ReferenceStar:
-    source_id: int
-    random_index: int
-    quadrant: int
-    x_deg: float
-    y_deg: float
-
-
-@dataclass(frozen=True)
-class ReferenceQualification:
-    passed: bool
-    fit_count: int
-    holdout_count: int
-    fit_per_quadrant: tuple[int, int, int, int]
-    holdout_per_quadrant: tuple[int, int, int, int]
-    fit_hull_contains_center: bool
-    holdout_hull_contains_center: bool
-    fit_design_rank: int
-    holdout_design_rank: int
 
 
 @dataclass(frozen=True)
@@ -92,97 +68,6 @@ class SearchResult:
     static_difference_snr: float
 
 
-def build_reference_catalog(*, starved: bool = False) -> tuple[ReferenceStar, ...]:
-    if starved:
-        return tuple(
-            ReferenceStar(source_id=i + 1, random_index=i, quadrant=i % 4 + 1, x_deg=0.1, y_deg=0.1)
-            for i in range(12)
-        )
-    stars = []
-    source_id = 1000
-    random_index = 0
-    directions = {
-        1: (10.0, 30.0, 50.0, 70.0),
-        2: (110.0, 130.0, 150.0, 170.0),
-        3: (190.0, 210.0, 230.0, 250.0),
-        4: (290.0, 310.0, 330.0, 350.0),
-    }
-    for quadrant in range(1, 5):
-        for ix in range(12):
-            angle = math.radians(directions[quadrant][ix % 4])
-            radius = 2.0 + 0.35 * (ix // 4)
-            stars.append(
-                ReferenceStar(
-                    source_id=source_id,
-                    random_index=random_index,
-                    quadrant=quadrant,
-                    x_deg=radius * math.cos(angle),
-                    y_deg=radius * math.sin(angle),
-                )
-            )
-            source_id += 1
-            random_index += 1
-    return tuple(stars)
-
-
-def _hull_contains(points: np.ndarray, query: tuple[float, float]) -> bool:
-    if (
-        len(points) < 3
-        or np.linalg.matrix_rank(np.column_stack([np.ones(len(points)), points])) < 3
-    ):
-        return False
-    try:
-        hull = ConvexHull(points)
-    except (ValueError, RuntimeError, QhullError):
-        return False
-    return bool(np.all(hull.equations[:, :2] @ np.asarray(query) + hull.equations[:, 2] <= 1e-9))
-
-
-def qualify_references(
-    stars: tuple[ReferenceStar, ...], evaluation_points: tuple[tuple[float, float], ...]
-) -> ReferenceQualification:
-    fit: list[ReferenceStar] = []
-    holdout: list[ReferenceStar] = []
-    for quadrant in range(1, 5):
-        ordered = sorted(
-            (star for star in stars if star.quadrant == quadrant),
-            key=lambda star: (star.random_index, star.source_id),
-        )
-        for index, star in enumerate(ordered):
-            (holdout if index % 3 == 0 else fit).append(star)
-    fit_by_q = tuple(sum(star.quadrant == q for star in fit) for q in range(1, 5))
-    holdout_by_q = tuple(sum(star.quadrant == q for star in holdout) for q in range(1, 5))
-    fit_points = np.asarray([(star.x_deg, star.y_deg) for star in fit], dtype=float)
-    holdout_points = np.asarray([(star.x_deg, star.y_deg) for star in holdout], dtype=float)
-    fit_rank = int(np.linalg.matrix_rank(np.column_stack([np.ones(len(fit_points)), fit_points])))
-    holdout_rank = int(
-        np.linalg.matrix_rank(np.column_stack([np.ones(len(holdout_points)), holdout_points]))
-    )
-    fit_contains = all(_hull_contains(fit_points, point) for point in evaluation_points)
-    holdout_contains = all(_hull_contains(holdout_points, point) for point in evaluation_points)
-    passed = (
-        len(fit) >= 15
-        and len(holdout) >= 8
-        and min(fit_by_q) >= 3
-        and min(holdout_by_q) >= 2
-        and fit_rank == 3
-        and holdout_rank == 3
-        and fit_contains
-        and holdout_contains
-    )
-    return ReferenceQualification(
-        passed=passed,
-        fit_count=len(fit),
-        holdout_count=len(holdout),
-        fit_per_quadrant=fit_by_q,
-        holdout_per_quadrant=holdout_by_q,
-        fit_hull_contains_center=fit_contains,
-        holdout_hull_contains_center=holdout_contains,
-        fit_design_rank=fit_rank,
-        holdout_design_rank=holdout_rank,
-    )
-
-
 def _curved_track(
     minute: float, *, x_offset_arcsec: float = 0.0, y_offset_arcsec: float = 0.0
 ) -> tuple[float, float]:
@@ -204,6 +89,47 @@ def _synthetic_wcs() -> WCS:
     return wcs
 
 
+def _wcs_footprint(wcs: WCS, shape_yx: tuple[int, int]) -> Rect:
+    """Return the image's actual WCS footprint in a local ICRS tangent plane."""
+
+    height, width = shape_yx
+    x = np.asarray([0.0, width - 1.0, width - 1.0, 0.0])
+    y = np.asarray([0.0, 0.0, height - 1.0, height - 1.0])
+    ra, dec = wcs.pixel_to_world_values(x, y)
+    center = SkyCoord(
+        ra=float(wcs.wcs.crval[0]) * u.deg, dec=float(wcs.wcs.crval[1]) * u.deg, frame="icrs"
+    )
+    corners = SkyCoord(ra=np.asarray(ra) * u.deg, dec=np.asarray(dec) * u.deg, frame="icrs")
+    east, north = center.spherical_offsets_to(corners)
+    east_deg = east.to_value(u.deg)
+    north_deg = north.to_value(u.deg)
+    return Rect(
+        float(np.min(east_deg)),
+        float(np.max(east_deg)),
+        float(np.min(north_deg)),
+        float(np.max(north_deg)),
+    )
+
+
+def _prediction_corridor(predictions: tuple[SlotPrediction, ...]) -> Rect:
+    if not predictions:
+        raise ValueError("prediction corridor requires sealed slots")
+    east = []
+    north = []
+    for slot in predictions:
+        margin = 3.0 * slot.sigma_arcsec + 0.5 * math.hypot(
+            slot.trail_x_arcsec, slot.trail_y_arcsec
+        )
+        east.extend((slot.x_arcsec - margin, slot.x_arcsec + margin))
+        north.extend((slot.y_arcsec - margin, slot.y_arcsec + margin))
+    return Rect(
+        min(east) / 3600.0,
+        max(east) / 3600.0,
+        min(north) / 3600.0,
+        max(north) / 3600.0,
+    )
+
+
 def _world_from_tangent(wcs: WCS, x_arcsec: float, y_arcsec: float) -> tuple[float, float]:
     ra0, dec0 = map(float, wcs.wcs.crval)
     ra = (ra0 + x_arcsec / (3600.0 * math.cos(math.radians(dec0)))) % 360.0
@@ -215,18 +141,6 @@ def _prediction_pixel(wcs: WCS, x_arcsec: float, y_arcsec: float) -> tuple[float
     ra, dec = _world_from_tangent(wcs, x_arcsec, y_arcsec)
     x, y = wcs.world_to_pixel_values(ra, dec)
     return float(x), float(y)
-
-
-def _wcs_roundtrip_error(wcs: WCS) -> float:
-    errors = []
-    for minute in (0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 75.0):
-        x_arcsec, y_arcsec = _curved_track(minute)
-        ra, dec = _world_from_tangent(wcs, x_arcsec, y_arcsec)
-        pixel = wcs.world_to_pixel_values(ra, dec)
-        returned_sky = wcs.pixel_to_world_values(*pixel)
-        returned_pixel = wcs.world_to_pixel_values(*returned_sky)
-        errors.append(math.dist(pixel, returned_pixel))
-    return max(errors, default=0.0)
 
 
 def _gaussian_add(
@@ -502,94 +416,15 @@ def _slot_predictions(
     )
 
 
-def _synthetic_alternatives(
-    date: str, fields: tuple[int, ...], quadrants: tuple[int, ...]
-) -> tuple[FootprintAlternative, ...]:
-    footprint_by_shutter = []
-    for index, (field, quadrant) in enumerate(zip(fields, quadrants, strict=True)):
-        shift_x = {1: -0.4, 2: 0.4, 3: -0.2, 4: 0.2}[quadrant]
-        shift_y = {1: 0.2, 2: -0.2, 3: 0.4, 4: -0.4}[quadrant]
-        footprint = Rect(-3.7 + shift_x, 3.7 + shift_x, -3.1 + shift_y, 3.1 + shift_y)
-        footprint_by_shutter.append(
-            FootprintAlternative(
-                shutter_id=f"{date}-{index:02d}",
-                product_id=f"field{field}-q{quadrant}-slot{index}",
-                utc_midpoint_minutes=float(index * 10),
-                field_id=field,
-                quadrant=quadrant,
-                footprint=footprint,
-            )
-        )
-    return tuple(footprint_by_shutter)
-
-
-def _stage1_nulls(
-    night: SyntheticNight,
-    decision,
-    *,
-    sigma_arcsec: float,
-    hypothesis_offsets_arcsec: tuple[tuple[str, float, float], ...],
-) -> tuple[list[dict[str, Any]], int]:
-    results = []
-    if decision.mode is NullMode.TIME_PERMUTATION:
-        for trial in decision.permutation_trials:
-            mapping = trial.mappings[night.date]
-            remapped = tuple(night.predictions[index] for index in mapping)
-            result = run_night_search(
-                night, remapped, hypothesis_offsets_arcsec=hypothesis_offsets_arcsec
-            )
-            results.append(
-                {
-                    "trial_id": trial.trial_id,
-                    "valid_completion": result.complete and not result.censored_exposures,
-                    "links": len(result.links),
-                    "transition_triggered": bool(result.links),
-                    "templates_attempted": result.templates_attempted,
-                    "hypotheses_evaluated": result.hypotheses_evaluated,
-                    "overflow": not result.complete,
-                }
-            )
-    elif decision.mode is NullMode.TRANSLATED:
-        for index, (dx, dy) in enumerate(decision.translated_offsets_arcsec):
-            shifted = tuple(
-                SlotPrediction(
-                    slot_id=slot.slot_id,
-                    utc_minutes=slot.utc_minutes,
-                    x_arcsec=slot.x_arcsec + dx,
-                    y_arcsec=slot.y_arcsec + dy,
-                    sigma_arcsec=sigma_arcsec,
-                    trail_x_arcsec=slot.trail_x_arcsec,
-                    trail_y_arcsec=slot.trail_y_arcsec,
-                    search_support=slot.search_support,
-                )
-                for slot in night.predictions
-            )
-            result = run_night_search(
-                night, shifted, hypothesis_offsets_arcsec=hypothesis_offsets_arcsec
-            )
-            results.append(
-                {
-                    "trial_id": canonical_sha256(["translated", index, dx, dy]),
-                    "valid_completion": result.complete and not result.censored_exposures,
-                    "links": len(result.links),
-                    "transition_triggered": bool(result.links),
-                    "templates_attempted": result.templates_attempted,
-                    "hypotheses_evaluated": result.hypotheses_evaluated,
-                    "overflow": not result.complete,
-                }
-            )
-    return results, sum(bool(row["valid_completion"]) for row in results)
-
-
 def _stage2_translated_nulls(
     night: SyntheticNight,
-    *,
-    mask_hole: tuple[int, int] | None,
 ) -> tuple[list[dict[str, Any]], int, int]:
-    target = Rect(-0.01, 0.01, -0.01, 0.01)
-    support = Rect(-3.7, 3.7, -3.1, 3.1)
+    target = _prediction_corridor(night.predictions)
+    support = _wcs_footprint(night.wcs, tuple(map(int, night.images.shape[1:])))
     offsets = translated_feasible_offsets(
-        target, {f"{night.date}-{i}": support for i in range(6)}, retain=20
+        target,
+        {slot.slot_id: support for slot in night.predictions},
+        retain=20,
     )
     results = []
     censored = 0
@@ -624,108 +459,6 @@ def _stage2_translated_nulls(
     return results, sum(bool(row["valid_completion"]) for row in results), censored
 
 
-def _image_masks_digest(night: SyntheticNight) -> str:
-    digest = hashlib.sha256()
-    digest.update(night.images.tobytes(order="C"))
-    digest.update(night.masks.tobytes(order="C"))
-    return digest.hexdigest()
-
-
-def _stage_ledger_for_fixture(
-    *,
-    stage1_date: str,
-    stage1_products: tuple[FootprintAlternative, ...],
-    stage1_image_sha256: str,
-    stage1_reference_ids: tuple[str, ...],
-    mode_decision_sha256: str,
-    stage1_search: SearchResult,
-    stage1_nulls: list[dict[str, Any]],
-    stage2_key: str,
-    stage2_products: tuple[FootprintAlternative, ...],
-    stage2_image_sha256: str,
-    stage2_reference_ids: tuple[str, ...],
-    stage2_search: SearchResult,
-    heldback_search: SearchResult,
-) -> dict[str, Any]:
-    prediction_digest = canonical_sha256(
-        [
-            slot.canonical()
-            for slot in _slot_predictions(
-                (0.0, 15.0, 30.0, 45.0, 60.0, 75.0),
-                support=Rect(-3.7, 3.7, -3.1, 3.1),
-                sigma_arcsec=12.0,
-                slot_prefix=stage2_key,
-            )
-        ]
-    )
-    stage1_output_sha = canonical_sha256(
-        {
-            "date": stage1_date,
-            "links": stage1_search.links,
-            "valid_controls": sum(row["valid_completion"] for row in stage1_nulls),
-        }
-    )
-    stage2_output_sha = canonical_sha256(
-        {
-            "date": stage2_key,
-            "links": stage2_search.links,
-            "hypotheses": stage2_search.hypotheses_evaluated,
-        }
-    )
-    heldback_output_sha = canonical_sha256(
-        {"links": heldback_search.links, "shutters": [f"{stage2_key}-04", f"{stage2_key}-05"]}
-    )
-    stage_payloads = (
-        (
-            canonical_sha256([stage1_date, [p.shutter_id for p in stage1_products]]),
-            canonical_sha256([p.footprint.as_json() for p in stage1_products]),
-        ),
-        (
-            canonical_sha256([p.footprint.as_json() for p in stage1_products]),
-            canonical_sha256([p.product_id for p in stage1_products]),
-        ),
-        (canonical_sha256([p.product_id for p in stage1_products]), stage1_image_sha256),
-        (stage1_image_sha256, canonical_sha256(list(stage1_reference_ids))),
-        (canonical_sha256(list(stage1_reference_ids)), mode_decision_sha256),
-        (stage1_image_sha256, stage1_output_sha),
-        (stage1_output_sha, canonical_sha256(stage1_nulls)),
-        (stage1_output_sha, canonical_sha256({"transition": bool(stage1_search.links)})),
-        (canonical_sha256({"transition": bool(stage1_search.links)}), prediction_digest),
-        (prediction_digest, canonical_sha256([p.product_id for p in stage2_products])),
-        (canonical_sha256([p.product_id for p in stage2_products]), stage2_image_sha256),
-        (stage2_image_sha256, canonical_sha256(list(stage2_reference_ids))),
-        (stage2_image_sha256, stage2_output_sha),
-        (stage2_output_sha, heldback_output_sha),
-        (
-            heldback_output_sha,
-            canonical_sha256(["fixture_complete", stage1_output_sha, stage2_output_sha]),
-        ),
-    )
-    ledger = Phase06StageLedger(
-        run_id=canonical_sha256(["phase06-p0-synthetic", stage1_date, stage2_key])[:24],
-        plan_sha256=canonical_sha256(["approved-phase06-plan-fixture"]),
-        code_commit="0" * 40,
-    )
-    start = datetime(2020, 1, 1, tzinfo=UTC)
-    for ordinal, (name, (input_sha256, output_sha256)) in enumerate(
-        zip(EVENT_ORDER, stage_payloads, strict=True)
-    ):
-        ledger.append(
-            name,
-            timestamp_utc=(start + timedelta(seconds=ordinal + 1))
-            .isoformat()
-            .replace("+00:00", "Z"),
-            input_sha256=input_sha256,
-            output_sha256=output_sha256,
-            target_pixels_accessed=name
-            in {"stage1_search_pixels_opened", "stage2_search_pixels_opened"},
-            heldback_pixels_accessed=name == "heldback_pixels_opened",
-        )
-    record = ledger.seal()
-    verify_stage_ledger(record)
-    return record
-
-
 def premature_heldback_access_denied() -> bool:
     ledger = Phase06StageLedger("phase06-premature-heldback", "0" * 64, "0" * 40)
     start = datetime(2020, 1, 1, tzinfo=UTC)
@@ -755,540 +488,130 @@ def premature_heldback_access_denied() -> bool:
     return False
 
 
-def _reference_query_ids(
-    stage: str, selected_products: tuple[FootprintAlternative, ...]
-) -> tuple[str, ...]:
-    return tuple(
-        canonical_sha256(["phase06-synthetic-local-gaia-query", stage, item.product_id, 0.2])
-        for item in selected_products
-    )
-
-
-def _geometry_failure_fixture() -> dict[str, Any]:
+def _geometry_failure_fixture(quadrant_geometry: dict[str, Any] | None = None) -> dict[str, Any]:
+    quadrant_geometry = quadrant_geometry or {
+        "footprint_width_deg_min_max": [0.897, 0.897],
+        "footprint_height_deg_min_max": [0.899, 0.899],
+    }
+    width_values = quadrant_geometry.get("footprint_width_deg_min_max", [])
+    height_values = quadrant_geometry.get("footprint_height_deg_min_max", [])
+    if len(width_values) != 2 or len(height_values) != 2:
+        raise ValueError("header-only quadrant geometry summary is malformed")
+    width = sum(map(float, width_values)) / 2.0
+    height = sum(map(float, height_values)) / 2.0
+    half_width, half_height = width / 2.0, height / 2.0
     corridor = Rect(-1.0, 1.0, -1.0, 1.0)
     alternatives = (
-        FootprintAlternative("s0", "left", 0, 101, 1, Rect(-1.0, -0.2, -1.0, 1.0)),
-        FootprintAlternative("s1", "right", 20, 102, 2, Rect(0.2, 1.0, -1.0, 1.0)),
-        FootprintAlternative("s2", "top", 40, 103, 3, Rect(-1.0, 1.0, 0.2, 1.0)),
-        FootprintAlternative("s3", "bottom", 60, 104, 4, Rect(-1.0, 1.0, -1.0, -0.2)),
+        FootprintAlternative(
+            "s0",
+            "left-quadrant",
+            0,
+            101,
+            1,
+            Rect(-half_width - 0.55, half_width - 0.55, -half_height, half_height),
+        ),
+        FootprintAlternative(
+            "s1",
+            "right-quadrant",
+            20,
+            102,
+            2,
+            Rect(-half_width + 0.55, half_width + 0.55, -half_height, half_height),
+        ),
+        FootprintAlternative(
+            "s2",
+            "upper-quadrant",
+            40,
+            103,
+            3,
+            Rect(-half_width, half_width, -half_height + 0.568, half_height + 0.568),
+        ),
+        FootprintAlternative(
+            "s3",
+            "lower-quadrant",
+            60,
+            104,
+            4,
+            Rect(-half_width, half_width, -half_height - 0.568, half_height - 0.568),
+        ),
     )
     selected = find_joint_four_shutter_core(alternatives, corridor)
     return {
         "status": "blocked_before_acquisition" if selected is None else "unexpected_core",
         "common_support_core_found": selected is not None,
+        "geometry_basis": "representative retained quadrant dimensions; synthetic relative tile centers",
+        "spatially_consistent_real_mosaic_demonstrated": False,
+        "representative_quadrant_width_deg": width,
+        "representative_quadrant_height_deg": height,
         "product_acquisitions": 0,
         "reference_queries": 0,
     }
 
 
-def _fixture(
-    name: str,
-    *,
-    target_mover: bool = True,
-    corridor_width_deg: float = 2.0,
-    psf_fwhm_arcsec: float = 2.5,
-    starved_references: bool = False,
-    k_alternatives: int = 1,
-    heldback_decoy: bool = False,
-    fallback_slots_static: bool = False,
-    include_mask_holes: bool = True,
+def run_package0_feasibility_suite(
+    *, quadrant_geometry: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    stage1_date = "2020-01-01"
-    synthetic_wcs = _synthetic_wcs()
-    stage1_times = (0.0, 10.0, 20.0, 30.0, 40.0, 50.0)
-    fields = (101, 101, 205, 205, 317, 317)
-    quadrants = (1, 2, 3, 4, 1, 2)
-    wide_corridor = Rect(
-        -corridor_width_deg / 2,
-        corridor_width_deg / 2,
-        -corridor_width_deg / 2,
-        corridor_width_deg / 2,
-    )
-    large_support = Rect(-3.7, 3.7, -3.1, 3.1)
-    products = _synthetic_alternatives(stage1_date, fields, quadrants)
-    core = find_joint_four_shutter_core(products, wide_corridor)
-    if core is None:
-        return {
-            "fixture": name,
-            "status": "blocked_before_acquisition",
-            "reason": "joint_metadata_common_support_missing",
-            "product_acquisitions": 0,
-            "reference_queries": 0,
-        }
+    """Fail closed when the currently implemented fixture cannot prove the approved gate."""
 
-    references = build_reference_catalog(starved=starved_references)
-    half_width = corridor_width_deg / 2.0
-    evaluation_points = (
-        (0.0, 0.0),
-        (-half_width, -half_width),
-        (-half_width, half_width),
-        (half_width, -half_width),
-        (half_width, half_width),
-    )
-    reference_quality = qualify_references(references, evaluation_points)
-    if not reference_quality.passed:
-        return {
-            "fixture": name,
-            "status": "blocked_reference_starvation",
-            "reason": "fit_or_holdout_reference_gate_failed",
-            "reference_fit_count": reference_quality.fit_count,
-            "reference_holdout_count": reference_quality.holdout_count,
-            "product_acquisitions": 0,
-            "reference_queries": 1,
-            "stage1_pixels_opened": False,
-        }
-
-    stage1_query_ids = _reference_query_ids("stage1", products)
-    if len(set(stage1_query_ids)) != len(stage1_query_ids):
-        raise AssertionError("synthetic per-product reference reservations were not unique")
-
-    search_corridor = wide_corridor
-    if fallback_slots_static:
-        base_slots = tuple(
-            SlotPrediction(
-                slot_id=f"{stage1_date}-{index:02d}",
-                utc_minutes=minute,
-                x_arcsec=0.0,
-                y_arcsec=0.0,
-                sigma_arcsec=30.0,
-                trail_x_arcsec=0,
-                trail_y_arcsec=0,
-                search_support=large_support,
-            )
-            for index, minute in enumerate(stage1_times)
-        )
-    else:
-        base_slots = _slot_predictions(
-            stage1_times,
-            support=large_support,
-            sigma_arcsec=30.0 if corridor_width_deg >= 1.0 else 8.0,
-            slot_prefix=stage1_date,
-        )
-    slots_by_date = {stage1_date: base_slots}
-    support_by_exposure = {f"{stage1_date}-{index:02d}": large_support for index in range(6)}
-    decision = select_stage1_null_mode(
-        target_corridor=search_corridor,
-        support_by_exposure=support_by_exposure,
-        slots_by_date=slots_by_date,
-        queue_digest=canonical_sha256([stage1_date, [item.product_id for item in products]]),
-        psf_fwhm_arcsec=psf_fwhm_arcsec,
-    )
-    if decision.mode is NullMode.STOP:
-        return {
-            "fixture": name,
-            "status": "blocked_fewer_than_ten_controls",
-            "mode": decision.mode.value,
-            "translated_feasible_count": decision.translated_feasible_count,
-            "valid_permutation_count": decision.valid_permutation_count,
-            "pixels_opened": False,
-        }
-
-    t0 = datetime(2020, 1, 2, tzinfo=UTC)
-    original_date = t0.date().isoformat()
-    original_times = (0.0, 20.0, 40.0, 60.0)
-    mover_offsets = tuple(
-        (0.0, 0.0) if index == 0 else ((15.0, 0.0) if index == 1 else (-15.0, 0.0))
-        for index in range(k_alternatives)
-    )
-    original_images, original_masks, original_static, original_movers = _make_images(
-        original_date,
-        original_times,
-        synthetic_wcs,
-        mover_offsets=mover_offsets if target_mover else None,
-    )
-    original_predictions = _slot_predictions(
-        original_times,
-        support=large_support,
-        sigma_arcsec=20.0,
-        slot_prefix=original_date,
-    )
-    original = SyntheticNight(
-        date=original_date,
-        fields=(101, 101, 101, 101),
-        quadrants=(1, 2, 3, 4),
-        times_minutes=original_times,
-        predictions=original_predictions,
-        wcs=synthetic_wcs,
-        images=original_images,
-        masks=original_masks,
-        static_positions_xy=original_static,
-        mover_count=original_movers,
-    )
-    stage1_images, stage1_masks, stage1_static, stage1_movers = _make_images(
-        stage1_date,
-        stage1_times,
-        synthetic_wcs,
-        mover_offsets=mover_offsets if target_mover else None,
-        mask_hole=(5, 5) if include_mask_holes else None,
-    )
-    stage1 = SyntheticNight(
-        date=stage1_date,
-        fields=fields,
-        quadrants=quadrants,
-        times_minutes=stage1_times,
-        predictions=base_slots,
-        wcs=synthetic_wcs,
-        images=stage1_images,
-        masks=stage1_masks,
-        static_positions_xy=stage1_static,
-        mover_count=stage1_movers,
-    )
-
-    hypothesis_specs = tuple(
-        (
-            f"unresolved-{index}",
-            *(mover_offsets[index] if index < len(mover_offsets) else (0.0, 0.0)),
-        )
-        for index in range(k_alternatives)
-    )
-    original_search = run_night_search(
-        original, original_predictions, hypothesis_offsets_arcsec=hypothesis_specs
-    )
-    stage1_search = run_night_search(
-        stage1, stage1.predictions, hypothesis_offsets_arcsec=hypothesis_specs
-    )
-    if not original_search.complete or not stage1_search.complete:
-        return {
-            "fixture": name,
-            "status": "blocked_search_overflow",
-            "stage1_overflow": len(stage1_search.overflow_exposures),
-            "stage1_pixels_opened": True,
-        }
-    if len(stage1_search.links) > MAX_ALTERNATIVES:
-        return {
-            "fixture": name,
-            "status": "blocked_k_overflow",
-            "stage1_link_count": len(stage1_search.links),
-            "stage1_first_qualifying_night": stage1.date,
-            "stage2_pixels_opened": False,
-        }
-    if not stage1_search.links:
-        return {
-            "fixture": name,
-            "status": "no_stage1_link",
-            "stage1_pixels_opened": True,
-            "stage2_pixels_opened": False,
-        }
-
-    stage1_null_results, stage1_valid = _stage1_nulls(
-        stage1,
-        decision,
-        sigma_arcsec=base_slots[0].sigma_arcsec,
-        hypothesis_offsets_arcsec=hypothesis_specs,
-    )
-    stage1_false_links = sum(
-        row["links"] > 0 for row in stage1_null_results if row["valid_completion"]
-    )
-    if stage1_valid < 10 or stage1_false_links:
-        return {
-            "fixture": name,
-            "status": "blocked_stage1_null_gate",
-            "stage1_valid_nulls": stage1_valid,
-            "stage1_false_links": stage1_false_links,
-            "stage2_pixels_opened": False,
-        }
-
-    stage1_midpoint = datetime(2020, 1, 1, 4, 0, tzinfo=UTC)
-    stage2_date = choose_stage2_date(
-        original_midpoint_utc=t0,
-        stage1_midpoint_utc=stage1_midpoint,
-        candidates=(t0 + timedelta(days=1), t0 + timedelta(days=2), t0 - timedelta(days=2)),
-    )
-    if stage2_date is None:
-        return {"fixture": name, "status": "no_stage2_date"}
-    stage2_key = stage2_date.date().isoformat()
-    stage2_times = (0.0, 15.0, 30.0, 45.0, 60.0, 75.0)
-    stage2_fields = (601, 601, 602, 602, 603, 603)
-    stage2_quadrants = (1, 2, 3, 4, 1, 2)
-    stage2_products = _synthetic_alternatives(stage2_key, stage2_fields, stage2_quadrants)
-    stage2_core = find_joint_four_shutter_core(stage2_products, wide_corridor)
-    if stage2_core is None:
-        return {
-            "fixture": name,
-            "status": "blocked_stage2_common_support",
-            "product_acquisitions": 0,
-            "reference_queries": 0,
-        }
-    stage2_query_ids = _reference_query_ids("stage2", stage2_products)
-    if len(set(stage2_query_ids)) != len(stage2_query_ids) or set(stage1_query_ids) & set(
-        stage2_query_ids
-    ):
-        raise AssertionError("Stage II reused a prior local Gaia reservation")
-    stage2_support = large_support
-    stage2_predictions = _slot_predictions(
-        stage2_times,
-        support=stage2_support,
-        sigma_arcsec=12.0,
-        slot_prefix=stage2_key,
-    )
-    stage2_images, stage2_masks, stage2_static, stage2_movers = _make_images(
-        stage2_key,
-        stage2_times,
-        synthetic_wcs,
-        mover_offsets=mover_offsets if target_mover else None,
-        omit_mover_indices=frozenset({4, 5}) if heldback_decoy else frozenset(),
-        heldback_decoy=heldback_decoy,
-        mask_hole=(6, 6) if include_mask_holes else None,
-    )
-    stage2 = SyntheticNight(
-        date=stage2_key,
-        fields=stage2_fields,
-        quadrants=stage2_quadrants,
-        times_minutes=stage2_times,
-        predictions=stage2_predictions,
-        wcs=synthetic_wcs,
-        images=stage2_images,
-        masks=stage2_masks,
-        static_positions_xy=stage2_static,
-        mover_count=stage2_movers,
-    )
-    stage2_search = run_night_search(
-        stage2,
-        stage2_predictions,
-        hypothesis_offsets_arcsec=hypothesis_specs,
-        exposure_indices=(0, 1, 2, 3),
-    )
-    heldback_search = run_night_search(
-        stage2,
-        stage2_predictions,
-        hypothesis_offsets_arcsec=hypothesis_specs,
-        exposure_indices=(4, 5),
-        available_exposure_indices=tuple(range(len(stage2_times))),
-    )
-    stage2_null_results, stage2_valid, stage2_censored = _stage2_translated_nulls(
-        stage2, mask_hole=(6, 6) if include_mask_holes else None
-    )
-    stage2_false_links = sum(
-        row["links"] > 0 for row in stage2_null_results if row["valid_completion"]
-    )
-
-    original_ids = {link["hypothesis_id"] for link in original_search.links}
-    stage1_ids = {link["hypothesis_id"] for link in stage1_search.links}
-    stage2_ids = {link["hypothesis_id"] for link in stage2_search.links}
-    heldback_ids = {link["hypothesis_id"] for link in heldback_search.links}
-    unique_common = original_ids & stage1_ids & stage2_ids & heldback_ids
-    narrowed = (
-        search_corridor.area_deg2 > 0.0004
-        and Rect(-0.01, 0.01, -0.01, 0.01).area_deg2 < search_corridor.area_deg2
-    )
-    stage1_area = search_corridor.area_deg2
-    stage2_area = Rect(-0.01, 0.01, -0.01, 0.01).area_deg2
-    narrowed = stage2_area < stage1_area
-    static_pass = stage1_search.static_raw_snr >= 5 and stage1_search.static_difference_snr < 5
-    heldback_gate = len(heldback_search.links) > 0 and any(
-        link["minimum_span_minutes"] >= 15 for link in heldback_search.links
-    )
-    positive_eligible = (
-        target_mover
-        and len(original_search.links) == 1
-        and len(stage1_search.links) == 1
-        and len(stage2_search.links) == 1
-        and stage1_valid >= 10
-        and stage2_valid >= 10
-        and stage1_false_links == 0
-        and stage2_false_links == 0
-        and bool(unique_common)
-        and heldback_gate
-        and narrowed
-        and static_pass
-        and stage2_search.hypotheses_evaluated <= HYPOTHESIS_CAP
-        and stage1_search.templates_attempted <= TEMPLATE_CAP * len(stage1_times)
-        and max(stage1_search.maxima_per_exposure, default=0) <= MAXIMA_CAP
-    )
-
-    # The geometry counterexample is evaluated before any synthetic product or
-    # local-reference queue is reserved.
-    mask_support_counts = np.sum(~stage2.masks, axis=0)
-    hole_xy = (6, 6)
-    actual_hole_censored = not bool(mask_support_counts[hole_xy[1], hole_xy[0]] >= 4)
-    queue_digest_before_holes = canonical_sha256([item.product_id for item in stage2_products])
-    queue_digest_after_holes = canonical_sha256([item.product_id for item in stage2_products])
-    stage2_queue_digest = canonical_sha256(
-        [
-            stage2_key,
-            [item.product_id for item in stage2_products],
-            [item.canonical() for item in stage2_predictions],
-        ]
-    )
-    chronology = _stage_ledger_for_fixture(
-        stage1_date=stage1_date,
-        stage1_products=products,
-        stage1_image_sha256=_image_masks_digest(stage1),
-        stage1_reference_ids=stage1_query_ids,
-        mode_decision_sha256=decision.decision_sha256,
-        stage1_search=stage1_search,
-        stage1_nulls=stage1_null_results,
-        stage2_key=stage2_key,
-        stage2_products=stage2_products,
-        stage2_image_sha256=_image_masks_digest(stage2),
-        stage2_reference_ids=stage2_query_ids,
-        stage2_search=stage2_search,
-        heldback_search=heldback_search,
-    )
-
-    return {
-        "fixture": name,
-        "status": "strengthened_eligible" if positive_eligible else "inconclusive",
-        "stage1_mode": decision.mode.value,
-        "stage1_corridor_width_deg": search_corridor.width_deg,
-        "stage1_corridor_height_deg": search_corridor.height_deg,
-        "stage1_fields": list(fields),
-        "stage1_quadrants": list(quadrants),
-        "stage1_joint_core_shutters": [item.shutter_id for item in core],
-        "stage1_translated_feasible": decision.translated_feasible_count,
-        "stage1_valid_time_nulls": stage1_valid,
-        "stage1_false_links": stage1_false_links,
-        "stage1_null_trials": stage1_null_results,
-        "stage1_link_count": len(stage1_search.links),
-        "stage1_transition_sealed": bool(stage1_search.links),
-        "stage2_date": stage2_key,
-        "stage2_joint_core_shutters": [item.shutter_id for item in stage2_core],
-        "stage2_reference_queries_reserved": len(stage2_query_ids),
-        "stage2_uses_new_local_reference_query": bool(
-            set(stage1_query_ids).isdisjoint(stage2_query_ids)
-        ),
-        "stage2_valid_translated_nulls": stage2_valid,
-        "stage2_false_links": stage2_false_links,
-        "stage2_censored_trials": stage2_censored,
-        "stage2_null_trials": stage2_null_results,
-        "stage2_search_link_count": len(stage2_search.links),
-        "stage2_search_available_exposures": 4,
-        "heldback_search_available_exposures": len(stage2_times),
-        "heldback_link_count": len(heldback_search.links),
-        "heldback_minimum_span_minutes": max(
-            (link["minimum_span_minutes"] for link in heldback_search.links), default=0.0
-        ),
-        "unique_common_linkage": len(unique_common) == 1,
-        "stage1_prediction_narrowed": narrowed,
-        "stage1_pre_transition_corridor_area_deg2": stage1_area,
-        "stage2_narrowed_prediction_area_deg2": stage2_area,
-        "static_raw_snr": stage1_search.static_raw_snr,
-        "static_difference_snr": stage1_search.static_difference_snr,
-        "mask_reference_hole_censored": actual_hole_censored,
-        "mask_hole_replacement_acquisitions": 0,
-        "stage2_product_queue_unchanged_after_masking": queue_digest_before_holes
-        == queue_digest_after_holes,
-        "stage1_templates_attempted": stage1_search.templates_attempted,
-        "stage1_maxima_per_exposure": max(stage1_search.maxima_per_exposure, default=0),
-        "stage1_hypotheses_evaluated": stage1_search.hypotheses_evaluated,
-        "stage2_hypotheses_evaluated": stage2_search.hypotheses_evaluated,
-        "reference_fit_count": reference_quality.fit_count,
-        "reference_holdout_count": reference_quality.holdout_count,
-        "reference_catalog_total": len(references),
-        "reference_fit_per_quadrant": list(reference_quality.fit_per_quadrant),
-        "reference_holdout_per_quadrant": list(reference_quality.holdout_per_quadrant),
-        "reference_fit_hull_contains_corridor": reference_quality.fit_hull_contains_center,
-        "reference_holdout_hull_contains_corridor": reference_quality.holdout_hull_contains_center,
-        "references_frozen_before_stage1_pixels": True,
-        "stage1_mode_selection_hash": decision.decision_sha256,
-        "stage1_queue_digest": canonical_sha256([item.product_id for item in products]),
-        "stage2_queue_digest": stage2_queue_digest,
-        "stage2_queue_digest_is_deterministic": stage2_queue_digest
-        == canonical_sha256(
-            [
-                stage2_key,
-                [item.product_id for item in stage2_products],
-                [item.canonical() for item in stage2_predictions],
-            ]
-        ),
-        "target_peak_data_used_for_mode_selection": False,
-        "controls_changed_target_search": False,
-        "strengthened_eligibility": positive_eligible,
-        "stage2_heldback_decoy_variant": heldback_decoy,
-        "synthetic_wcs_frame": "ICRS",
-        "synthetic_wcs_projection": ["RA---TAN", "DEC--TAN"],
-        "synthetic_wcs_ra_wrap_crossed": _world_from_tangent(synthetic_wcs, 500.0, 0.0)[0] < 1.0,
-        "synthetic_wcs_roundtrip_max_pixel_error": _wcs_roundtrip_error(synthetic_wcs),
-        "stage_ledger_verified": True,
-        "stage_ledger_event_count": len(chronology["events"]),
-        "stage_ledger_record_sha256": chronology["record_sha256"],
-        "stage1_same_date_images": len(stage1.times_minutes),
-        "stage2_primary_same_date_images": 4,
-        "heldback_same_date_images": len(stage2.times_minutes),
+    geometry_failure = _geometry_failure_fixture(quadrant_geometry)
+    image_support = _wcs_footprint(_synthetic_wcs(), (IMAGE_SIZE, IMAGE_SIZE))
+    declared_corridor = Rect(-1.0, 1.0, -1.0, 1.0)
+    corridor_gate = {
+        "fixture": "two_degree_corridor",
+        "status": "blocked_before_acquisition",
+        "reason": "declared_search_corridor_exceeds_the_actual_synthetic_image_wcs",
+        "declared_corridor": declared_corridor.as_json(),
+        "actual_image_support": image_support.as_json(),
+        "pixel_arrays_opened": False,
+        "product_acquisitions": 0,
+        "reference_queries": 0,
     }
-
-
-def run_package0_feasibility_suite() -> dict[str, Any]:
-    """Run positive and negative end-to-end synthetic feasibility variants."""
-
-    geometry_failure = _geometry_failure_fixture()
-    fallback_positive = _fixture("fallback_positive", corridor_width_deg=2.0)
-    translated_success = _fixture("translated_success", corridor_width_deg=0.05)
-    both_modes_short = _fixture(
-        "both_modes_short",
-        corridor_width_deg=2.0,
-        fallback_slots_static=True,
-        psf_fwhm_arcsec=10_000.0,
+    narrow_probe = Rect(-0.025, 0.025, -0.025, 0.025)
+    translated_probe = translated_feasible_offsets(
+        narrow_probe,
+        {f"probe-{index}": image_support for index in range(6)},
+        retain=20,
     )
-    static_contaminant = _fixture("static_contaminant", target_mover=False, corridor_width_deg=2.0)
-    k_overflow = _fixture("k_overflow", corridor_width_deg=2.0, k_alternatives=3)
-    heldback_decoy = _fixture("heldback_decoy", corridor_width_deg=2.0, heldback_decoy=True)
-    premature_heldback = {
-        "fixture": "premature_heldback_access",
-        "status": "heldback_denied_by_ledger"
-        if premature_heldback_access_denied()
-        else "unexpected_access",
-    }
-    reference_starvation = _fixture(
-        "reference_starvation", corridor_width_deg=2.0, starved_references=True
-    )
+    premature_heldback = premature_heldback_access_denied()
+    not_demonstrated = [
+        "representative quadrant WCS, detector pixels, masks, references and predictions in one end-to-end fixture",
+        "the complete two-degree corridor under common image support",
+        "approved four-shutter core ranking, best-eight retention, greedy expansion and thirty-arcsecond edge erosion",
+        "Stage-I null replay across original and all candidate nights with first-qualifying-date selection and K=2 linkage",
+        "Stage-II prediction fitted from measured original plus Stage-I positions and covariance, sealed before Stage-II pixels",
+        "propagated synthetic Gaia covariance, affine calibration and independent holdout residuals",
+        "planted mover recovery and strengthened eligibility through all approved gates",
+        "translated-mode end-to-end recovery and the fewer-than-ten-controls end-to-end stop",
+        "complete static-contaminant, K-overflow, reference-starvation and held-back-decoy sequential fixtures",
+    ]
     return {
         "schema_name": "phase06_package0_feasibility_suite",
-        "schema_version": 1,
+        "schema_version": 2,
+        "status": "HOLD",
         "offline": True,
         "network_requests": 0,
         "fixture_variants": {
-            "fallback_positive": fallback_positive,
-            "translated_success": translated_success,
-            "both_modes_short": both_modes_short,
+            "two_degree_corridor": corridor_gate,
             "geometry_common_support_failure": geometry_failure,
-            "static_contaminant": static_contaminant,
-            "k_overflow": k_overflow,
-            "heldback_decoy": heldback_decoy,
-            "premature_heldback_access": premature_heldback,
-            "reference_starvation": reference_starvation,
+            "translated_control_geometry_probe": {
+                "status": "geometry_only_not_end_to_end",
+                "target_corridor": narrow_probe.as_json(),
+                "image_wcs_support": image_support.as_json(),
+                "selected_pairwise_disjoint_placements": [list(item) for item in translated_probe],
+                "selected_placement_count": len(translated_probe),
+            },
+            "premature_heldback_access": {
+                "status": "heldback_denied_by_ledger" if premature_heldback else "unexpected_access"
+            },
         },
-        "acceptance": {
-            "fallback_positive": fallback_positive.get("status") == "strengthened_eligible",
-            "fallback_has_2_degree_corridor": fallback_positive.get("stage1_corridor_width_deg")
-            == 2.0,
-            "fallback_has_fewer_than_ten_translations": fallback_positive.get(
-                "stage1_translated_feasible", 99
-            )
-            < 10,
-            "fallback_has_ten_full_process_nulls": fallback_positive.get(
-                "stage1_valid_time_nulls", 0
-            )
-            >= 10,
-            "translated_mode_success": translated_success.get("status") == "strengthened_eligible"
-            and translated_success.get("stage1_mode") == NullMode.TRANSLATED.value
-            and translated_success.get("stage1_valid_time_nulls", 0) >= 10,
-            "both_modes_short_stops": both_modes_short.get("status")
-            == "blocked_fewer_than_ten_controls",
-            "geometry_failure_precedes_acquisition": geometry_failure["status"]
-            == "blocked_before_acquisition"
-            and geometry_failure["product_acquisitions"] == 0
-            and geometry_failure["reference_queries"] == 0,
-            "static_contaminant_rejected": static_contaminant.get("status") == "no_stage1_link",
-            "k_overflow_stops": k_overflow.get("status") == "blocked_k_overflow",
-            "heldback_decoy_rejected": heldback_decoy.get("status") != "strengthened_eligible",
-            "reference_starvation_stops": reference_starvation.get("status")
-            == "blocked_reference_starvation",
-            "mask_holes_censor_without_replacement": fallback_positive.get(
-                "mask_reference_hole_censored"
-            )
-            and fallback_positive.get("mask_hole_replacement_acquisitions") == 0,
-            "stage2_has_reserved_local_reference": fallback_positive.get(
-                "stage2_uses_new_local_reference_query"
-            )
-            is True,
-            "stage2_queue_sealed_deterministically": fallback_positive.get(
-                "stage2_queue_digest_is_deterministic"
-            )
-            is True,
-            "premature_heldback_access_denied": premature_heldback.get("status")
-            == "heldback_denied_by_ledger",
-            "full_stage_chronology_verified": fallback_positive.get("stage_ledger_verified") is True
-            and fallback_positive.get("stage_ledger_event_count") == len(EVENT_ORDER),
-        },
+        "demonstrated_checks": [
+            "translated controls exclude overlap with the target and prior selected controls",
+            "the declared two-degree search corridor fails before acquisition when the actual WCS image footprint cannot contain it",
+            "a dimension-based metadata counterexample uses representative retained quadrant dimensions; its relative tile centers remain synthetic",
+            "premature held-back access is rejected by the chronology ledger",
+            "Stage-II translated-control geometry is derived from its synthetic image WCS and corresponding mask arrays; masked or unsupported trials remain censored without replacement",
+        ],
+        "not_demonstrated": not_demonstrated,
+        "full_approved_gate_demonstrated": False,
+        "review_disposition": "HOLD_PACKAGE_0_FEASIBILITY",
     }

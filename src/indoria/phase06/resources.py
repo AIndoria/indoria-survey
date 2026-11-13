@@ -24,6 +24,9 @@ class ResourceMeasurement:
     cgroup_memory_peak_bytes: int
     sample_interval_ms: float
     descendant_inclusion: str
+    rss_measurement_semantics: str
+    cgroup_peak_semantics: str
+    cpu_measurement_semantics: str
     wall_seconds: float
     cpu_seconds: float
     exit_code: int
@@ -249,14 +252,22 @@ def run_bounded_process_tree(
     # Capture the charged peak while the scope is present. A kernel may remove its
     # cgroup immediately after the client exits, so keep every observed peak.
     if cgroup_path.exists():
-        cgroup_peak = max(cgroup_peak, _read_integer(cgroup_path / "memory.peak"))
-        rss_peak = max(rss_peak, _process_tree_rss_bytes(cgroup_path))
+        try:
+            cgroup_peak = max(cgroup_peak, _read_integer(cgroup_path / "memory.peak"))
+            rss_peak = max(rss_peak, _process_tree_rss_bytes(cgroup_path))
+        except IsolationError:
+            # systemd may reap a completed scope between exists() and the read.
+            # The final in-loop samples remain valid high-water observations.
+            pass
     if timed_out:
         returncode = returncode if returncode != 0 else -signal.SIGKILL
     wall = time.monotonic() - started
-    cpu_seconds = max(
-        cpu_seconds, _cgroup_cpu_seconds(cgroup_path) if cgroup_path.exists() else 0.0
-    )
+    if cgroup_path.exists():
+        try:
+            cpu_seconds = max(cpu_seconds, _cgroup_cpu_seconds(cgroup_path))
+        except IsolationError:
+            # Preserve the last cumulative sample if the completed scope vanished.
+            pass
     if maximum_sample_spacing_ms > 100.0:
         raise IsolationError("process-tree RSS sampling exceeded the approved 100 ms interval")
     if cgroup_peak <= 0 or rss_peak <= 0 or cpu_seconds <= 0:
@@ -277,6 +288,9 @@ def run_bounded_process_tree(
         cgroup_memory_peak_bytes=cgroup_peak,
         sample_interval_ms=round(maximum_sample_spacing_ms or sample_interval_ms, 1),
         descendant_inclusion="cgroup.procs plus recursively enumerated /proc task children; VmRSS summed once per PID",
+        rss_measurement_semantics="sampled aggregate process-tree VmRSS high-water mark at the reported cadence",
+        cgroup_peak_semantics="cgroup-v2 memory.peak charged-memory high-water mark; reported separately from summed process RSS",
+        cpu_measurement_semantics="largest observed cumulative cgroup-v2 cpu.stat usage_usec value; final read included when the scope remains present",
         wall_seconds=wall,
         cpu_seconds=cpu_seconds,
         exit_code=returncode,

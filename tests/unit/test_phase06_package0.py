@@ -25,7 +25,17 @@ from indoria.phase06.contracts import (
     validate_member,
     verify_record_digest,
 )
-from indoria.phase06.feasibility import run_package0_feasibility_suite
+from indoria.phase06.feasibility import (
+    SyntheticNight,
+    _make_images,
+    _prediction_corridor,
+    _prediction_pixel,
+    _slot_predictions,
+    _stage2_translated_nulls,
+    _synthetic_wcs,
+    _wcs_footprint,
+    run_package0_feasibility_suite,
+)
 from indoria.phase06.geometry import (
     FootprintAlternative,
     NullMode,
@@ -259,6 +269,12 @@ def test_geometry_lattice_deduplication_and_null_mode_choice():
     assert all(
         not narrow.overlaps(narrow.translated(dx / 3600, dy / 3600)) for dx, dy in translated
     )
+    translated_corridors = [narrow.translated(dx / 3600, dy / 3600) for dx, dy in translated]
+    assert all(
+        not left.overlaps(right)
+        for index, left in enumerate(translated_corridors)
+        for right in translated_corridors[index + 1 :]
+    )
     with pytest.raises(ProvenanceError):
         build_time_permutation_trials(
             {"2020-01-01": (slots[0], slots[0], *slots[2:])},
@@ -358,37 +374,72 @@ def test_stage_ledger_verifies_chronology_and_denies_early_heldback_open():
         )
 
 
-def test_end_to_end_synthetic_phase06_feasibility_matrix():
+def test_incomplete_phase06_feasibility_fails_closed_with_review_hold():
     suite = run_package0_feasibility_suite()
-    assert all(suite["acceptance"].values()), suite["acceptance"]
+    assert suite["status"] == "HOLD"
+    assert suite["full_approved_gate_demonstrated"] is False
+    assert suite["review_disposition"] == "HOLD_PACKAGE_0_FEASIBILITY"
     fixtures = suite["fixture_variants"]
-    fallback = fixtures["fallback_positive"]
-    assert fallback["status"] == "strengthened_eligible"
-    assert fallback["stage1_corridor_width_deg"] == 2.0
-    assert fallback["stage1_mode"] == NullMode.TIME_PERMUTATION.value
-    assert fallback["stage1_translated_feasible"] < 10
-    assert fallback["stage1_valid_time_nulls"] >= 10
-    assert fallback["stage2_valid_translated_nulls"] >= 10
-    assert fallback["unique_common_linkage"]
-    assert fallback["stage1_prediction_narrowed"]
-    assert fallback["stage1_same_date_images"] == 6
-    assert fallback["stage2_primary_same_date_images"] == 4
-    assert fallback["heldback_same_date_images"] == 6
-    assert fallback["synthetic_wcs_ra_wrap_crossed"]
-    assert fallback["synthetic_wcs_roundtrip_max_pixel_error"] < 1e-9
-    assert fallback["mask_reference_hole_censored"]
-    assert fallback["mask_hole_replacement_acquisitions"] == 0
-    assert fallback["stage_ledger_event_count"] == len(EVENT_ORDER)
-    assert fixtures["translated_success"]["status"] == "strengthened_eligible"
-    assert fixtures["translated_success"]["stage1_mode"] == NullMode.TRANSLATED.value
-    assert fixtures["both_modes_short"]["status"] == "blocked_fewer_than_ten_controls"
+    wide = fixtures["two_degree_corridor"]
+    assert wide["status"] == "blocked_before_acquisition"
+    assert wide["product_acquisitions"] == 0
+    assert wide["reference_queries"] == 0
+    assert wide["declared_corridor"] != wide["actual_image_support"]
     assert fixtures["geometry_common_support_failure"]["product_acquisitions"] == 0
     assert fixtures["geometry_common_support_failure"]["reference_queries"] == 0
-    assert fixtures["static_contaminant"]["status"] == "no_stage1_link"
-    assert fixtures["k_overflow"]["status"] == "blocked_k_overflow"
-    assert fixtures["reference_starvation"]["status"] == "blocked_reference_starvation"
+    assert fixtures["geometry_common_support_failure"]["status"] == "blocked_before_acquisition"
+    assert fixtures["geometry_common_support_failure"][
+        "representative_quadrant_width_deg"
+    ] == pytest.approx(0.897)
+    assert fixtures["geometry_common_support_failure"][
+        "representative_quadrant_height_deg"
+    ] == pytest.approx(0.899)
     assert fixtures["premature_heldback_access"]["status"] == "heldback_denied_by_ledger"
-    assert fixtures["heldback_decoy"]["status"] != "strengthened_eligible"
+    assert fixtures["translated_control_geometry_probe"]["status"] == "geometry_only_not_end_to_end"
+    assert (
+        len(fixtures["translated_control_geometry_probe"]["selected_pairwise_disjoint_placements"])
+        >= 10
+    )
+    assert len(suite["not_demonstrated"]) >= 8
+
+
+def test_stage2_translated_trials_use_actual_wcs_and_mask_support_without_replacement():
+    wcs = _synthetic_wcs()
+    times = (0.0, 15.0, 30.0, 45.0, 60.0, 75.0)
+    support = _wcs_footprint(wcs, (64, 64))
+    predictions = _slot_predictions(times, support=support, sigma_arcsec=3.0, slot_prefix="night")
+    corridor = _prediction_corridor(predictions)
+    offsets = translated_feasible_offsets(
+        corridor,
+        {slot.slot_id: support for slot in predictions},
+        retain=20,
+    )
+    assert offsets
+    images, masks, static_positions, movers = _make_images(
+        "2020-01-03", times, wcs, mover_offsets=None
+    )
+    dx, dy = offsets[0]
+    for index, slot in enumerate(predictions):
+        px, py = _prediction_pixel(wcs, slot.x_arcsec + dx, slot.y_arcsec + dy)
+        masks[index, round(py), round(px)] = True
+    night = SyntheticNight(
+        date="2020-01-03",
+        fields=(101,) * len(times),
+        quadrants=(1,) * len(times),
+        times_minutes=times,
+        predictions=predictions,
+        wcs=wcs,
+        images=images,
+        masks=masks,
+        static_positions_xy=static_positions,
+        mover_count=movers,
+    )
+    results, valid_count, censored_count = _stage2_translated_nulls(night)
+    assert len(results) == len(offsets)
+    assert results[0]["censored"] is True
+    assert results[0]["valid_completion"] is False
+    assert censored_count >= 1
+    assert valid_count < len(results)
 
 
 def test_process_tree_rss_cgroup_memory_and_fork_allocation_are_measured():
@@ -412,6 +463,9 @@ def test_process_tree_rss_cgroup_memory_and_fork_allocation_are_measured():
     assert measurement.sampled_process_tree_rss_peak_bytes > 64 * 1024**2
     assert measurement.cgroup_memory_peak_bytes > 0
     assert 0 < measurement.sample_interval_ms <= 100
+    assert "high-water mark" in measurement.rss_measurement_semantics
+    assert "memory.peak" in measurement.cgroup_peak_semantics
+    assert "cpu.stat" in measurement.cpu_measurement_semantics
     assert measurement.cpu_seconds > 0
     assert measurement.wall_seconds > 0
     assert "recursively enumerated /proc" in measurement.descendant_inclusion

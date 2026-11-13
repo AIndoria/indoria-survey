@@ -49,8 +49,8 @@ assert network_error in {{errno.ENETUNREACH, errno.EPERM, errno.EACCES, errno.EH
 plan_metrics = validate_no_links_or_escapes(Path('/run/phase06/planning'), writable=False)
 code_metrics = validate_no_links_or_escapes(Path('/run/phase06/workspace'), writable=False)
 parents = audit_phase05_parents(Path('/run/phase06/planning'), Path('/run/phase06/workspace'))
-suite = run_package0_feasibility_suite()
-assert all(suite['acceptance'].values()), suite['acceptance']
+suite = run_package0_feasibility_suite(quadrant_geometry=parents['representative_quadrant_geometry'])
+assert suite['status'] == 'HOLD', suite
 parents.pop('resolved_tracklets', None)
 payload = {{
   'schema_name': 'phase06_package0_relocated_replay',
@@ -174,9 +174,11 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
     parent_audit = audit_phase05_parents(args.planning_root, args.code_root)
-    feasibility = run_package0_feasibility_suite()
-    if not all(feasibility["acceptance"].values()):
-        raise SystemExit(f"synthetic feasibility gate failed: {feasibility['acceptance']}")
+    feasibility = run_package0_feasibility_suite(
+        quadrant_geometry=parent_audit["representative_quadrant_geometry"]
+    )
+    if feasibility["status"] != "HOLD":
+        raise SystemExit("Package 0 review disposition was not fail-closed")
     with tempfile.TemporaryDirectory(prefix="phase06-p0-physical-relocation-") as temporary:
         roots = prepare_relocated_roots(
             args.planning_root, args.code_root, Path(temporary) / "roots"
@@ -193,7 +195,7 @@ def main() -> None:
     report = {
         "schema_name": "phase06_package0_execution_report",
         "schema_version": 1,
-        "status": "package0_feasibility_complete_pending_independent_review",
+        "status": "HOLD_PACKAGE_0_FEASIBILITY",
         "parent_audit": _compact_parent_audit(parent_audit),
         "synthetic_feasibility": feasibility,
         "relocated_replay": replay,

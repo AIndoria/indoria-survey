@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import astropy.units as u
 import numpy as np
+from astropy.coordinates import SkyCoord
 
 from indoria.phase06 import APPROVAL_COMMIT, PHASE05_CODE_PARENT, PLAN_COMMIT, PLAN_SHA256
 from indoria.phase06.contracts import (
@@ -581,6 +583,48 @@ def _resolve_tracklets(
     }
 
 
+def _representative_quadrant_geometry(
+    resolved: list[ResolvedTracklet],
+) -> dict[str, Any]:
+    products = {
+        product.path: product
+        for tracklet in resolved
+        for pair in tracklet.product_pairs
+        for product in pair
+        if product.product_kind == "science"
+    }
+    shapes = sorted({tuple(product.shape_yx) for product in products.values()})
+    pixel_scales = []
+    widths = []
+    heights = []
+    for product in products.values():
+        matrix = np.asarray(product.wcs.pixel_scale_matrix, dtype=float)
+        pixel_scales.extend(np.linalg.svd(matrix, compute_uv=False) * 3600.0)
+        height, width = product.shape_yx
+        px = np.asarray([0.0, width - 1.0, width - 1.0, 0.0])
+        py = np.asarray([0.0, 0.0, height - 1.0, height - 1.0])
+        ra, dec = product.wcs.pixel_to_world_values(px, py)
+        center = SkyCoord(
+            ra=float(product.wcs.wcs.crval[0]) * u.deg,
+            dec=float(product.wcs.wcs.crval[1]) * u.deg,
+            frame="icrs",
+        )
+        corners = SkyCoord(ra=np.asarray(ra) * u.deg, dec=np.asarray(dec) * u.deg, frame="icrs")
+        east, north = center.spherical_offsets_to(corners)
+        widths.append(float(east.max().to_value(u.deg) - east.min().to_value(u.deg)))
+        heights.append(float(north.max().to_value(u.deg) - north.min().to_value(u.deg)))
+    if not products:
+        raise ProvenanceError("no retained science products support quadrant geometry summary")
+    return {
+        "source": "header-only WCS from exact retained Phase 05 science products",
+        "unique_science_products": len(products),
+        "shapes_yx": [list(shape) for shape in shapes],
+        "pixel_scale_arcsec_min_max": [float(min(pixel_scales)), float(max(pixel_scales))],
+        "footprint_width_deg_min_max": [min(widths), max(widths)],
+        "footprint_height_deg_min_max": [min(heights), max(heights)],
+    }
+
+
 def audit_phase05_parents(planning_root: Path, code_root: Path) -> dict[str, Any]:
     """Close the approved Phase 05 parent chain using metadata and headers only."""
 
@@ -777,6 +821,7 @@ def audit_phase05_parents(planning_root: Path, code_root: Path) -> dict[str, Any
             "truth-inventory and scorer commitments do not close the raw-response chain"
         )
     resolved, structural = _resolve_tracklets(code_root, freeze_a, freeze_b, handoff)
+    quadrant_geometry = _representative_quadrant_geometry(resolved)
     bundle = planning_docs["execution_bundle"]
     bundle_summary = bundle.get("dependency_summary", {})
     if (
@@ -809,6 +854,7 @@ def audit_phase05_parents(planning_root: Path, code_root: Path) -> dict[str, Any
         "status_counts": dict(status_counts),
         "raw_response_closure": raw,
         "structural_closure": structural,
+        "representative_quadrant_geometry": quadrant_geometry,
         "phase03_ibe_corpus_required_by_phase06_loader": False,
         "phase03_ibe_corpus_reason": "the narrow loader reads only committed handoff, Freeze A/B, detection metadata, and exact product headers; it does not invoke the campaign scorer or acquisition path",
         "execution_bundle_file_count": int(bundle_summary["file_count"]),
