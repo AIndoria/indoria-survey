@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from datetime import date as calendar_date
+from enum import StrEnum
+from typing import Any
+
+from indoria.phase06.contracts import ProvenanceError, SchemaError, canonical_sha256
+
+LATTICE_STEP_ARCSEC = 30.0
+LATTICE_INDEX_MIN = -120
+LATTICE_INDEX_MAX = 120
+NULL_MODE_TAG = "phase06-stage1-time-null-v1"
+
+
+class NullMode(StrEnum):
+    TRANSLATED = "translated"
+    TIME_PERMUTATION = "time_permutation"
+    STOP = "stop"
+
+
+@dataclass(frozen=True, order=True)
+class Rect:
+    """Axis-aligned tangent-plane rectangle in degrees."""
+
+    x_min_deg: float
+    x_max_deg: float
+    y_min_deg: float
+    y_max_deg: float
+
+    def __post_init__(self) -> None:
+        vals = (self.x_min_deg, self.x_max_deg, self.y_min_deg, self.y_max_deg)
+        if not all(math.isfinite(float(value)) for value in vals):
+            raise SchemaError("geometry rectangle contains non-finite bounds")
+        if self.x_min_deg >= self.x_max_deg or self.y_min_deg >= self.y_max_deg:
+            raise SchemaError("geometry rectangle has non-positive area")
+
+    @property
+    def area_deg2(self) -> float:
+        return (self.x_max_deg - self.x_min_deg) * (self.y_max_deg - self.y_min_deg)
+
+    @property
+    def width_deg(self) -> float:
+        return self.x_max_deg - self.x_min_deg
+
+    @property
+    def height_deg(self) -> float:
+        return self.y_max_deg - self.y_min_deg
+
+    def translated(self, dx_deg: float, dy_deg: float) -> Rect:
+        return Rect(
+            self.x_min_deg + dx_deg,
+            self.x_max_deg + dx_deg,
+            self.y_min_deg + dy_deg,
+            self.y_max_deg + dy_deg,
+        )
+
+    def intersection(self, other: Rect) -> Rect | None:
+        x0, x1 = max(self.x_min_deg, other.x_min_deg), min(self.x_max_deg, other.x_max_deg)
+        y0, y1 = max(self.y_min_deg, other.y_min_deg), min(self.y_max_deg, other.y_max_deg)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        return Rect(x0, x1, y0, y1)
+
+    def overlaps(self, other: Rect) -> bool:
+        return self.intersection(other) is not None
+
+    def contains(self, other: Rect, *, tolerance_deg: float = 1e-12) -> bool:
+        return (
+            self.x_min_deg <= other.x_min_deg + tolerance_deg
+            and self.x_max_deg >= other.x_max_deg - tolerance_deg
+            and self.y_min_deg <= other.y_min_deg + tolerance_deg
+            and self.y_max_deg >= other.y_max_deg - tolerance_deg
+        )
+
+    def as_json(self) -> list[float]:
+        return [self.x_min_deg, self.x_max_deg, self.y_min_deg, self.y_max_deg]
+
+
+@dataclass(frozen=True)
+class SlotPrediction:
+    slot_id: str
+    utc_minutes: float
+    x_arcsec: float
+    y_arcsec: float
+    sigma_arcsec: float
+    trail_x_arcsec: float = 0.0
+    trail_y_arcsec: float = 0.0
+    search_support: Rect | None = None
+
+    def __post_init__(self) -> None:
+        values = (
+            self.utc_minutes,
+            self.x_arcsec,
+            self.y_arcsec,
+            self.sigma_arcsec,
+            self.trail_x_arcsec,
+            self.trail_y_arcsec,
+        )
+        if (
+            not isinstance(self.slot_id, str)
+            or not self.slot_id
+            or any(isinstance(value, bool) for value in values)
+            or not all(
+                isinstance(value, (int, float)) and math.isfinite(float(value)) for value in values
+            )
+        ):
+            raise SchemaError("prediction bundle is incomplete or non-finite")
+        if self.sigma_arcsec <= 0:
+            raise SchemaError("prediction uncertainty must be positive")
+
+    def canonical(self) -> list[Any]:
+        return [
+            self.slot_id,
+            round(self.utc_minutes, 9),
+            round(self.x_arcsec, 9),
+            round(self.y_arcsec, 9),
+            round(self.sigma_arcsec, 9),
+            round(self.trail_x_arcsec, 9),
+            round(self.trail_y_arcsec, 9),
+        ]
+
+
+@dataclass(frozen=True)
+class TimePermutationTrial:
+    trial_id: str
+    mappings: dict[str, tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class NullModeDecision:
+    mode: NullMode
+    translated_offsets_arcsec: tuple[tuple[float, float], ...]
+    permutation_trials: tuple[TimePermutationTrial, ...]
+    decision_sha256: str
+    translated_feasible_count: int
+    valid_permutation_count: int
+    stop_reason: str | None
+
+
+def lattice_offsets() -> tuple[tuple[int, int], ...]:
+    """Integer index lattice: each index is a 30-arcsec step; full span is 2 degrees."""
+
+    return tuple(
+        (x_index, y_index)
+        for x_index in range(LATTICE_INDEX_MIN, LATTICE_INDEX_MAX + 1)
+        for y_index in range(LATTICE_INDEX_MIN, LATTICE_INDEX_MAX + 1)
+    )
+
+
+def translated_feasible_offsets(
+    target_corridor: Rect,
+    supports_by_exposure: dict[str, Rect],
+    *,
+    already_used_arcsec: tuple[tuple[float, float], ...] = (),
+    minimum_separation_arcsec: float = 0.0,
+    retain: int = 20,
+) -> tuple[tuple[float, float], ...]:
+    placements, _ = _enumerate_translated_offsets(
+        target_corridor,
+        supports_by_exposure,
+        already_used_arcsec=already_used_arcsec,
+        minimum_separation_arcsec=minimum_separation_arcsec,
+        retain=retain,
+    )
+    return placements
+
+
+def _enumerate_translated_offsets(
+    target_corridor: Rect,
+    supports_by_exposure: dict[str, Rect],
+    *,
+    already_used_arcsec: tuple[tuple[float, float], ...] = (),
+    minimum_separation_arcsec: float = 0.0,
+    retain: int = 20,
+) -> tuple[tuple[tuple[float, float], ...], int]:
+    if (
+        not isinstance(target_corridor, Rect)
+        or not supports_by_exposure
+        or not isinstance(supports_by_exposure, dict)
+        or any(not isinstance(value, Rect) for value in supports_by_exposure.values())
+        or type(retain) is not int
+        or retain <= 0
+    ):
+        raise SchemaError("translated-control geometry requires support and a positive cap")
+    if (
+        isinstance(minimum_separation_arcsec, bool)
+        or not isinstance(minimum_separation_arcsec, (int, float))
+        or not math.isfinite(float(minimum_separation_arcsec))
+        or minimum_separation_arcsec < 0
+    ):
+        raise SchemaError("translated-control cap/separation is malformed")
+    if (LATTICE_INDEX_MIN, LATTICE_INDEX_MAX, LATTICE_STEP_ARCSEC) != (-120, 120, 30.0):
+        raise ProvenanceError("approved translated lattice definition changed")
+    feasible = []
+    for ix, iy in lattice_offsets():
+        dx = ix * LATTICE_STEP_ARCSEC
+        dy = iy * LATTICE_STEP_ARCSEC
+        if ix == 0 and iy == 0:
+            continue
+        shifted = target_corridor.translated(dx / 3600.0, dy / 3600.0)
+        if target_corridor.overlaps(shifted):
+            continue
+        if any(
+            math.hypot(dx - old_x, dy - old_y) < minimum_separation_arcsec
+            for old_x, old_y in already_used_arcsec
+        ):
+            continue
+        if not all(support.contains(shifted) for support in supports_by_exposure.values()):
+            continue
+        feasible.append((dx, dy))
+    feasible.sort(key=lambda item: (item[0] ** 2 + item[1] ** 2, item[0], item[1]))
+    return tuple(feasible[:retain]), len(feasible)
+
+
+def _permutation_is_effective(
+    slots: tuple[SlotPrediction, ...], permutation: tuple[int, ...], psf_fwhm_arcsec: float
+) -> bool:
+    effective_positions: list[tuple[float, float]] = []
+    for destination, source in enumerate(permutation):
+        if destination == source:
+            continue
+        nominal = slots[destination]
+        reassigned = slots[source]
+        displacement = math.hypot(
+            nominal.x_arcsec - reassigned.x_arcsec,
+            nominal.y_arcsec - reassigned.y_arcsec,
+        )
+        if (
+            displacement > max(2.0, psf_fwhm_arcsec)
+            and displacement > 3.0 * reassigned.sigma_arcsec
+        ):
+            effective_positions.append((nominal.utc_minutes, displacement))
+    return any(
+        abs(left_time - right_time) >= 15.0
+        for (left_time, _), (right_time, _) in itertools.combinations(effective_positions, 2)
+    )
+
+
+def _permutation_supported(slots: tuple[SlotPrediction, ...], permutation: tuple[int, ...]) -> bool:
+    for destination, source in enumerate(permutation):
+        support = slots[destination].search_support
+        reassigned = slots[source]
+        if support is None:
+            return False
+        margin = 3.0 * reassigned.sigma_arcsec / 3600.0
+        corridor = Rect(
+            (reassigned.x_arcsec / 3600.0) - margin,
+            (reassigned.x_arcsec / 3600.0) + margin,
+            (reassigned.y_arcsec / 3600.0) - margin,
+            (reassigned.y_arcsec / 3600.0) + margin,
+        )
+        if not support.contains(corridor):
+            return False
+    return True
+
+
+def build_time_permutation_trials(
+    slots_by_date: dict[str, tuple[SlotPrediction, ...]],
+    *,
+    queue_digest: str,
+    psf_fwhm_arcsec: float,
+    retain: int = 20,
+) -> tuple[TimePermutationTrial, ...]:
+    if len(queue_digest) != 64 or any(char not in "0123456789abcdef" for char in queue_digest):
+        raise SchemaError("sealed queue digest is malformed")
+    if not math.isfinite(psf_fwhm_arcsec) or psf_fwhm_arcsec <= 0:
+        raise SchemaError("effective PSF width must be finite and positive")
+    if not slots_by_date or retain < 1:
+        raise SchemaError("time-permutation roster is empty")
+    dates = tuple(sorted(slots_by_date))
+    for date_key in dates:
+        if not isinstance(date_key, str):
+            raise SchemaError("time-permutation date keys must be ISO UTC calendar dates")
+        try:
+            calendar_date.fromisoformat(date_key)
+        except ValueError as error:
+            raise SchemaError("time-permutation date key is malformed") from error
+    per_date_perms: list[list[tuple[int, ...]]] = []
+    for date in dates:
+        slots = slots_by_date[date]
+        if not isinstance(slots, tuple) or len(slots) < 3 or len(slots) > 6:
+            raise SchemaError("each UTC date must provide three to six sealed shutter slots")
+        if len({slot.slot_id for slot in slots}) != len(slots):
+            raise ProvenanceError("a date repeats a shutter identity")
+        times = [slot.utc_minutes for slot in slots]
+        if any(right <= left for left, right in itertools.pairwise(times)):
+            raise ProvenanceError("sealed shutter slots are not in strictly increasing UTC order")
+        if any(slot.search_support is None for slot in slots):
+            raise ProvenanceError("time permutation lacks frozen qualified-support geometry")
+        values = [tuple(item) for item in itertools.permutations(range(len(slots)))]
+        valid = [
+            permutation
+            for permutation in values
+            if all(destination != source for destination, source in enumerate(permutation))
+            and _permutation_supported(slots, permutation)
+            and _permutation_is_effective(slots, permutation, psf_fwhm_arcsec)
+        ]
+        per_date_perms.append(valid)
+
+    ranked: list[tuple[str, dict[str, tuple[int, ...]], tuple[Any, ...]]] = []
+    seen_result_bundles: set[str] = set()
+    for combined in itertools.product(*per_date_perms):
+        mappings = {
+            date: tuple(permutation) for date, permutation in zip(dates, combined, strict=True)
+        }
+        result_bundle = {
+            date: [slots_by_date[date][index].canonical() for index in mappings[date]]
+            for date in dates
+        }
+        dedupe = canonical_sha256(result_bundle)
+        if dedupe in seen_result_bundles:
+            continue
+        seen_result_bundles.add(dedupe)
+        compact = json.dumps(
+            [queue_digest, NULL_MODE_TAG, {date: list(mappings[date]) for date in dates}],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        ranked.append((hashlib.sha256(compact).hexdigest(), mappings, tuple(combined)))
+    ranked.sort(key=lambda item: (item[0], item[2]))
+    return tuple(
+        TimePermutationTrial(trial_id=digest, mappings=mappings)
+        for digest, mappings, _ in ranked[:retain]
+    )
+
+
+def select_stage1_null_mode(
+    *,
+    target_corridor: Rect,
+    support_by_exposure: dict[str, Rect],
+    slots_by_date: dict[str, tuple[SlotPrediction, ...]],
+    queue_digest: str,
+    psf_fwhm_arcsec: float,
+    already_used_arcsec: tuple[tuple[float, float], ...] = (),
+    minimum_separation_arcsec: float = 0.0,
+) -> NullModeDecision:
+    translated, translated_count = _enumerate_translated_offsets(
+        target_corridor,
+        support_by_exposure,
+        already_used_arcsec=already_used_arcsec,
+        minimum_separation_arcsec=minimum_separation_arcsec,
+        retain=20,
+    )
+    permutation_trials = ()
+    stop_reason = None
+    if translated_count >= 10:
+        mode = NullMode.TRANSLATED
+    else:
+        permutation_trials = build_time_permutation_trials(
+            slots_by_date,
+            queue_digest=queue_digest,
+            psf_fwhm_arcsec=psf_fwhm_arcsec,
+            retain=20,
+        )
+        if len(permutation_trials) >= 10:
+            mode = NullMode.TIME_PERMUTATION
+        else:
+            mode = NullMode.STOP
+            stop_reason = "fewer_than_ten_valid_translated_and_time_permutation_trials"
+    payload = {
+        "mode": mode.value,
+        "target_corridor": target_corridor.as_json(),
+        "support_by_exposure": {
+            key: value.as_json() for key, value in sorted(support_by_exposure.items())
+        },
+        "translated_offsets_arcsec": [list(value) for value in translated],
+        "permutation_trial_ids": [trial.trial_id for trial in permutation_trials],
+        "translated_feasible_count": translated_count,
+        "valid_permutation_count": len(permutation_trials),
+        "stop_reason": stop_reason,
+    }
+    return NullModeDecision(
+        mode=mode,
+        translated_offsets_arcsec=translated,
+        permutation_trials=permutation_trials,
+        decision_sha256=canonical_sha256(payload),
+        translated_feasible_count=translated_count,
+        valid_permutation_count=len(permutation_trials),
+        stop_reason=stop_reason,
+    )
+
+
+@dataclass(frozen=True)
+class FootprintAlternative:
+    shutter_id: str
+    product_id: str
+    utc_midpoint_minutes: float
+    field_id: int
+    quadrant: int
+    footprint: Rect
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.shutter_id, str)
+            or not self.shutter_id
+            or not isinstance(self.product_id, str)
+            or not self.product_id
+            or type(self.field_id) is not int
+            or self.field_id <= 0
+            or type(self.quadrant) is not int
+            or not 1 <= self.quadrant <= 4
+            or isinstance(self.utc_midpoint_minutes, bool)
+            or not isinstance(self.utc_midpoint_minutes, (int, float))
+            or not math.isfinite(float(self.utc_midpoint_minutes))
+            or not isinstance(self.footprint, Rect)
+        ):
+            raise SchemaError("product footprint alternative is malformed")
+
+
+def find_joint_four_shutter_core(
+    alternatives: tuple[FootprintAlternative, ...], corridor: Rect
+) -> tuple[FootprintAlternative, ...] | None:
+    """Return one deterministic four-shutter core with positive common area."""
+
+    if len(alternatives) > 24:
+        raise SchemaError("joint product alternatives exceed the Phase 06 per-date cap")
+    by_shutter: dict[str, list[FootprintAlternative]] = {}
+    product_ids: set[str] = set()
+    for item in alternatives:
+        if not item.shutter_id or not item.product_id or not 1 <= item.quadrant <= 4:
+            raise SchemaError("joint product alternative is malformed")
+        if item.product_id in product_ids:
+            raise ProvenanceError("joint product roster repeats a product identity")
+        product_ids.add(item.product_id)
+        by_shutter.setdefault(item.shutter_id, []).append(item)
+    shutters = sorted(by_shutter)
+    if len(shutters) < 4:
+        return None
+    passing = []
+    for chosen_shutters in itertools.combinations(shutters, 4):
+        for chosen in itertools.product(*(by_shutter[shutter] for shutter in chosen_shutters)):
+            common = corridor
+            for item in chosen:
+                common = common.intersection(item.footprint)
+                if common is None:
+                    break
+            if common is None or common.area_deg2 <= 0:
+                continue
+            span = max(item.utc_midpoint_minutes for item in chosen) - min(
+                item.utc_midpoint_minutes for item in chosen
+            )
+            if span < 15.0 or len({item.quadrant for item in chosen}) != 4:
+                continue
+            key = (
+                -common.area_deg2,
+                -span,
+                tuple((item.utc_midpoint_minutes, item.product_id) for item in chosen),
+            )
+            passing.append((key, tuple(chosen)))
+    if not passing:
+        return None
+    passing.sort(key=lambda row: row[0])
+    return passing[0][1]
+
+
+def choose_stage2_date(
+    *,
+    original_midpoint_utc: datetime,
+    stage1_midpoint_utc: datetime,
+    candidates: tuple[datetime, ...],
+) -> datetime | None:
+    """Pick the first eligible opposite-side date under the sealed chronology rule."""
+
+    if original_midpoint_utc.tzinfo is None or stage1_midpoint_utc.tzinfo is None:
+        raise SchemaError("stage date selection requires timezone-aware UTC values")
+    original = original_midpoint_utc.astimezone(UTC)
+    stage1 = stage1_midpoint_utc.astimezone(UTC)
+    stage1_side = 1 if stage1 >= original else -1
+    eligible = [
+        value.astimezone(UTC)
+        for value in candidates
+        if value.tzinfo is not None
+        and value.astimezone(UTC).date() not in {original.date(), stage1.date()}
+    ]
+    opposite = [value for value in eligible if (1 if value >= original else -1) == -stage1_side]
+    if not opposite:
+        return None
+    opposite.sort(key=lambda value: (-abs((value - original).total_seconds()), value.date()))
+    return opposite[0]
