@@ -335,8 +335,14 @@ def build_time_permutation_trials(
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
-        ranked.append((hashlib.sha256(compact).hexdigest(), mappings, tuple(combined)))
-    ranked.sort(key=lambda item: (item[0], item[2]))
+        digest = hashlib.sha256(compact).hexdigest()
+        row = (digest, mappings, tuple(combined))
+        if len(ranked) < retain:
+            ranked.append(row)
+            ranked.sort(key=lambda item: (item[0], item[2]))
+        elif (digest, tuple(combined)) < (ranked[-1][0], ranked[-1][2]):
+            ranked[-1] = row
+            ranked.sort(key=lambda item: (item[0], item[2]))
     return tuple(
         TimePermutationTrial(trial_id=digest, mappings=mappings)
         for digest, mappings, _ in ranked[:retain]
@@ -470,6 +476,185 @@ def find_joint_four_shutter_core(
         return None
     passing.sort(key=lambda row: row[0])
     return passing[0][1]
+
+
+@dataclass(frozen=True)
+class JointProductSelection:
+    """Deterministic metadata-only Stage-I/II product selection result."""
+
+    products: tuple[FootprintAlternative, ...]
+    supported_by_shutter: dict[str, Rect]
+    supported_area_by_shutter_deg2: dict[str, float]
+    core_count: int
+    ranked_core_ids: tuple[tuple[str, ...], ...]
+    expanded_sets: tuple[tuple[str, ...], ...]
+    candidate_pairs_considered: int
+
+
+def select_joint_product_set(
+    alternatives: tuple[FootprintAlternative, ...],
+    corridor_by_shutter: dict[str, Rect],
+    *,
+    reference_midpoint_minutes: float,
+    edge_erosion_arcsec: float = 30.0,
+    first_pair_cap: int = 24,
+    retained_core_cap: int = 8,
+    extra_shutters: int = 2,
+) -> JointProductSelection | None:
+    """Apply the approved joint common-support ranking before acquisition.
+
+    Each shutter contributes at most one quadrant/product.  A searched shutter
+    is supported where its eroded footprint and corridor overlap at least three
+    other selected shutter footprints.  Product alternatives are first ordered
+    by midpoint then canonical product identity and capped before core search.
+    """
+
+    if (
+        not alternatives
+        or type(first_pair_cap) is not int
+        or first_pair_cap <= 0
+        or type(retained_core_cap) is not int
+        or retained_core_cap <= 0
+        or type(extra_shutters) is not int
+        or not 0 <= extra_shutters <= 2
+        or isinstance(edge_erosion_arcsec, bool)
+        or not isinstance(edge_erosion_arcsec, (int, float))
+        or not math.isfinite(float(edge_erosion_arcsec))
+        or edge_erosion_arcsec < 0
+    ):
+        raise SchemaError("joint product selection contract is malformed")
+    by_shutter: dict[str, list[FootprintAlternative]] = {}
+    product_ids: set[str] = set()
+    for item in alternatives:
+        if item.product_id in product_ids:
+            raise ProvenanceError("joint product alternatives repeat a product identity")
+        product_ids.add(item.product_id)
+        if item.shutter_id not in corridor_by_shutter:
+            raise SchemaError("every shutter requires a presealed prediction corridor")
+        by_shutter.setdefault(item.shutter_id, []).append(item)
+    if not math.isfinite(reference_midpoint_minutes):
+        raise SchemaError("joint product reference midpoint is malformed")
+    ordered = sorted(
+        alternatives,
+        key=lambda item: (
+            abs(item.utc_midpoint_minutes - reference_midpoint_minutes),
+            item.utc_midpoint_minutes,
+            item.product_id,
+        ),
+    )[:first_pair_cap]
+    by_shutter = {}
+    for item in ordered:
+        by_shutter.setdefault(item.shutter_id, []).append(item)
+    shutters = tuple(sorted(by_shutter))
+    if len(shutters) < 4:
+        return None
+    erosion_deg = float(edge_erosion_arcsec) / 3600.0
+
+    def eroded(rect: Rect) -> Rect | None:
+        x0, x1 = rect.x_min_deg + erosion_deg, rect.x_max_deg - erosion_deg
+        y0, y1 = rect.y_min_deg + erosion_deg, rect.y_max_deg - erosion_deg
+        return Rect(x0, x1, y0, y1) if x0 < x1 and y0 < y1 else None
+
+    def score_set(
+        chosen: tuple[FootprintAlternative, ...],
+    ) -> tuple[tuple[Any, ...], dict[str, Rect], dict[str, float]] | None:
+        support: dict[str, Rect] = {}
+        areas: dict[str, float] = {}
+        for item in chosen:
+            own = eroded(item.footprint)
+            if own is None:
+                continue
+            search_corridor = corridor_by_shutter[item.shutter_id]
+            best: Rect | None = None
+            others = [other for other in chosen if other.shutter_id != item.shutter_id]
+            if len(others) < 3:
+                continue
+            for peers in itertools.combinations(others, 3):
+                common: Rect | None = own.intersection(search_corridor)
+                for peer in peers:
+                    peer_footprint = eroded(peer.footprint)
+                    if common is None or peer_footprint is None:
+                        common = None
+                        break
+                    common = common.intersection(peer_footprint)
+                if common is not None and (best is None or common.area_deg2 > best.area_deg2):
+                    best = common
+            if best is not None and best.area_deg2 > 0:
+                support[item.shutter_id] = best
+                areas[item.shutter_id] = best.area_deg2
+        searched = len(support)
+        supported_times = [
+            item.utc_midpoint_minutes for item in chosen if item.shutter_id in support
+        ]
+        if searched < 2 or max(supported_times) - min(supported_times) < 15.0:
+            return None
+        times = [item.utc_midpoint_minutes for item in chosen]
+        span = max(times) - min(times)
+        if span < 15.0:
+            return None
+        ordered_tuple = tuple((item.utc_midpoint_minutes, item.product_id) for item in chosen)
+        rank = (-searched, -sum(areas.values()), -span, ordered_tuple)
+        return rank, support, areas
+
+    cores: list[tuple[tuple[Any, ...], tuple[FootprintAlternative, ...]]] = []
+    core_count = 0
+    for chosen_shutters in itertools.combinations(shutters, 4):
+        for chosen in itertools.product(*(by_shutter[shutter] for shutter in chosen_shutters)):
+            core_count += 1
+            evaluated = score_set(tuple(chosen))
+            if evaluated is not None:
+                cores.append((evaluated[0], tuple(chosen)))
+    if not cores:
+        return None
+    cores.sort(key=lambda row: row[0])
+    retained = cores[:retained_core_cap]
+    best_complete: (
+        tuple[tuple[Any, ...], tuple[FootprintAlternative, ...], dict[str, Rect], dict[str, float]]
+        | None
+    ) = None
+    expanded_ids: list[tuple[str, ...]] = []
+    for _, core in retained:
+        current = core
+        current_eval = score_set(current)
+        assert current_eval is not None
+        for _ in range(extra_shutters):
+            used = {item.shutter_id for item in current}
+            candidates: list[
+                tuple[
+                    tuple[Any, ...],
+                    tuple[FootprintAlternative, ...],
+                    dict[str, Rect],
+                    dict[str, float],
+                ]
+            ] = []
+            for shutter in shutters:
+                if shutter in used:
+                    continue
+                for item in by_shutter[shutter]:
+                    candidate = tuple(
+                        sorted((*current, item), key=lambda value: value.utc_midpoint_minutes)
+                    )
+                    evaluated = score_set(candidate)
+                    if evaluated is not None:
+                        candidates.append((evaluated[0], candidate, evaluated[1], evaluated[2]))
+            if not candidates:
+                break
+            candidates.sort(key=lambda row: row[0])
+            _, current, support, areas = candidates[0]
+            current_eval = (candidates[0][0], support, areas)
+        expanded_ids.append(tuple(item.product_id for item in current))
+        if best_complete is None or current_eval[0] < best_complete[0]:
+            best_complete = (current_eval[0], current, current_eval[1], current_eval[2])
+    assert best_complete is not None
+    return JointProductSelection(
+        products=best_complete[1],
+        supported_by_shutter=best_complete[2],
+        supported_area_by_shutter_deg2=best_complete[3],
+        core_count=core_count,
+        ranked_core_ids=tuple(tuple(item.product_id for item in row[1]) for row in retained),
+        expanded_sets=tuple(expanded_ids),
+        candidate_pairs_considered=len(ordered),
+    )
 
 
 def choose_stage2_date(

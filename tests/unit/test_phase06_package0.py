@@ -26,6 +26,7 @@ from indoria.phase06.contracts import (
     verify_record_digest,
 )
 from indoria.phase06.feasibility import (
+    SearchResult,
     SyntheticNight,
     _make_images,
     _prediction_corridor,
@@ -35,6 +36,7 @@ from indoria.phase06.feasibility import (
     _synthetic_wcs,
     _wcs_footprint,
     run_package0_feasibility_suite,
+    select_first_qualifying_stage1_night,
 )
 from indoria.phase06.geometry import (
     FootprintAlternative,
@@ -44,6 +46,7 @@ from indoria.phase06.geometry import (
     build_time_permutation_trials,
     find_joint_four_shutter_core,
     lattice_offsets,
+    select_joint_product_set,
     select_stage1_null_mode,
     translated_feasible_offsets,
 )
@@ -297,6 +300,69 @@ def test_joint_footprint_core_rejects_duplicate_products_and_requires_quadrants(
         find_joint_four_shutter_core(duplicate, Rect(-1, 1, -1, 1))
 
 
+def test_joint_product_selector_applies_pair_cap_common_support_and_expansion():
+    alternatives = []
+    corridors = {}
+    for shutter in range(6):
+        shutter_id = f"s{shutter}"
+        corridors[shutter_id] = Rect(-1.0, 1.0, -1.0, 1.0)
+        for quadrant, (dx, dy) in enumerate(
+            ((-0.14, -0.08), (0.12, -0.05), (-0.08, 0.13), (0.14, 0.1)), start=1
+        ):
+            alternatives.append(
+                FootprintAlternative(
+                    shutter_id,
+                    f"p{shutter:02d}-q{quadrant}",
+                    shutter * 15.0,
+                    100 + shutter + (quadrant % 2),
+                    quadrant,
+                    Rect(dx - 0.45, dx + 0.45, dy - 0.45, dy + 0.45),
+                )
+            )
+    alternatives.extend(
+        [
+            FootprintAlternative("s0", "late-s0", 500.0, 300, 1, Rect(-0.4, 0.4, -0.4, 0.4)),
+            FootprintAlternative("s1", "late-s1", 501.0, 301, 2, Rect(-0.4, 0.4, -0.4, 0.4)),
+        ]
+    )
+    selected = select_joint_product_set(
+        tuple(alternatives),
+        corridors,
+        reference_midpoint_minutes=37.5,
+        first_pair_cap=24,
+        retained_core_cap=8,
+        extra_shutters=2,
+    )
+    assert selected is not None
+    assert selected.core_count > 0
+    assert len(selected.ranked_core_ids) == 8
+    assert len(selected.products) == 6
+    assert len({item.shutter_id for item in selected.products}) == 6
+    assert len(selected.supported_by_shutter) == 6
+    assert selected.core_count <= 10_626
+    assert selected.candidate_pairs_considered == 24
+    assert all(not item.product_id.startswith("late-") for item in selected.products)
+    no_support = tuple(
+        FootprintAlternative(
+            f"x{index}",
+            f"x-product-{index}",
+            index * 15.0,
+            200 + index,
+            (index % 4) + 1,
+            Rect(index * 2.0, index * 2.0 + 0.8, 0.0, 0.8),
+        )
+        for index in range(6)
+    )
+    assert (
+        select_joint_product_set(
+            no_support,
+            {f"x{index}": Rect(-1.0, 1.0, -1.0, 1.0) for index in range(6)},
+            reference_midpoint_minutes=0.0,
+        )
+        is None
+    )
+
+
 def test_horizons_raw_response_contract_and_retry_failure_states():
     body = _horizons_body()
     result = validate_horizons_response(body, _response_evidence(body), _contract())
@@ -374,33 +440,117 @@ def test_stage_ledger_verifies_chronology_and_denies_early_heldback_open():
         )
 
 
-def test_incomplete_phase06_feasibility_fails_closed_with_review_hold():
-    suite = run_package0_feasibility_suite()
-    assert suite["status"] == "HOLD"
-    assert suite["full_approved_gate_demonstrated"] is False
-    assert suite["review_disposition"] == "HOLD_PACKAGE_0_FEASIBILITY"
-    fixtures = suite["fixture_variants"]
-    wide = fixtures["two_degree_corridor"]
-    assert wide["status"] == "blocked_before_acquisition"
-    assert wide["product_acquisitions"] == 0
-    assert wide["reference_queries"] == 0
-    assert wide["declared_corridor"] != wide["actual_image_support"]
-    assert fixtures["geometry_common_support_failure"]["product_acquisitions"] == 0
-    assert fixtures["geometry_common_support_failure"]["reference_queries"] == 0
-    assert fixtures["geometry_common_support_failure"]["status"] == "blocked_before_acquisition"
-    assert fixtures["geometry_common_support_failure"][
-        "representative_quadrant_width_deg"
-    ] == pytest.approx(0.897)
-    assert fixtures["geometry_common_support_failure"][
-        "representative_quadrant_height_deg"
-    ] == pytest.approx(0.899)
-    assert fixtures["premature_heldback_access"]["status"] == "heldback_denied_by_ledger"
-    assert fixtures["translated_control_geometry_probe"]["status"] == "geometry_only_not_end_to_end"
-    assert (
-        len(fixtures["translated_control_geometry_probe"]["selected_pairwise_disjoint_placements"])
-        >= 10
+def test_stage1_all_night_order_keeps_every_link_and_stops_at_k_overflow():
+    def result(link_count: int) -> SearchResult:
+        links = tuple(
+            {
+                "hypothesis_id": f"hypothesis-{index}",
+                "member_shutter_ids": [f"s{index}-a", f"s{index}-b"],
+                "member_frames": [0, 2],
+            }
+            for index in range(link_count)
+        )
+        return SearchResult(
+            complete=True,
+            links=links,
+            peaks_per_exposure=((),),
+            templates_attempted=8,
+            maxima_per_exposure=(0,),
+            hypotheses_evaluated=0,
+            overflow_exposures=(),
+            censored_exposures=(),
+            static_raw_snr=0.0,
+            static_difference_snr=0.0,
+        )
+
+    original_mid = datetime(2020, 1, 10, 12, tzinfo=UTC)
+    selected = select_first_qualifying_stage1_night(
+        {"2020-01-09": result(3), "2020-01-11": result(1)},
+        {
+            "2020-01-09": original_mid - timedelta(days=1),
+            "2020-01-11": original_mid + timedelta(days=1),
+        },
+        original_midpoint_utc=original_mid,
     )
-    assert len(suite["not_demonstrated"]) >= 8
+    assert selected["qualifying_dates"] == ["2020-01-09", "2020-01-11"]
+    assert selected["selected_date"] == "2020-01-09"
+    assert len(selected["links"]) == 3
+    assert selected["status"] == "ambiguous_overflow"
+
+
+def test_full_phase06_sequential_feasibility_passes_without_candidate_access():
+    suite = run_package0_feasibility_suite()
+    assert suite["status"] == "PASS"
+    assert suite["full_approved_gate_demonstrated"] is True
+    assert suite["review_disposition"] == "PASS_PACKAGE_0_FEASIBILITY"
+    assert suite["offline"] is True
+    assert suite["network_requests"] == 0
+    assert suite["candidate_data_access"] is False
+    assert suite["not_demonstrated"] == []
+    geometry = suite["detector_geometry"]
+    assert geometry["shape_yx"] == [3072, 3080]
+    assert geometry["native_scale_arcsec_pixel"] == pytest.approx(1.0124)
+    assert 0.882 <= geometry["tangent_footprint_width_deg"] <= 0.912
+    assert 0.884 <= geometry["tangent_footprint_height_deg"] <= 0.915
+    assert geometry["local_pixel_backed_cutout_shape"] == [512, 512]
+    assert geometry["products_have_independent_wcs_masks_times_fields_quadrants"] is True
+    assert all(value > 1 for value in geometry["distinct_footprint_count_by_date"].values())
+    positive = suite["positive"]
+    assert positive["original_measured_member_count"] == 4
+    assert positive["original_nonmember_diagnostic_measurement_count"] == 2
+    assert positive["stage1_candidate_dates"] == ["2020-01-09", "2020-01-11"]
+    assert positive["first_qualifying_date"] == "2020-01-09"
+    assert positive["all_night_link_counts"] == {
+        "2020-01-09": 1,
+        "2020-01-11": 1,
+    }
+    assert positive["stage1_selected_k_count"] == 1
+    assert positive["stage1_null_mode"] == "time_permutation"
+    assert positive["translated_control_count"] < 10
+    assert positive["valid_time_permutation_trials"] >= 10
+    assert positive["comparable_null_links"] == 0
+    assert positive["stage2_prediction_fit_from_measured_original_and_stage1"] is True
+    assert positive["stage2_prediction_sealed_before_products"] is True
+    assert positive["stage2_search_links"] == 1
+    assert positive["stage2_controls_valid"] >= 10
+    assert positive["stage2_control_false_links"] == 0
+    assert positive["stage2_unique_common_link"] is True
+    assert positive["strengthened_eligibility"] is True
+    assert positive["full_stage_ledger_events"] == len(EVENT_ORDER)
+    for selection in positive["joint_product_selection"].values():
+        assert selection["candidate_pairs_considered"] == 24
+        assert selection["core_count"] <= 10_626
+        assert selection["retained_best_eight"] == 8
+        assert selection["expanded_sets"] == 8
+        assert selection["supported_shutters"] >= 4
+        assert len(selection["fields"]) > 1
+        assert len(selection["quadrants"]) > 1
+    gaia = positive["gaia_calibration"]
+    assert gaia["all_passed"] is True
+    assert gaia["fit_counts"] == [32]
+    assert gaia["holdout_counts"] == [16]
+    assert gaia["all_full_rank"] is True
+    assert gaia["all_fit_hulls_contain_evaluation"] is True
+    assert gaia["all_holdout_hulls_contain_evaluation"] is True
+    assert gaia["minimum_fit_count_by_quadrant"] >= 3
+    assert gaia["minimum_holdout_count_by_quadrant"] >= 2
+    negative = suite["negative_variants"]
+    assert negative["translated_control_end_to_end"]["passes"] is True
+    assert negative["translated_control_end_to_end"]["control_mask_hole_censored"] is True
+    assert negative["fewer_than_ten_both_modes"]["strengthened_withheld"] is True
+    assert (
+        negative["no_common_support_fails_before_acquisition"]["status"]
+        == "failed_before_acquisition"
+    )
+    assert negative["static_contaminant"]["passes"] is True
+    assert negative["k_overflow"]["passes"] is True
+    assert negative["k_overflow"]["selected_first_qualifying_date"] == "2020-01-09"
+    assert negative["k_overflow"]["stage2_opened"] is False
+    assert negative["reference_starvation"]["passes"] is True
+    assert negative["heldback_decoy"]["passes"] is True
+    assert negative["maxima_overflow"]["passes"] is True
+    assert negative["premature_heldback_access"]["denied"] is True
+    assert negative["mask_hole"]["censored_exposure_count"] >= 1
 
 
 def test_stage2_translated_trials_use_actual_wcs_and_mask_support_without_replacement():
