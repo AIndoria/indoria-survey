@@ -313,7 +313,9 @@ def run_bounded_process_tree(
         cpu_measurement_semantics="largest observed cumulative cgroup-v2 cpu.stat usage_usec value; final read included when the scope remains present",
         cgroup_cpu_max=cpu_max,
         network_policy=(
-            "systemd IPAddressDeny=any plus caller-enforced bwrap isolated network namespace"
+            "systemd IPAddressDeny=any plus bwrap --unshare-net in command"
+            if command[0] == "bwrap" and "--unshare-net" in command
+            else "systemd IPAddressDeny=any only; local-socket isolation not established by helper"
         ),
         wall_seconds=wall,
         cpu_seconds=cpu_seconds,
