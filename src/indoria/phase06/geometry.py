@@ -197,8 +197,7 @@ def _enumerate_translated_offsets(
         raise SchemaError("translated-control cap/separation is malformed")
     if (LATTICE_INDEX_MIN, LATTICE_INDEX_MAX, LATTICE_STEP_ARCSEC) != (-120, 120, 30.0):
         raise ProvenanceError("approved translated lattice definition changed")
-    feasible: list[tuple[float, float]] = []
-    accepted_corridors: list[Rect] = []
+    candidates: list[tuple[float, float, Rect]] = []
     for ix, iy in lattice_offsets():
         dx = ix * LATTICE_STEP_ARCSEC
         dy = iy * LATTICE_STEP_ARCSEC
@@ -219,12 +218,23 @@ def _enumerate_translated_offsets(
             for offset in already_used_arcsec
         ):
             continue
+        candidates.append((dx, dy, shifted))
+
+    # The approved rule orders the geometrically admissible lattice first,
+    # then performs greedy pairwise-disjoint retention in that order. Greedy
+    # selection in raw ix/iy iteration order can prefer distant controls and
+    # change the frozen null population.
+    candidates.sort(key=lambda item: (item[0] ** 2 + item[1] ** 2, item[0], item[1]))
+    selected: list[tuple[float, float]] = []
+    accepted_corridors: list[Rect] = []
+    for dx, dy, shifted in candidates:
         if any(shifted.overlaps(previous) for previous in accepted_corridors):
             continue
-        feasible.append((dx, dy))
+        selected.append((dx, dy))
         accepted_corridors.append(shifted)
-    feasible.sort(key=lambda item: (item[0] ** 2 + item[1] ** 2, item[0], item[1]))
-    return tuple(feasible[:retain]), len(feasible)
+        if len(selected) == retain:
+            break
+    return tuple(selected), len(selected)
 
 
 def _arcsec_to_deg(x_arcsec: float, y_arcsec: float) -> tuple[float, float]:

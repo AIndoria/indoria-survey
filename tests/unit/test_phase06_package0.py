@@ -286,6 +286,59 @@ def test_geometry_lattice_deduplication_and_null_mode_choice():
         )
 
 
+def test_translated_controls_sort_before_greedy_nonoverlap_selection():
+    corridor = Rect(-0.025, 0.025, -0.025, 0.025)
+    support = Rect(-3.0, 3.0, -3.0, 3.0)
+    selected = translated_feasible_offsets(corridor, {"slot": support})
+    assert selected == (
+        (-180.0, 0.0),
+        (0.0, -180.0),
+        (0.0, 180.0),
+        (180.0, 0.0),
+        (-180.0, -180.0),
+        (-180.0, 180.0),
+        (180.0, -180.0),
+        (180.0, 180.0),
+        (-360.0, 0.0),
+        (0.0, -360.0),
+        (0.0, 360.0),
+        (360.0, 0.0),
+        (-360.0, -180.0),
+        (-360.0, 180.0),
+        (-180.0, -360.0),
+        (-180.0, 360.0),
+        (180.0, -360.0),
+        (180.0, 360.0),
+        (360.0, -180.0),
+        (360.0, 180.0),
+    )
+    raw_order_selected = []
+    raw_order_corridors = []
+    for east_index, north_index in lattice_offsets():
+        east = 30.0 * east_index
+        north = 30.0 * north_index
+        if east_index == north_index == 0:
+            continue
+        shifted = corridor.translated(east / 3600, north / 3600)
+        if corridor.overlaps(shifted) or not support.contains(shifted):
+            continue
+        if any(shifted.overlaps(previous) for previous in raw_order_corridors):
+            continue
+        raw_order_selected.append((east, north))
+        raw_order_corridors.append(shifted)
+        if len(raw_order_selected) == 20:
+            break
+    assert tuple(raw_order_selected) != selected
+    assert len(selected) == 20
+    corridors = [corridor.translated(east / 3600, north / 3600) for east, north in selected]
+    assert all(not corridor.overlaps(item) for item in corridors)
+    assert all(
+        not left.overlaps(right)
+        for index, left in enumerate(corridors)
+        for right in corridors[index + 1 :]
+    )
+
+
 def test_joint_footprint_core_rejects_duplicate_products_and_requires_quadrants():
     items = (
         FootprintAlternative("a", "p1", 0, 1, 1, Rect(-2, 2, -2, 2)),
@@ -478,15 +531,50 @@ def test_stage1_all_night_order_keeps_every_link_and_stops_at_k_overflow():
     assert selected["status"] == "ambiguous_overflow"
 
 
-def test_full_phase06_sequential_feasibility_passes_without_candidate_access():
+def test_full_phase06_sequential_fixture_holds_without_approved_physical_refit():
     suite = run_package0_feasibility_suite()
-    assert suite["status"] == "PASS"
-    assert suite["full_approved_gate_demonstrated"] is True
-    assert suite["review_disposition"] == "PASS_PACKAGE_0_FEASIBILITY"
+    assert suite["status"] == "HOLD"
+    assert suite["full_approved_gate_demonstrated"] is False
+    assert suite["review_disposition"] == "HOLD_PACKAGE_0_FEASIBILITY"
     assert suite["offline"] is True
     assert suite["network_requests"] == 0
     assert suite["candidate_data_access"] is False
-    assert suite["not_demonstrated"] == []
+    assert suite["approved_seeded_physical_refit"]["status"] == "not_implemented"
+    assert (
+        suite["approved_seeded_physical_refit"]["counts_toward_strengthened_eligibility"] is False
+    )
+    assert suite["synthetic_truth_firewall"]["passed"] is True
+    assert (
+        suite["synthetic_truth_firewall"][
+            "search_visible_digest_unchanged_after_latent_metadata_perturbation"
+        ]
+        is True
+    )
+    assert (
+        suite["synthetic_truth_firewall"][
+            "search_result_digest_unchanged_after_latent_metadata_perturbation"
+        ]
+        is True
+    )
+    assert (
+        suite["synthetic_truth_firewall"][
+            "queue_identity_unchanged_after_latent_metadata_perturbation"
+        ]
+        is True
+    )
+    assert (
+        suite["synthetic_truth_firewall"][
+            "predictions_unchanged_after_latent_metadata_perturbation"
+        ]
+        is True
+    )
+    assert (
+        suite["synthetic_truth_firewall"][
+            "generated_image_bytes_unchanged_after_latent_metadata_perturbation"
+        ]
+        is True
+    )
+    assert any("physical refit" in item for item in suite["full_gate_blockers"])
     geometry = suite["detector_geometry"]
     assert geometry["shape_yx"] == [3072, 3080]
     assert geometry["native_scale_arcsec_pixel"] == pytest.approx(1.0124)
@@ -499,23 +587,33 @@ def test_full_phase06_sequential_feasibility_passes_without_candidate_access():
     assert positive["original_measured_member_count"] == 4
     assert positive["original_nonmember_diagnostic_measurement_count"] == 2
     assert positive["stage1_candidate_dates"] == ["2020-01-09", "2020-01-11"]
-    assert positive["first_qualifying_date"] == "2020-01-09"
-    assert positive["all_night_link_counts"] == {
-        "2020-01-09": 1,
-        "2020-01-11": 1,
-    }
-    assert positive["stage1_selected_k_count"] == 1
+    assert positive["first_qualifying_date"] == positive["stage1_qualifying_dates"][0]
+    assert set(positive["all_night_link_counts"]) == {"2020-01-09", "2020-01-11"}
+    assert positive["all_night_link_counts"][positive["first_qualifying_date"]] >= 1
+    assert (
+        positive["stage1_selected_k_count"]
+        == positive["all_night_link_counts"][positive["first_qualifying_date"]]
+    )
     assert positive["stage1_null_mode"] == "time_permutation"
     assert positive["translated_control_count"] < 10
     assert positive["valid_time_permutation_trials"] >= 10
     assert positive["comparable_null_links"] == 0
-    assert positive["stage2_prediction_fit_from_measured_original_and_stage1"] is True
+    assert positive["stage2_prediction_fit_uses_measured_original_and_stage1"] is True
+    assert positive["stage2_prediction_refit_model"] == (
+        "legacy tangent-plane diagnostic; not approved physical evidence"
+    )
     assert positive["stage2_prediction_sealed_before_products"] is True
+    assert positive["stage2_prediction_independent_of_perturbed_latent_truth"] is True
+    assert positive["stage2_opposite_time_side"] is True
+    assert positive["stage2_offset_hours"] == (
+        46 if positive["first_qualifying_date"] == "2020-01-09" else -46
+    )
     assert positive["stage2_search_links"] == 1
     assert positive["stage2_controls_valid"] >= 10
     assert positive["stage2_control_false_links"] == 0
-    assert positive["stage2_unique_common_link"] is True
-    assert positive["strengthened_eligibility"] is True
+    assert positive["stage2_diagnostic_common_link_under_tangent_plane_model"] is True
+    assert positive["stage2_unique_common_link_under_approved_physics"] is False
+    assert positive["strengthened_eligibility"] is False
     assert positive["full_stage_ledger_events"] == len(EVENT_ORDER)
     for selection in positive["joint_product_selection"].values():
         assert selection["candidate_pairs_considered"] == 24

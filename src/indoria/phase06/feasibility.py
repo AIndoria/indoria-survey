@@ -645,15 +645,11 @@ def run_package0_feasibility_suite(
         "per-product propagated Gaia covariance affine fit, spatial sampling and independent holdout gates",
         "Stage-I all-night linkage, first-qualifying-night and K=2 selection before transition",
         "full time-permutation fallback controls rerunning all-night peak/link selection",
-        "Stage-II date and prediction derived from measured original plus Stage-I members, sealed before Stage-II products",
+        "Stage-II diagnostic prediction derived from measured original plus Stage-I members and sealed before products; approved physical refit remains unimplemented",
         "leave-one-out static subtraction, translated controls, mask holes, caps, and negative sequential variants",
         "complete chronology ledger and premature held-back access rejection",
     ]
     report["not_demonstrated"] = (
-        []
-        if report["status"] == "PASS"
-        else [
-            "one or more predeclared full sequential feasibility gates; inspect fixture diagnostics"
-        ]
+        [] if report["status"] == "PASS" else list(report.get("full_gate_blockers", []))
     )
     return report
