@@ -20,6 +20,7 @@ class ResourceMeasurement:
     cgroup_path: str
     cgroup_memory_max_bytes: int
     cgroup_memory_swap_max_bytes: int
+    cgroup_cpu_max: str
     sampled_process_tree_rss_peak_bytes: int
     cgroup_memory_peak_bytes: int
     sample_interval_ms: float
@@ -27,6 +28,7 @@ class ResourceMeasurement:
     rss_measurement_semantics: str
     cgroup_peak_semantics: str
     cpu_measurement_semantics: str
+    network_policy: str
     wall_seconds: float
     cpu_seconds: float
     exit_code: int
@@ -163,6 +165,8 @@ def run_bounded_process_tree(
         unit.removesuffix(".scope"),
         "--property=MemoryMax=4294967296",
         "--property=MemorySwapMax=0",
+        "--property=CPUQuota=100%",
+        "--property=IPAddressDeny=any",
         "--",
         *command,
     ]
@@ -201,12 +205,28 @@ def run_bounded_process_tree(
 
     memory_max = _read_integer(cgroup_path / "memory.max")
     swap_max = _read_integer(cgroup_path / "memory.swap.max")
+    try:
+        cpu_max = cgroup_path.joinpath("cpu.max").read_text("ascii").strip()
+    except OSError as error:
+        _kill_scope(unit)
+        proc.wait(timeout=5)
+        raise IsolationError("cgroup v2 CPU quota is unavailable") from error
     if memory_max != PHASE06_MEMORY_MAX_BYTES or swap_max != 0:
         _kill_scope(unit)
         proc.wait(timeout=5)
         raise IsolationError(
             "systemd did not enforce the required 4 GiB and zero-swap cgroup policy"
         )
+    try:
+        quota, period = (int(value) for value in cpu_max.split())
+    except (TypeError, ValueError) as error:
+        _kill_scope(unit)
+        proc.wait(timeout=5)
+        raise IsolationError("cgroup v2 CPU quota is malformed") from error
+    if quota <= 0 or period <= 0 or quota > period:
+        _kill_scope(unit)
+        proc.wait(timeout=5)
+        raise IsolationError("systemd did not enforce a maximum of one CPU")
 
     interval = min(sample_interval_ms / 1000.0, 0.05)
     next_sample = time.monotonic()
@@ -291,6 +311,10 @@ def run_bounded_process_tree(
         rss_measurement_semantics="sampled aggregate process-tree VmRSS high-water mark at the reported cadence",
         cgroup_peak_semantics="cgroup-v2 memory.peak charged-memory high-water mark; reported separately from summed process RSS",
         cpu_measurement_semantics="largest observed cumulative cgroup-v2 cpu.stat usage_usec value; final read included when the scope remains present",
+        cgroup_cpu_max=cpu_max,
+        network_policy=(
+            "systemd IPAddressDeny=any plus caller-enforced bwrap isolated network namespace"
+        ),
         wall_seconds=wall,
         cpu_seconds=cpu_seconds,
         exit_code=returncode,

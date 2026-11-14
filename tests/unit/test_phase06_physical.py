@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+from astropy.time import Time, TimeDelta
+
+from indoria.phase06.ephemeris import (
+    AU_KM,
+    C_KM_S,
+    open_dynamics_assets,
+    validate_i41_site_erfa,
+    validate_testpo,
+)
+from indoria.phase06.physical import (
+    AstrometryBatch,
+    Attributable,
+    PhysicalState,
+    _chart_seed_parameters,
+    _direction_and_basis,
+    build_attributable,
+    chart_state_and_jacobian,
+    fit_initial_range_cell,
+    fit_stage1_seed,
+    predict_observation,
+    propagate,
+    validate_analytic_state_jacobian,
+    validate_stage1_refit_jacobian,
+)
+
+ROOT = Path(__file__).parents[2]
+ASSET_MANIFEST = ROOT / "data/reference/phase06-dynamics/manifest.json"
+
+
+@pytest.fixture(scope="module")
+def dynamics():
+    if not ASSET_MANIFEST.is_file():
+        pytest.skip("private pinned Phase-06 reference assets are not installed")
+    return open_dynamics_assets(ASSET_MANIFEST, ROOT)
+
+
+def _synthetic_state(dynamics, tai: Time, radius_au: float = 3.2) -> PhysicalState:
+    sun_position, sun_velocity = dynamics.body_state(10, dynamics.tdb_from_tai(tai))
+    radial = np.asarray([0.82, 0.53, 0.21], dtype=np.float64)
+    radial /= np.linalg.norm(radial)
+    transverse = np.cross([0.0, 0.0, 1.0], radial)
+    transverse /= np.linalg.norm(transverse)
+    radius = radius_au * AU_KM
+    speed = math.sqrt(dynamics.gm_km3_s2[10] / radius)
+    return PhysicalState(
+        sun_position + radius * radial,
+        sun_velocity + speed * transverse,
+        dynamics.tdb_from_tai(tai),
+    )
+
+
+def _synthetic_batch(dynamics, *, with_stage1: bool = False):
+    t0 = Time("2026-09-15T00:00:00", scale="tai")
+    original_times = tuple(
+        t0 + TimeDelta(minutes * 60.0, format="sec") for minutes in (-22.5, -7.5, 7.5, 22.5)
+    )
+    epochs = original_times + (
+        (Time("2026-09-16T00:00:00", scale="tai"), Time("2026-09-16T00:15:00", scale="tai"))
+        if with_stage1
+        else ()
+    )
+    state = _synthetic_state(dynamics, t0)
+    propagation = propagate(
+        state, tuple(dynamics.tdb_from_tai(epoch) for epoch in epochs), dynamics
+    )
+    ra, dec = [], []
+    for epoch in epochs:
+        observer, _, _ = dynamics.observer_state(epoch)
+        predicted = predict_observation(propagation, epoch, observer, dynamics)
+        ra.append(predicted.ra_rad)
+        dec.append(predicted.dec_rad)
+    names = tuple(f"synthetic-{index}" for index in range(len(epochs)))
+    covariance = np.eye(2 * len(epochs), dtype=np.float64) * 0.2**2
+    batch = AstrometryBatch(
+        tai_epochs=epochs,
+        ra_rad=np.asarray(ra),
+        dec_rad=np.asarray(dec),
+        covariance_arcsec2=covariance,
+        exposure_ids=names,
+        parent_sha256="0" * 64,
+        original_exposure_ids=names[:4],
+    )
+    return t0, original_times, state, batch
+
+
+def test_de440s_cached_evaluator_direct_jplephem_and_testpo_parity(dynamics):
+    epochs = (
+        Time("2026-09-14T00:00:00", scale="tai"),
+        Time("2026-09-15T00:00:00", scale="tai"),
+        Time("2026-09-16T00:00:00", scale="tai"),
+    )
+    max_position = 0.0
+    max_velocity = 0.0
+    for epoch in epochs:
+        tdb = dynamics.tdb_from_tai(epoch)
+        for body in (1, 2, 4, 5, 6, 7, 8, 10, 301, 399):
+            cached = dynamics.body_state(body, tdb)
+            direct = dynamics.direct_body_state(body, tdb)
+            max_position = max(max_position, float(np.linalg.norm(cached[0] - direct[0])))
+            max_velocity = max(max_velocity, float(np.linalg.norm(cached[1] - direct[1])))
+    assert max_position <= 1.0  # km units converted below to the approved metre threshold
+    assert max_position * 1000.0 <= 1.0
+    assert max_velocity * 1000.0 <= 1e-3
+    assert (
+        validate_testpo(ROOT / "data/reference/phase06-dynamics/raw/testpo.440", dynamics)["status"]
+        == "passed"
+    )
+
+
+def test_pinned_i41_site_state_uses_offline_eop_and_erfa_oracle(dynamics):
+    epoch = Time("2026-09-15T00:00:00", scale="tai")
+    result = validate_i41_site_erfa(epoch, dynamics)
+    assert result["position_error_m"] <= 1.0
+    assert result["velocity_error_m_s"] <= 1e-3
+    topocentric = dynamics.tdb_from_tai(epoch)
+    geocentric = epoch.tdb
+    assert abs((topocentric - geocentric).to_value("sec")) < 0.01
+    assert dynamics.observer_state(epoch)[0].shape == (3,)
+
+
+def test_attributable_handles_ra_wrap_and_full_covariance(dynamics):
+    t0 = Time("2026-09-15T00:00:00", scale="tai")
+    epochs = tuple(t0 + TimeDelta(seconds, format="sec") for seconds in (0, 300, 600, 900))
+    ra = np.deg2rad(np.asarray([359.9998, 359.9999, 0.0001, 0.0002]))
+    dec = np.deg2rad(np.asarray([2.0, 2.00002, 2.00004, 2.00006]))
+    covariance = np.eye(8) * 0.15**2
+    covariance[0, 2] = covariance[2, 0] = 0.002
+    batch = AstrometryBatch(
+        epochs,
+        ra,
+        dec,
+        covariance,
+        tuple(f"ra-wrap-{index}" for index in range(4)),
+        "1" * 64,
+    )
+    attributable = build_attributable(batch, dynamics)
+    assert attributable.chart_center_icrs[0] > 0.99
+    assert abs(attributable.chart_center_icrs[1]) < 1e-5
+    assert attributable.covariance_rank == 4
+    assert np.linalg.eigvalsh(attributable.covariance_chart).min() > 0.0
+    assert np.linalg.norm(attributable.u_icrs) == pytest.approx(1.0)
+
+
+def test_retarded_seed_mapping_round_trip(dynamics):
+    tai = Time("2026-09-15T00:00:00", scale="tai")
+    tdb = dynamics.tdb_from_tai(tai)
+    observer, observer_velocity, _ = dynamics.observer_state(tai)
+    direction, east, north = _direction_and_basis(1.1, -0.2)
+    rho = 2.4 * AU_KM
+    radial_rate = 12.5
+    tangent_rate = -3.0e-8 * east + 1.2e-8 * north
+    denominator = 1.0 - radial_rate / C_KM_S
+    state = PhysicalState(
+        observer + rho * direction,
+        (observer_velocity + radial_rate * direction + rho * tangent_rate) / denominator,
+        tdb - TimeDelta(rho / C_KM_S, format="sec"),
+    )
+    attributable = Attributable(
+        t0_tai=tai,
+        t0_tdb=tdb,
+        chart_center_icrs=direction,
+        east_icrs=east,
+        north_icrs=north,
+        u_icrs=direction,
+        udot_icrs_s=tangent_rate,
+        chart_parameters=np.asarray([0.0, 0.0, tangent_rate @ east, tangent_rate @ north]),
+        covariance_chart=np.eye(4),
+        fit_residual_chart_rad=np.zeros((4, 2)),
+        covariance_rank=4,
+    )
+    mapped = seed_state(attributable, 2.4, radial_rate, dynamics)
+    assert np.linalg.norm(mapped.position_barycentric_km - state.position_barycentric_km) < 1e-6
+    assert (
+        np.linalg.norm(mapped.velocity_barycentric_km_s - state.velocity_barycentric_km_s) < 1e-10
+    )
+    recovered = _chart_seed_parameters(mapped, attributable, dynamics)
+    assert math.exp(recovered[4]) == pytest.approx(2.4, abs=1e-10)
+    assert recovered[5] == pytest.approx(radial_rate, abs=1e-8)
+    remapped, _ = chart_state_and_jacobian(
+        attributable, recovered[:4], math.exp(recovered[4]), recovered[5], dynamics
+    )
+    assert np.linalg.norm(remapped.position_barycentric_km - state.position_barycentric_km) < 1e-6
+
+
+def _stumpff(z: float) -> tuple[float, float]:
+    if abs(z) < 1e-7:
+        return (
+            0.5 - z / 24.0 + z**2 / 720.0 - z**3 / 40320.0,
+            1.0 / 6.0 - z / 120.0 + z**2 / 5040.0 - z**3 / 362880.0,
+        )
+    if z > 0:
+        root = math.sqrt(z)
+        return (1.0 - math.cos(root)) / z, (root - math.sin(root)) / root**3
+    root = math.sqrt(-z)
+    return (math.cosh(root) - 1.0) / -z, (math.sinh(root) - root) / root**3
+
+
+def _universal_two_body(position, velocity, mu: float, seconds: float):
+    r0 = float(np.linalg.norm(position))
+    speed2 = float(velocity @ velocity)
+    radial0 = float(position @ velocity) / r0
+    alpha = 2.0 / r0 - speed2 / mu
+    chi = (
+        math.sqrt(mu) * abs(alpha) * seconds if abs(alpha) > 1e-10 else math.sqrt(mu) * seconds / r0
+    )
+    for _ in range(50):
+        z = alpha * chi**2
+        c, s = _stumpff(z)
+        f = (
+            r0 * radial0 / math.sqrt(mu) * chi**2 * c
+            + (1.0 - alpha * r0) * chi**3 * s
+            + r0 * chi
+            - math.sqrt(mu) * seconds
+        )
+        derivative = (
+            r0 * radial0 / math.sqrt(mu) * chi * (1.0 - z * s)
+            + (1.0 - alpha * r0) * chi**2 * c
+            + r0
+        )
+        step = f / derivative
+        chi -= step
+        if abs(step) <= 1e-12 * max(1.0, abs(chi)):
+            break
+    else:
+        raise AssertionError("universal-variable reference did not converge")
+    z = alpha * chi**2
+    c, s = _stumpff(z)
+    f_lagrange = 1.0 - chi**2 / r0 * c
+    g_lagrange = seconds - chi**3 / math.sqrt(mu) * s
+    result_position = f_lagrange * position + g_lagrange * velocity
+    r = float(np.linalg.norm(result_position))
+    fdot = math.sqrt(mu) / (r * r0) * (alpha * chi**3 * s - chi)
+    gdot = 1.0 - chi**2 / r * c
+    result_velocity = fdot * position + gdot * velocity
+    return result_position, result_velocity
+
+
+def test_production_sun_only_path_matches_universal_kepler_reference(dynamics):
+    epoch = Time("2026-09-15T00:00:00", scale="tai")
+    tdb = dynamics.tdb_from_tai(epoch)
+    position = np.asarray([1.3 * AU_KM, 0.2 * AU_KM, 0.1 * AU_KM])
+    velocity = np.asarray([-4.0, 27.0, 2.5])
+    state = PhysicalState(position, velocity, tdb)
+    for seconds in (-86_400.0, -3600.0, 3600.0, 86_400.0):
+        propagated = propagate(
+            state,
+            (tdb + TimeDelta(seconds, format="sec"),),
+            dynamics,
+            perturbations=False,
+            fixed_sun_test_only=True,
+        )
+        actual_position, actual_velocity, _ = propagated.sample(seconds)
+        expected_position, expected_velocity = _universal_two_body(
+            position, velocity, dynamics.gm_km3_s2[10], seconds
+        )
+        assert np.linalg.norm(actual_position - expected_position) < 0.01
+        assert np.linalg.norm(actual_velocity - expected_velocity) < 1e-7
+
+
+def test_light_time_matches_uniform_linear_closed_form(dynamics):
+    receive = Time("2026-09-15T00:00:00", scale="tai")
+    epoch = dynamics.tdb_from_tai(receive)
+    observer = np.asarray([1.0e6, -2.0e6, 3.0e6])
+    object_at_receive = np.asarray([2.0e8, 3.0e8, -5.0e7])
+    velocity = np.asarray([18.0, -8.0, 3.0])
+    displacement = object_at_receive - observer
+    aa = C_KM_S**2 - float(velocity @ velocity)
+    bb = 2.0 * float(displacement @ velocity)
+    cc = -float(displacement @ displacement)
+    delay = (-bb + math.sqrt(bb**2 - 4.0 * aa * cc)) / (2.0 * aa)
+
+    class LinearPropagation:
+        state = PhysicalState(object_at_receive, velocity, epoch)
+
+        @staticmethod
+        def sample(seconds_from_epoch):
+            position_at_time = object_at_receive + velocity * seconds_from_epoch
+            phi = np.eye(6)
+            phi[:3, 3:] = np.eye(3) * seconds_from_epoch
+            return position_at_time, velocity, phi
+
+    result = predict_observation(LinearPropagation(), receive, observer, dynamics)
+    expected_vector = displacement - velocity * delay
+    expected_direction = expected_vector / np.linalg.norm(expected_vector)
+    assert result.emission_offset_seconds == pytest.approx(-delay, abs=1e-6)
+    assert np.linalg.norm(result.unit_icrs - expected_direction) < 1e-13
+
+
+def test_synthetic_initial_and_stage1_physical_refits_share_production_path(dynamics):
+    _, _, _planted_state_for_assertion_only, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    # This predeclared cell is deliberately independent of the hidden planted
+    # state.  The latter remains available only for assertion-layer checks.
+    initial = fit_initial_range_cell(
+        original,
+        attributable,
+        2.0,
+        -20.0,
+        dynamics,
+        relative_rank_cutoff=1e-6,
+    )
+    assert initial.status == "supported"
+    assert initial.accepted_steps > 0
+    stage1 = fit_stage1_seed(batch, initial.state, dynamics, relative_rank_cutoff=1e-6)
+    assert stage1.status == "supported"
+    assert stage1.accepted_steps > 0
+    assert stage1.rank == 6
+    assert stage1.chi2 is not None and stage1.chi2 < 1e-10
+    jacobian_check = validate_stage1_refit_jacobian(batch, initial.state, dynamics)
+    assert jacobian_check["status"] == "measured"
+    assert jacobian_check["relative_spectral_error_floor"] < 1e-5
+
+
+def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
+    t0, epochs, state, _ = _synthetic_batch(dynamics)
+    result = validate_analytic_state_jacobian(state, epochs, dynamics)
+    assert result["status"] == "measured"
+    assert result["relative_spectral_error_floor"] < 1e-7
+    assert result["rank_cutoff_minimum"] == pytest.approx(
+        1000.0 * result["relative_spectral_error_floor"]
+    )
+    assert t0.scale == "tai"

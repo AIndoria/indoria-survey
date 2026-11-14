@@ -1,0 +1,1504 @@
+"""Production heliocentric short-arc fit primitives for Phase 06 Package 0.
+
+The public functions operate only on measured angular astrometry and frozen
+offline dynamics assets.  There is deliberately no image, catalog, or network
+interface here.  Finite differences are implemented only in the validation
+helper; the fitter uses an integrated state-transition matrix.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import astropy.units as u
+import numpy as np
+from astropy.time import Time, TimeDelta
+from scipy.integrate import solve_ivp
+
+from indoria.phase06.contracts import SchemaError
+from indoria.phase06.ephemeris import AU_KM, C_KM_S, SECONDS_PER_DAY, DynamicsAssets
+
+ARCSEC_RAD = math.pi / (180.0 * 3600.0)
+EARTH_HILL_GM_RATIO = None  # populated from the pinned GM table at each call
+FIT_TOLERANCES = {"rtol": 1e-11, "atol_position_km": 1e-3, "atol_velocity_km_s": 1e-8}
+BODY_FORCE_ORDER = (10, 1, 2, 399, 301, 4, 5, 6, 7, 8)
+
+
+@dataclass(frozen=True)
+class AstrometryBatch:
+    """Four or more independently measured ICRS directions with covariance."""
+
+    tai_epochs: tuple[Time, ...]
+    ra_rad: np.ndarray
+    dec_rad: np.ndarray
+    covariance_arcsec2: np.ndarray
+    exposure_ids: tuple[str, ...]
+    parent_sha256: str
+    astrometric_convention: str = "icrs_topocentric_astrometric"
+    original_exposure_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Attributable:
+    t0_tai: Time
+    t0_tdb: Time
+    chart_center_icrs: np.ndarray
+    east_icrs: np.ndarray
+    north_icrs: np.ndarray
+    u_icrs: np.ndarray
+    udot_icrs_s: np.ndarray
+    chart_parameters: np.ndarray  # east,north [rad], east_rate,north_rate [rad/s]
+    covariance_chart: np.ndarray
+    fit_residual_chart_rad: np.ndarray
+    covariance_rank: int
+
+
+@dataclass(frozen=True)
+class PhysicalState:
+    position_barycentric_km: np.ndarray
+    velocity_barycentric_km_s: np.ndarray
+    epoch_tdb: Time
+
+
+@dataclass(frozen=True)
+class Propagation:
+    state: PhysicalState
+    forward: object | None
+    backward: object | None
+    rhs_calls: int
+    integration_count: int
+
+    def sample(self, seconds_from_epoch: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if seconds_from_epoch == 0:
+            return (
+                self.state.position_barycentric_km,
+                self.state.velocity_barycentric_km_s,
+                np.eye(6),
+            )
+        solution = self.forward if seconds_from_epoch > 0 else self.backward
+        if solution is None or solution.sol is None:
+            raise SchemaError("physical_propagation_direction_not_available")
+        if (
+            min(solution.t[0], solution.t[-1]) > seconds_from_epoch
+            or max(solution.t[0], solution.t[-1]) < seconds_from_epoch
+        ):
+            raise SchemaError("physical_propagation_extrapolation_forbidden")
+        value = np.asarray(solution.sol(seconds_from_epoch), dtype=np.float64)
+        position = value[:3] * AU_KM
+        velocity = value[3:6] * 30.0
+        phi_scaled = value[6:].reshape(6, 6)
+        scale = np.diag([1 / AU_KM] * 3 + [1 / 30.0] * 3)
+        phi_physical = np.linalg.solve(scale, phi_scaled @ scale)
+        return position, velocity, phi_physical
+
+
+@dataclass(frozen=True)
+class ObservationPrediction:
+    unit_icrs: np.ndarray
+    ra_rad: float
+    dec_rad: float
+    jacobian_unit_wrt_initial_state: np.ndarray
+    emission_offset_seconds: float
+    light_time_iterations: int
+
+
+@dataclass(frozen=True)
+class FitRecord:
+    status: str
+    state: PhysicalState | None
+    parameters_scaled: np.ndarray
+    residual_whitened: np.ndarray
+    chi2: float | None
+    covariance: np.ndarray | None
+    rank: int
+    singular_values: np.ndarray
+    attempted_steps: int
+    accepted_steps: int
+    rhs_calls: int
+    integrations: int
+    light_time_iterations: int
+    failure: str | None
+
+
+@dataclass(frozen=True)
+class PredictionEnvelopeSample:
+    epoch_tai: Time
+    center_ra_rad: float
+    center_dec_rad: float
+    covariance_east_north_rad2: np.ndarray
+    maximum_sigma_point_mahalanobis_radius: float
+    outward_scale: float
+
+
+@dataclass(frozen=True)
+class PredictionEnvelopeWork:
+    samples: tuple[PredictionEnvelopeSample, ...]
+    status: str
+    rhs_calls: int
+    integrations: int
+    light_time_iterations: int
+    sigma_point_count: int
+    containment_claim: str
+
+
+def _validate_batch(
+    batch: AstrometryBatch,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n = len(batch.tai_epochs)
+    ra = np.asarray(batch.ra_rad, dtype=np.float64)
+    dec = np.asarray(batch.dec_rad, dtype=np.float64)
+    covariance = np.asarray(batch.covariance_arcsec2, dtype=np.float64)
+    if (
+        n < 4
+        or len(batch.exposure_ids) != n
+        or len(set(batch.exposure_ids)) != n
+        or any(
+            not isinstance(epoch, Time) or not epoch.isscalar or epoch.scale != "tai"
+            for epoch in batch.tai_epochs
+        )
+        or ra.shape != (n,)
+        or dec.shape != (n,)
+        or not np.isfinite(ra).all()
+        or not np.isfinite(dec).all()
+        or np.any((ra < 0) | (ra >= 2 * math.pi))
+        or np.any((dec < -math.pi / 2) | (dec > math.pi / 2))
+        or covariance.shape not in ((2 * n, 2 * n), (n, 2, n, 2))
+        or batch.astrometric_convention != "icrs_topocentric_astrometric"
+        or len(batch.parent_sha256) != 64
+    ):
+        raise SchemaError("astrometry_batch_schema_invalid")
+    if covariance.shape == (n, 2, n, 2):
+        covariance = covariance.reshape(2 * n, 2 * n)
+    covariance = covariance * ARCSEC_RAD**2
+    if not np.allclose(covariance, covariance.T, rtol=1e-12, atol=1e-25):
+        raise SchemaError("astrometry_covariance_not_symmetric")
+    try:
+        np.linalg.cholesky(covariance)
+    except np.linalg.LinAlgError as error:
+        raise SchemaError("astrometry_covariance_not_positive_definite") from error
+    epochs = np.asarray([float(epoch.tai.jd1) + float(epoch.tai.jd2) for epoch in batch.tai_epochs])
+    order = np.argsort(epochs, kind="stable")
+    return (
+        ra[order],
+        dec[order],
+        covariance[
+            np.ix_(
+                np.ravel(np.column_stack((2 * order, 2 * order + 1))),
+                np.ravel(np.column_stack((2 * order, 2 * order + 1))),
+            )
+        ],
+        order,
+    )
+
+
+def _direction_and_basis(ra: float, dec: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    cdec = math.cos(dec)
+    direction = np.array([cdec * math.cos(ra), cdec * math.sin(ra), math.sin(dec)])
+    east = np.array([-math.sin(ra), math.cos(ra), 0.0])
+    north = np.cross(direction, east)
+    return direction, east, north
+
+
+def build_attributable(batch: AstrometryBatch, assets: DynamicsAssets) -> Attributable:
+    """Fit a covariance-aware four-parameter tangent-plane attributable."""
+    ra, dec, input_cov, order = _validate_batch(batch)
+    original = np.asarray(batch.tai_epochs, dtype=object)[order]
+    vectors, local_bases = [], []
+    for a, d in zip(ra, dec, strict=True):
+        vec, east, north = _direction_and_basis(float(a), float(d))
+        vectors.append(vec)
+        local_bases.append((east, north))
+    center = np.sum(vectors, axis=0)
+    norm_center = np.linalg.norm(center)
+    if not math.isfinite(norm_center) or norm_center < 1e-12:
+        raise SchemaError("attributable_chart_center_degenerate")
+    center /= norm_center
+    pole = np.array([0.0, 0.0, 1.0])
+    east0 = np.cross(pole, center)
+    if np.linalg.norm(east0) < 1e-10:
+        east0 = np.cross(np.array([1.0, 0.0, 0.0]), center)
+    east0 /= np.linalg.norm(east0)
+    north0 = np.cross(center, east0)
+    north0 /= np.linalg.norm(north0)
+    # Stable median epoch: midpoint of the two central exact TAI instants.
+    sorted_epochs = sorted(original, key=lambda value: (float(value.jd1), float(value.jd2)))
+    t0_tai = (
+        sorted_epochs[len(sorted_epochs) // 2 - 1]
+        + (sorted_epochs[len(sorted_epochs) // 2] - sorted_epochs[len(sorted_epochs) // 2 - 1]) / 2
+    )
+    t0_tdb = assets.tdb_from_tai(t0_tai)
+    positions = []
+    chart_jacobians = []
+    for direction, (east_i, north_i) in zip(vectors, local_bases, strict=True):
+        denominator = float(direction @ center)
+        if denominator <= 0.0:
+            raise SchemaError("attributable_direction_outside_chart")
+        numer_e = float(direction @ east0)
+        numer_n = float(direction @ north0)
+        positions.append([numer_e / denominator, numer_n / denominator])
+        jac = np.empty((2, 2), dtype=np.float64)
+        for col, derivative in enumerate((east_i, north_i)):
+            dden = float(derivative @ center)
+            jac[0, col] = (
+                float(derivative @ east0) * denominator - numer_e * dden
+            ) / denominator**2
+            jac[1, col] = (
+                float(derivative @ north0) * denominator - numer_n * dden
+            ) / denominator**2
+        chart_jacobians.append(jac)
+    transformed_cov = np.zeros_like(input_cov)
+    for i, ji in enumerate(chart_jacobians):
+        for j, jj in enumerate(chart_jacobians):
+            block = input_cov[2 * i : 2 * i + 2, 2 * j : 2 * j + 2]
+            transformed_cov[2 * i : 2 * i + 2, 2 * j : 2 * j + 2] = ji @ block @ jj.T
+    dt = np.asarray(
+        [(assets.tdb_from_tai(epoch) - t0_tdb).to_value(u.s) for epoch in original],
+        dtype=np.float64,
+    )
+    design = np.zeros((2 * len(dt), 4), dtype=np.float64)
+    for i, elapsed in enumerate(dt):
+        design[2 * i] = (1.0, 0.0, elapsed, 0.0)
+        design[2 * i + 1] = (0.0, 1.0, 0.0, elapsed)
+    values = np.asarray(positions, dtype=np.float64).reshape(-1)
+    chol = np.linalg.cholesky(transformed_cov)
+    whitened_design = np.linalg.solve(chol, design)
+    whitened_values = np.linalg.solve(chol, values)
+    q, r = np.linalg.qr(whitened_design, mode="reduced")
+    singular = np.linalg.svd(r, compute_uv=False)
+    rank = int(np.sum(singular > singular[0] * 1e-12))
+    if rank != 4:
+        raise SchemaError("attributable_design_rank_deficient")
+    parameters = np.linalg.solve(r, q.T @ whitened_values)
+    covariance = np.linalg.inv(r) @ np.linalg.inv(r).T
+    x, y, rate_east, rate_north = parameters
+    chart_vector = center + x * east0 + y * north0
+    chart_norm = np.linalg.norm(chart_vector)
+    direction = chart_vector / chart_norm
+    chart_velocity = rate_east * east0 + rate_north * north0
+    direction_rate = (np.eye(3) - np.outer(direction, direction)) @ chart_velocity / chart_norm
+    residuals = (design @ parameters - values).reshape(-1, 2)
+    return Attributable(
+        t0_tai=t0_tai,
+        t0_tdb=t0_tdb,
+        chart_center_icrs=center,
+        east_icrs=east0,
+        north_icrs=north0,
+        u_icrs=direction,
+        udot_icrs_s=direction_rate,
+        chart_parameters=parameters,
+        covariance_chart=covariance,
+        fit_residual_chart_rad=residuals,
+        covariance_rank=rank,
+    )
+
+
+def shared_earth_hill_radius_km(
+    earth_sun_distance_km: float, gm_earth_km3_s2: float, gm_sun_km3_s2: float
+) -> float:
+    if not all(
+        math.isfinite(x) and x > 0 for x in (earth_sun_distance_km, gm_earth_km3_s2, gm_sun_km3_s2)
+    ):
+        raise SchemaError("earth_hill_inputs_invalid")
+    return earth_sun_distance_km * (gm_earth_km3_s2 / (3.0 * gm_sun_km3_s2)) ** (1.0 / 3.0)
+
+
+def seed_state(
+    attributable: Attributable,
+    range_au: float,
+    range_rate_km_s: float,
+    assets: DynamicsAssets,
+) -> PhysicalState:
+    """Map a retarded topocentric (rho, rho-dot) seed into barycentric state."""
+    if not (math.isfinite(range_au) and range_au > 0 and math.isfinite(range_rate_km_s)):
+        raise SchemaError("range_seed_invalid")
+    rho = range_au * AU_KM
+    denominator = 1.0 - range_rate_km_s / C_KM_S
+    if denominator <= 0.0:
+        raise SchemaError("retarded_range_rate_denominator_invalid")
+    observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+    position = observer_position + rho * attributable.u_icrs
+    velocity = (
+        observer_velocity + range_rate_km_s * attributable.u_icrs + rho * attributable.udot_icrs_s
+    ) / denominator
+    emission_epoch = attributable.t0_tdb - TimeDelta(rho / C_KM_S, format="sec")
+    return PhysicalState(position, velocity, emission_epoch)
+
+
+def chart_state_and_jacobian(
+    attributable: Attributable,
+    parameters: np.ndarray,
+    range_au: float,
+    range_rate_km_s: float,
+    assets: DynamicsAssets,
+) -> tuple[PhysicalState, np.ndarray]:
+    """Initial four-parameter chart state and its analytic 6x4 seed Jacobian."""
+    values = np.asarray(parameters, dtype=np.float64)
+    if values.shape != (4,) or not np.isfinite(values).all():
+        raise SchemaError("initial_chart_parameters_invalid")
+    rho = range_au * AU_KM
+    denominator = 1.0 - range_rate_km_s / C_KM_S
+    if rho <= 0 or denominator <= 0:
+        raise SchemaError("initial_range_rate_seed_invalid")
+    center, east, north = (
+        attributable.chart_center_icrs,
+        attributable.east_icrs,
+        attributable.north_icrs,
+    )
+    x, y, rate_east, rate_north = values
+    chart = center + x * east + y * north
+    chart_norm = float(np.linalg.norm(chart))
+    unit = chart / chart_norm
+    projection = np.eye(3) - np.outer(unit, unit)
+    chart_velocity = rate_east * east + rate_north * north
+    unit_rate = projection @ chart_velocity / chart_norm
+    du_dx = projection @ east / chart_norm
+    du_dy = projection @ north / chart_norm
+    dnorm_dx = x / chart_norm
+    dnorm_dy = y / chart_norm
+    dproj_dx = -np.outer(du_dx, unit) - np.outer(unit, du_dx)
+    dproj_dy = -np.outer(du_dy, unit) - np.outer(unit, du_dy)
+    dudot_dx = (
+        dproj_dx @ chart_velocity / chart_norm
+        - projection @ chart_velocity * dnorm_dx / chart_norm**2
+    )
+    dudot_dy = (
+        dproj_dy @ chart_velocity / chart_norm
+        - projection @ chart_velocity * dnorm_dy / chart_norm**2
+    )
+    dudot_dre = projection @ east / chart_norm
+    dudot_drn = projection @ north / chart_norm
+    du = np.column_stack((du_dx, du_dy, np.zeros(3), np.zeros(3)))
+    dudot = np.column_stack((dudot_dx, dudot_dy, dudot_dre, dudot_drn))
+    observer_pos, observer_vel, _ = assets.observer_state(attributable.t0_tai)
+    position = observer_pos + rho * unit
+    velocity = (observer_vel + range_rate_km_s * unit + rho * unit_rate) / denominator
+    state_jacobian = np.vstack((rho * du, (range_rate_km_s * du + rho * dudot) / denominator))
+    state_epoch = attributable.t0_tdb - TimeDelta(rho / C_KM_S, format="sec")
+    return PhysicalState(position, velocity, state_epoch), state_jacobian
+
+
+def _rhs_factory(
+    assets: DynamicsAssets,
+    epoch: Time,
+    *,
+    perturbations: bool = True,
+    fixed_sun_test_only: bool = False,
+) -> tuple[Callable, dict[str, int]]:
+    epoch = epoch.tdb
+    jd1, jd2 = float(epoch.jd1), float(epoch.jd2)
+    counters = {"rhs": 0}
+    mu = assets.gm_km3_s2
+    bodies = BODY_FORCE_ORDER if perturbations else (10,)
+    scale_pos, scale_vel = AU_KM, 30.0
+
+    def rhs(seconds: float, y: np.ndarray) -> np.ndarray:
+        counters["rhs"] += 1
+        position = np.asarray(y[:3]) * scale_pos
+        acceleration = np.zeros(3, dtype=np.float64)
+        tidal = np.zeros((3, 3), dtype=np.float64)
+        tdb_parts = (jd1, jd2 + seconds / SECONDS_PER_DAY)
+        for body in bodies:
+            q, _ = (
+                (np.zeros(3), np.zeros(3))
+                if fixed_sun_test_only and body == 10
+                else assets.body_state(body, tdb_parts)
+            )
+            displacement = q - position
+            r2 = float(displacement @ displacement)
+            if not math.isfinite(r2) or r2 < 1e-6:
+                raise FloatingPointError("physical_singularity")
+            r = math.sqrt(r2)
+            gm = mu[body]
+            acceleration += gm * displacement / (r2 * r)
+            tidal += gm * (3.0 * np.outer(displacement, displacement) / r**5 - np.eye(3) / r**3)
+        result = np.empty_like(y)
+        result[:3] = (scale_vel / scale_pos) * y[3:6]
+        # The state variable is v / scale_vel, so its derivative is a / scale_vel.
+        # Position scale belongs in the variational block below, where the
+        # derivative is taken with respect to the scaled position coordinate.
+        result[3:6] = acceleration / scale_vel
+        a_scaled = np.zeros((6, 6), dtype=np.float64)
+        a_scaled[:3, 3:] = np.eye(3) * (scale_vel / scale_pos)
+        a_scaled[3:, :3] = tidal * scale_pos / scale_vel
+        phi = y[6:].reshape(6, 6)
+        result[6:] = (a_scaled @ phi).ravel()
+        return result
+
+    return rhs, counters
+
+
+def _physical_derivative(state: PhysicalState, assets: DynamicsAssets) -> np.ndarray:
+    """Return the unscaled Cartesian flow derivative at the state epoch."""
+    acceleration = np.zeros(3, dtype=np.float64)
+    for body in BODY_FORCE_ORDER:
+        body_position, _ = assets.body_state(body, state.epoch_tdb)
+        displacement = body_position - state.position_barycentric_km
+        distance2 = float(displacement @ displacement)
+        if not math.isfinite(distance2) or distance2 < 1e-6:
+            raise SchemaError("physical_singularity")
+        acceleration += assets.gm_km3_s2[body] * displacement / distance2**1.5
+    return np.concatenate((state.velocity_barycentric_km_s, acceleration))
+
+
+def propagate(
+    state: PhysicalState,
+    epochs_tdb: tuple[Time, ...],
+    assets: DynamicsAssets,
+    *,
+    perturbations: bool = True,
+    fixed_sun_test_only: bool = False,
+    tolerance_factor: float = 1.0,
+    max_step_seconds: float = 21600.0,
+) -> Propagation:
+    """DOP853 state+STM propagation with dense output in both directions."""
+    if not epochs_tdb or any(
+        not isinstance(t, Time) or not t.isscalar or t.scale != "tdb" for t in epochs_tdb
+    ):
+        raise SchemaError("propagation_epochs_must_be_scalar_tdb")
+    if tolerance_factor < 1 or max_step_seconds <= 0:
+        raise SchemaError("propagation_tolerance_invalid")
+    seconds = np.asarray([(t - state.epoch_tdb).to_value(u.s) for t in epochs_tdb])
+    light_margin_seconds = 50.0 * AU_KM / C_KM_S
+    low, high = (
+        float(np.min(seconds)) - light_margin_seconds,
+        float(np.max(seconds)) + light_margin_seconds,
+    )
+    if max(abs(low), abs(high)) > 100 * 365.25 * SECONDS_PER_DAY:
+        raise SchemaError("propagation_interval_outside_frozen_domain")
+    rhs, counters = _rhs_factory(
+        assets,
+        state.epoch_tdb,
+        perturbations=perturbations,
+        fixed_sun_test_only=fixed_sun_test_only,
+    )
+    initial = np.concatenate(
+        [
+            state.position_barycentric_km / AU_KM,
+            state.velocity_barycentric_km_s / 30.0,
+            np.eye(6).ravel(),
+        ]
+    )
+    absolute = np.array([1e-3 / AU_KM] * 3 + [1e-8 / 30.0] * 3 + [1e-12] * 36)
+    rtol = 1e-11 / tolerance_factor
+    atol = absolute / tolerance_factor
+    kwargs = {
+        "method": "DOP853",
+        "rtol": rtol,
+        "atol": atol,
+        "max_step": max_step_seconds,
+        "dense_output": True,
+    }
+    forward = None
+    backward = None
+    integrations = 0
+    if high > 0:
+        forward = solve_ivp(rhs, (0.0, high), initial, **kwargs)
+        integrations += 1
+        if not forward.success:
+            raise SchemaError(f"physical_propagation_failed:{forward.message}")
+    if low < 0:
+        backward = solve_ivp(rhs, (0.0, low), initial, **kwargs)
+        integrations += 1
+        if not backward.success:
+            raise SchemaError(f"physical_propagation_failed:{backward.message}")
+    return Propagation(state, forward, backward, counters["rhs"], integrations)
+
+
+def _gnomonic_residual_and_jacobian(
+    predicted: np.ndarray,
+    predicted_jac: np.ndarray,
+    observed: np.ndarray,
+    observed_east: np.ndarray,
+    observed_north: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    den = float(predicted @ observed)
+    if den <= 0.0:
+        raise SchemaError("predicted_direction_outside_observation_chart")
+    num = np.array([predicted @ observed_east, predicted @ observed_north])
+    coords = num / den
+    dden = observed @ predicted_jac
+    dnum = np.vstack([observed_east @ predicted_jac, observed_north @ predicted_jac])
+    jac = (dnum * den - num[:, None] * dden[None, :]) / den**2
+    return coords, jac
+
+
+def predict_observation(
+    propagation: Propagation,
+    reception_tai: Time,
+    observer_position_km: np.ndarray,
+    assets: DynamicsAssets,
+) -> ObservationPrediction:
+    """Retarded topocentric direction and analytic initial-state Jacobian."""
+    if reception_tai.scale != "tai" or not reception_tai.isscalar:
+        raise SchemaError("observation_reception_epoch_must_be_tai")
+    reception_tdb = assets.tdb_from_tai(reception_tai)
+    t_reception = float((reception_tdb - propagation.state.epoch_tdb).to_value(u.s))
+    emission = t_reception
+    pos = vel = phi = None
+    iterations = 0
+    for iterations in range(1, 13):
+        pos, vel, phi = propagation.sample(emission)
+        relative = pos - np.asarray(observer_position_km, dtype=np.float64)
+        distance = float(np.linalg.norm(relative))
+        if not math.isfinite(distance) or distance <= 0:
+            raise SchemaError("light_time_range_invalid")
+        direction = relative / distance
+        updated = t_reception - distance / C_KM_S
+        if abs(updated - emission) <= 1e-6:
+            emission = updated
+            # Re-evaluate at final retarded epoch so the state and derivative
+            # correspond to the converged equation, not the preceding iterate.
+            pos, vel, phi = propagation.sample(emission)
+            relative = pos - np.asarray(observer_position_km, dtype=np.float64)
+            distance = float(np.linalg.norm(relative))
+            direction = relative / distance
+            final_update = t_reception - distance / C_KM_S
+            if abs(final_update - emission) > 1e-6:
+                raise SchemaError("light_time_final_equation_not_converged")
+            break
+        emission = updated
+    else:
+        raise SchemaError("light_time_failed_to_converge")
+    denominator = C_KM_S + float(direction @ vel)
+    if denominator <= 0 or not math.isfinite(denominator):
+        raise SchemaError("light_time_jacobian_denominator_invalid")
+    d_position = np.asarray(phi[:3, :], dtype=np.float64)
+    d_emission = -(direction @ d_position) / denominator
+    d_retarded_position = d_position + vel[:, None] * d_emission[None, :]
+    d_direction = (np.eye(3) - np.outer(direction, direction)) @ d_retarded_position / distance
+    ra = math.atan2(direction[1], direction[0]) % (2.0 * math.pi)
+    dec = math.asin(float(np.clip(direction[2], -1.0, 1.0)))
+    return ObservationPrediction(direction, ra, dec, d_direction, emission, iterations)
+
+
+def _observation_bases(
+    ra_rad: np.ndarray, dec_rad: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    directions, east, north = [], [], []
+    for ra, dec in zip(ra_rad, dec_rad, strict=True):
+        d, e, n = _direction_and_basis(float(ra), float(dec))
+        directions.append(d)
+        east.append(e)
+        north.append(n)
+    return np.asarray(directions), np.asarray(east), np.asarray(north)
+
+
+def _whitened_measurements(
+    batch: AstrometryBatch,
+    ra: np.ndarray,
+    dec: np.ndarray,
+    covariance: np.ndarray,
+    order: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    directions, east, north = _observation_bases(ra, dec)
+    # Covariance is already ordered to the time-sorted batch and expressed in
+    # the local observed east/north bases.  This is the exact tangent Jacobian
+    # at zero residual; preserve all cross-exposure covariance terms.
+    chol = np.linalg.cholesky(covariance)
+    return directions, east, north, chol, np.asarray(batch.tai_epochs, dtype=object)[order]
+
+
+def _state_range_and_rate(
+    state: PhysicalState, t0_tai: Time, assets: DynamicsAssets
+) -> tuple[float, float]:
+    observer_pos, observer_vel, _ = assets.observer_state(t0_tai)
+    relative = state.position_barycentric_km - observer_pos
+    distance = float(np.linalg.norm(relative))
+    unit = relative / distance
+    relative_radial = float((state.velocity_barycentric_km_s - observer_vel) @ unit)
+    observer_radial = float(observer_vel @ unit)
+    range_rate = relative_radial / (1.0 + observer_radial / C_KM_S + relative_radial / C_KM_S)
+    return distance / AU_KM, range_rate
+
+
+def _evaluate_initial_parameters(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    parameters: np.ndarray,
+    range_au: float,
+    range_rate_km_s: float,
+    assets: DynamicsAssets,
+    obs: tuple[np.ndarray, ...],
+    propagation_options: dict[str, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, PhysicalState, np.ndarray, int, int, int]:
+    state, state_jac = chart_state_and_jacobian(
+        attributable, parameters, range_au, range_rate_km_s, assets
+    )
+    epochs_tai, directions, east, north, chol = obs
+    propagation = propagate(
+        state,
+        tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
+        assets,
+        **(propagation_options or {}),
+    )
+    raw_residual = np.zeros(2 * len(epochs_tai), dtype=np.float64)
+    raw_jacobian = np.zeros((2 * len(epochs_tai), 4), dtype=np.float64)
+    light_iterations = 0
+    for index, epoch in enumerate(epochs_tai):
+        observer_pos, _, _ = assets.observer_state(epoch)
+        prediction = predict_observation(propagation, epoch, observer_pos, assets)
+        coords, jac_state = _gnomonic_residual_and_jacobian(
+            prediction.unit_icrs,
+            prediction.jacobian_unit_wrt_initial_state,
+            directions[index],
+            east[index],
+            north[index],
+        )
+        raw_residual[2 * index : 2 * index + 2] = coords
+        raw_jacobian[2 * index : 2 * index + 2] = jac_state @ state_jac
+        light_iterations += prediction.light_time_iterations
+    return (
+        np.linalg.solve(chol, raw_residual),
+        np.linalg.solve(chol, raw_jacobian),
+        state,
+        raw_residual,
+        propagation.rhs_calls,
+        propagation.integration_count,
+        light_iterations,
+    )
+
+
+def _lm_solve(
+    evaluate: Callable[[np.ndarray], tuple],
+    parameter_count: int,
+    *,
+    max_steps: int = 25,
+    project: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> tuple[np.ndarray, tuple, int, int, str | None]:
+    parameters = np.zeros(parameter_count, dtype=np.float64)
+    try:
+        current = evaluate(parameters)
+    except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError) as error:
+        return parameters, (), 0, 0, f"initial_evaluation:{type(error).__name__}:{error}"
+    damping = 1e-3
+    accepted = 0
+    attempted = 0
+    objective = float(current[0] @ current[0])
+    gradient = current[1].T @ current[0]
+    if np.linalg.norm(gradient, ord=np.inf) <= 1e-6:
+        return parameters, current, attempted, accepted, None
+    converged = False
+    while attempted < max_steps:
+        residual, jacobian = current[0], current[1]
+        try:
+            np.linalg.svd(jacobian, compute_uv=False)
+            scale = np.maximum(np.linalg.norm(jacobian, axis=0), 1e-12)
+            augmented = np.vstack((jacobian, math.sqrt(damping) * np.diag(scale)))
+            target = np.concatenate((-residual, np.zeros(parameter_count)))
+            step, *_ = np.linalg.lstsq(augmented, target, rcond=None)
+        except np.linalg.LinAlgError as error:
+            return parameters, current, attempted, accepted, f"linear_solve:{error}"
+        attempted += 1
+        trial_parameters = parameters + step
+        if project is not None:
+            trial_parameters = np.asarray(project(trial_parameters), dtype=np.float64)
+        try:
+            trial = evaluate(trial_parameters)
+            trial_objective = float(trial[0] @ trial[0])
+        except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError):
+            trial_objective = math.inf
+            trial = ()
+        if math.isfinite(trial_objective) and trial_objective < objective:
+            relative_improvement = (objective - trial_objective) / max(objective, 1.0)
+            parameters, current, objective = trial_parameters, trial, trial_objective
+            accepted += 1
+            damping = max(damping / 3.0, 1e-12)
+            gradient = current[1].T @ current[0]
+            if np.linalg.norm(gradient, ord=np.inf) <= 1e-6 or (
+                relative_improvement <= 1e-9 and np.linalg.norm(step) <= 1e-6
+            ):
+                converged = True
+                break
+        else:
+            damping = min(damping * 10.0, 1e12)
+    if not converged:
+        return (
+            parameters,
+            current,
+            attempted,
+            accepted,
+            "iteration_limit" if accepted else "no_accepted_step",
+        )
+    if not accepted and attempted:
+        return parameters, current, attempted, accepted, "no_accepted_step"
+    return parameters, current, attempted, accepted, None
+
+
+def _marginal_epoch_chi2(raw_residual: np.ndarray, covariance: np.ndarray) -> np.ndarray:
+    n = len(raw_residual) // 2
+    result = np.empty(n, dtype=np.float64)
+    for index in range(n):
+        block = covariance[2 * index : 2 * index + 2, 2 * index : 2 * index + 2]
+        r = raw_residual[2 * index : 2 * index + 2]
+        result[index] = float(r @ np.linalg.solve(block, r))
+    return result
+
+
+def _original_joint_chi2(raw_residual: np.ndarray, covariance: np.ndarray, count: int) -> float:
+    r = raw_residual[: 2 * count]
+    c = covariance[: 2 * count, : 2 * count]
+    return float(r @ np.linalg.solve(c, r))
+
+
+def _chart_seed_parameters(
+    seed: PhysicalState, attributable: Attributable, assets: DynamicsAssets
+) -> np.ndarray:
+    """Recover the admissible-region coordinates represented by a fitted seed."""
+    observer_pos, observer_vel, _ = assets.observer_state(attributable.t0_tai)
+    relative = seed.position_barycentric_km - observer_pos
+    rho = float(np.linalg.norm(relative))
+    if not math.isfinite(rho) or rho <= 0:
+        raise SchemaError("stage1_seed_range_invalid")
+    direction = relative / rho
+    object_radial = float(seed.velocity_barycentric_km_s @ direction)
+    range_rate = float((object_radial - observer_vel @ direction) / (1.0 + object_radial / C_KM_S))
+    center = attributable.chart_center_icrs
+    denominator = float(direction @ center)
+    if denominator <= 0:
+        raise SchemaError("stage1_seed_outside_attributable_chart")
+    x = float(direction @ attributable.east_icrs) / denominator
+    y = float(direction @ attributable.north_icrs) / denominator
+    direction_rate = (
+        seed.velocity_barycentric_km_s * (1.0 - range_rate / C_KM_S)
+        - observer_vel
+        - range_rate * direction
+    ) / rho
+    rate_east = (
+        float(direction_rate @ attributable.east_icrs) * denominator
+        - float(direction @ attributable.east_icrs) * float(direction_rate @ center)
+    ) / denominator**2
+    rate_north = (
+        float(direction_rate @ attributable.north_icrs) * denominator
+        - float(direction @ attributable.north_icrs) * float(direction_rate @ center)
+    ) / denominator**2
+    range_au = rho / AU_KM
+    if not (0.01 <= range_au <= 50.0 and -80.0 <= range_rate <= 80.0):
+        raise SchemaError("stage1_seed_outside_closed_range_bounds")
+    return np.asarray([x, y, rate_east, rate_north, math.log(range_au), range_rate])
+
+
+def _state_from_stage1_parameters(
+    attributable: Attributable, parameters: np.ndarray, assets: DynamicsAssets
+) -> tuple[PhysicalState, np.ndarray, np.ndarray]:
+    """Build state and analytic parameter/epoch derivatives for Stage I."""
+    values = np.asarray(parameters, dtype=np.float64)
+    if values.shape != (6,) or not np.isfinite(values).all():
+        raise SchemaError("stage1_parameters_invalid")
+    x, y, rate_e, rate_n, log_rho, range_rate = map(float, values)
+    if not (math.log(0.01) <= log_rho <= math.log(50.0) and -80.0 <= range_rate <= 80.0):
+        raise SchemaError("stage1_closed_range_bounds")
+    rho_au = math.exp(log_rho)
+    state, angular_jac = chart_state_and_jacobian(
+        attributable, values[:4], rho_au, range_rate, assets
+    )
+    rho = rho_au * AU_KM
+    center, east, north = (
+        attributable.chart_center_icrs,
+        attributable.east_icrs,
+        attributable.north_icrs,
+    )
+    chart = center + x * east + y * north
+    chart_norm = float(np.linalg.norm(chart))
+    unit = chart / chart_norm
+    chart_velocity = rate_e * east + rate_n * north
+    projection = np.eye(3) - np.outer(unit, unit)
+    unit_rate = projection @ chart_velocity / chart_norm
+    _, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+    denominator = 1.0 - range_rate / C_KM_S
+    numerator = observer_velocity + range_rate * unit + rho * unit_rate
+    jacobian = np.zeros((6, 6), dtype=np.float64)
+    jacobian[:, :4] = angular_jac
+    jacobian[:3, 4] = rho * unit
+    jacobian[3:, 4] = rho * unit_rate / denominator
+    jacobian[3:, 5] = unit / denominator + numerator / (C_KM_S * denominator**2)
+    epoch_derivative = np.zeros(6, dtype=np.float64)
+    epoch_derivative[4] = -rho / C_KM_S
+    return state, jacobian, epoch_derivative
+
+
+def _evaluate_stage1_parameters(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    parameters: np.ndarray,
+    assets: DynamicsAssets,
+    obs: tuple[np.ndarray, ...],
+    propagation_options: dict[str, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, PhysicalState, np.ndarray, int, int, int]:
+    state, initial_jacobian, epoch_derivative = _state_from_stage1_parameters(
+        attributable, parameters, assets
+    )
+    initial_jacobian -= np.outer(_physical_derivative(state, assets), epoch_derivative)
+    epochs_tai, directions, east, north, chol = obs
+    propagation = propagate(
+        state,
+        tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
+        assets,
+        **(propagation_options or {}),
+    )
+    raw_residual = np.zeros(2 * len(epochs_tai), dtype=np.float64)
+    raw_jacobian = np.zeros((2 * len(epochs_tai), 6), dtype=np.float64)
+    light_iterations = 0
+    for index, epoch in enumerate(epochs_tai):
+        observer_pos, _, _ = assets.observer_state(epoch)
+        prediction = predict_observation(propagation, epoch, observer_pos, assets)
+        coords, jac_state = _gnomonic_residual_and_jacobian(
+            prediction.unit_icrs,
+            prediction.jacobian_unit_wrt_initial_state,
+            directions[index],
+            east[index],
+            north[index],
+        )
+        raw_residual[2 * index : 2 * index + 2] = coords
+        raw_jacobian[2 * index : 2 * index + 2] = jac_state @ initial_jacobian
+        light_iterations += prediction.light_time_iterations
+    return (
+        np.linalg.solve(chol, raw_residual),
+        np.linalg.solve(chol, raw_jacobian),
+        state,
+        raw_residual,
+        propagation.rhs_calls,
+        propagation.integration_count,
+        light_iterations,
+    )
+
+
+def _mode_covariance(
+    jacobian: np.ndarray, step_scales: np.ndarray, *, relative_rank_cutoff: float
+) -> tuple[np.ndarray | None, int, np.ndarray]:
+    if not math.isfinite(relative_rank_cutoff) or relative_rank_cutoff <= 0:
+        raise SchemaError("validated_rank_threshold_required")
+    _, singular, vt = np.linalg.svd(jacobian, full_matrices=False)
+    if not len(singular) or singular[0] <= 0:
+        return None, 0, singular
+    rank = int(np.sum(singular / singular[0] >= relative_rank_cutoff))
+    if rank != jacobian.shape[1]:
+        return None, rank, singular
+    inverse = (vt.T / singular**2) @ vt
+    covariance = step_scales[:, None] * inverse * step_scales[None, :]
+    return covariance, rank, singular
+
+
+def fit_initial_range_cell(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    range_au: float,
+    range_rate_km_s: float,
+    assets: DynamicsAssets,
+    *,
+    relative_rank_cutoff: float,
+) -> FitRecord:
+    """Fit four attributable variables at one fixed admissible-range cell."""
+    ra, dec, covariance, order = _validate_batch(batch)
+    obs_dirs, obs_east, obs_north = _observation_bases(ra, dec)
+    sorted_epochs = tuple(np.asarray(batch.tai_epochs, dtype=object)[order])
+    chol = np.linalg.cholesky(covariance)
+    obs = (sorted_epochs, obs_dirs, obs_east, obs_north, chol)
+    parameter_scale = np.array([ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0])
+    base = attributable.chart_parameters.copy()
+    cumulative = {"rhs": 0, "integrations": 0, "light": 0}
+
+    def evaluate(q: np.ndarray) -> tuple:
+        result = _evaluate_initial_parameters(
+            batch, attributable, base + q * parameter_scale, range_au, range_rate_km_s, assets, obs
+        )
+        cumulative["rhs"] += result[4]
+        cumulative["integrations"] += result[5]
+        cumulative["light"] += result[6]
+        return result[0], result[1] * parameter_scale[None, :], result[2], result[3]
+
+    q, current, attempted, accepted, failure = _lm_solve(evaluate, 4)
+    if failure or not current:
+        return FitRecord(
+            "rejected",
+            None,
+            q,
+            np.empty(0),
+            None,
+            None,
+            0,
+            np.empty(0),
+            attempted,
+            accepted,
+            cumulative["rhs"],
+            cumulative["integrations"],
+            cumulative["light"],
+            failure,
+        )
+    # The final accepted solution is independently re-evaluated and charged.
+    current = evaluate(q)
+    residual, jacobian, state, raw_residual = current
+    covariance_mode, rank, singular = _mode_covariance(
+        jacobian, parameter_scale, relative_rank_cutoff=relative_rank_cutoff
+    )
+    rho_geo, hill, energy = earth_hill_and_energy(state, state.epoch_tdb, assets)
+    if rank != 4:
+        status, failure = "insufficient", "unconstrained_angular_direction"
+    elif rho_geo <= hill:
+        status, failure = "excluded", "inside_earth_hill_radius_at_e0"
+    elif energy >= 0:
+        status, failure = "excluded", "unbound_heliocentric_energy_at_e0"
+    elif float(residual @ residual) > 18.47:
+        status, failure = "rejected", "original_joint_chi2_gate"
+    elif np.any(_marginal_epoch_chi2(raw_residual, covariance) > 9.0):
+        status, failure = "rejected", "original_member_standardized_radial_gate"
+    else:
+        status, failure = "supported", None
+    return FitRecord(
+        status,
+        state,
+        q,
+        residual,
+        float(residual @ residual),
+        covariance_mode,
+        rank,
+        singular,
+        attempted,
+        accepted,
+        cumulative["rhs"],
+        cumulative["integrations"],
+        cumulative["light"],
+        failure,
+    )
+
+
+def fit_stage1_seed(
+    batch: AstrometryBatch,
+    seed: PhysicalState,
+    assets: DynamicsAssets,
+    *,
+    relative_rank_cutoff: float,
+    max_steps: int = 25,
+) -> FitRecord:
+    """Refit angular state, log range, and range rate for a measured Stage-I link."""
+    ra, dec, covariance, order = _validate_batch(batch)
+    if len(batch.original_exposure_ids) != 4 or not set(batch.original_exposure_ids).issubset(
+        batch.exposure_ids
+    ):
+        raise SchemaError("stage1_original_exposure_identity_required")
+    sorted_ids = np.asarray(batch.exposure_ids, dtype=object)[order]
+    original_mask = np.isin(sorted_ids, np.asarray(batch.original_exposure_ids, dtype=object))
+    if int(original_mask.sum()) != 4 or int((~original_mask).sum()) < 1:
+        raise SchemaError("stage1_requires_four_original_and_new_measurements")
+    obs_dirs, obs_east, obs_north = _observation_bases(ra, dec)
+    sorted_epochs = tuple(np.asarray(batch.tai_epochs, dtype=object)[order])
+    chol = np.linalg.cholesky(covariance)
+    obs = (sorted_epochs, obs_dirs, obs_east, obs_north, chol)
+    raw_covariance = np.asarray(batch.covariance_arcsec2, dtype=np.float64)
+    if raw_covariance.shape == (len(batch.tai_epochs), 2, len(batch.tai_epochs), 2):
+        raw_covariance = raw_covariance.reshape(
+            2 * len(batch.tai_epochs), 2 * len(batch.tai_epochs)
+        )
+    raw_ids = np.asarray(batch.exposure_ids, dtype=object)
+    original_indices = np.asarray(
+        [int(np.flatnonzero(raw_ids == name)[0]) for name in batch.original_exposure_ids],
+        dtype=int,
+    )
+    original_coords = np.ravel(np.column_stack((2 * original_indices, 2 * original_indices + 1)))
+    original_batch = AstrometryBatch(
+        tai_epochs=tuple(np.asarray(batch.tai_epochs, dtype=object)[original_indices]),
+        ra_rad=np.asarray(batch.ra_rad)[original_indices],
+        dec_rad=np.asarray(batch.dec_rad)[original_indices],
+        covariance_arcsec2=raw_covariance[np.ix_(original_coords, original_coords)],
+        exposure_ids=tuple(batch.exposure_ids[index] for index in original_indices),
+        parent_sha256=batch.parent_sha256,
+        astrometric_convention=batch.astrometric_convention,
+        original_exposure_ids=batch.original_exposure_ids,
+    )
+    attributable = build_attributable(original_batch, assets)
+    parameters0 = _chart_seed_parameters(seed, attributable, assets)
+    parameter_scale = np.asarray(
+        [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
+    )
+    cumulative = {"rhs": 0, "integrations": 0, "light": 0}
+
+    def evaluate(q: np.ndarray) -> tuple:
+        result = _evaluate_stage1_parameters(
+            batch, attributable, parameters0 + q * parameter_scale, assets, obs
+        )
+        cumulative["rhs"] += result[4]
+        cumulative["integrations"] += result[5]
+        cumulative["light"] += result[6]
+        return result[0], result[1] * parameter_scale[None, :], result[2], result[3]
+
+    def project(q: np.ndarray) -> np.ndarray:
+        values = parameters0 + q * parameter_scale
+        values[4] = np.clip(values[4], math.log(0.01), math.log(50.0))
+        values[5] = np.clip(values[5], -80.0, 80.0)
+        return (values - parameters0) / parameter_scale
+
+    q, current, attempted, accepted, failure = _lm_solve(
+        evaluate, 6, max_steps=max_steps, project=project
+    )
+    if failure or not current:
+        return FitRecord(
+            "rejected",
+            None,
+            q,
+            np.empty(0),
+            None,
+            None,
+            0,
+            np.empty(0),
+            attempted,
+            accepted,
+            cumulative["rhs"],
+            cumulative["integrations"],
+            cumulative["light"],
+            failure,
+        )
+    current = evaluate(q)
+    residual, jacobian, state, raw_residual = current
+    covariance_mode, rank, singular = _mode_covariance(
+        jacobian, parameter_scale, relative_rank_cutoff=relative_rank_cutoff
+    )
+    rho_geo, hill, energy = earth_hill_and_energy(state, state.epoch_tdb, assets)
+    original_positions = np.flatnonzero(original_mask)
+    original_coordinate_indices = np.ravel(
+        np.column_stack((2 * original_positions, 2 * original_positions + 1))
+    )
+    original_covariance = covariance[
+        np.ix_(original_coordinate_indices, original_coordinate_indices)
+    ]
+    original_residual = raw_residual[original_coordinate_indices]
+    original_member_chi2 = _marginal_epoch_chi2(original_residual, original_covariance)
+    stage1_positions = np.flatnonzero(~original_mask)
+    stage1_chi2 = np.asarray(
+        [
+            float(
+                raw_residual[2 * index : 2 * index + 2]
+                @ np.linalg.solve(
+                    covariance[2 * index : 2 * index + 2, 2 * index : 2 * index + 2],
+                    raw_residual[2 * index : 2 * index + 2],
+                )
+            )
+            for index in stage1_positions
+        ]
+    )
+    rho, rate = _state_range_and_rate(state, attributable.t0_tai, assets)
+    if rank != 6:
+        status, failure = "insufficient", "unconstrained_stage1_direction"
+    elif not (0.01 <= rho <= 50.0 and -80.0 <= rate <= 80.0):
+        status, failure = "excluded", "closed_range_rate_bounds"
+    elif rho_geo <= hill:
+        status, failure = "excluded", "inside_earth_hill_radius_at_e0"
+    elif energy >= 0:
+        status, failure = "excluded", "unbound_heliocentric_energy_at_e0"
+    elif _original_joint_chi2(original_residual, original_covariance, 4) > 18.47:
+        status, failure = "rejected", "stage1_original_joint_chi2_gate"
+    elif np.any(original_member_chi2 > 9.0):
+        status, failure = "rejected", "original_member_standardized_radial_gate"
+    elif np.any(stage1_chi2 > 9.21034):
+        status, failure = "rejected", "stage1_per_exposure_compatibility_gate"
+    else:
+        status, failure = "supported", None
+    return FitRecord(
+        status,
+        state,
+        q,
+        residual,
+        float(residual @ residual),
+        covariance_mode,
+        rank,
+        singular,
+        attempted,
+        accepted,
+        cumulative["rhs"],
+        cumulative["integrations"],
+        cumulative["light"],
+        failure,
+    )
+
+
+def fit_seed(
+    batch: AstrometryBatch,
+    seed: PhysicalState | tuple[Attributable, float, float],
+    assets: DynamicsAssets,
+    *,
+    fit_radial: bool,
+    relative_rank_cutoff: float,
+) -> FitRecord:
+    if fit_radial:
+        if isinstance(seed, tuple):
+            seed_state = seed_state_fn(*seed, assets)
+        else:
+            seed_state = seed
+        return fit_stage1_seed(batch, seed_state, assets, relative_rank_cutoff=relative_rank_cutoff)
+    if not isinstance(seed, tuple) or len(seed) != 3:
+        raise SchemaError("initial_fit_requires_attributable_range_and_rate")
+    return fit_initial_range_cell(
+        batch, seed[0], seed[1], seed[2], assets, relative_rank_cutoff=relative_rank_cutoff
+    )
+
+
+# Avoid shadowing the public seed_state name in fit_seed's tuple dispatch.
+seed_state_fn = seed_state
+
+
+def earth_hill_and_energy(
+    state: PhysicalState, epoch_tdb: Time, assets: DynamicsAssets
+) -> tuple[float, float, float]:
+    """Return geocentric distance, Hill radius and heliocentric specific energy at e0."""
+    object_pos = state.position_barycentric_km
+    object_vel = state.velocity_barycentric_km_s
+    earth_pos, _ = assets.body_state(399, epoch_tdb)
+    sun_pos, sun_vel = assets.body_state(10, epoch_tdb)
+    earth_sun = np.linalg.norm(earth_pos - sun_pos)
+    rho_geo = np.linalg.norm(object_pos - earth_pos)
+    hill = shared_earth_hill_radius_km(earth_sun, assets.gm_km3_s2[399], assets.gm_km3_s2[10])
+    r = object_pos - sun_pos
+    v = object_vel - sun_vel
+    energy = 0.5 * float(v @ v) - assets.gm_km3_s2[10] / float(np.linalg.norm(r))
+    return float(rho_geo), float(hill), energy
+
+
+def validate_analytic_state_jacobian(
+    state: PhysicalState,
+    reception_epochs_tai: tuple[Time, ...],
+    assets: DynamicsAssets,
+    *,
+    steps_km: tuple[float, ...] = (1e-2, 1e-1, 1.0, 10.0),
+    tolerance_factor: float = 10.0,
+    max_step_seconds: float = 10_800.0,
+) -> dict[str, float | int | str]:
+    """Finite-difference parity oracle for the STM/light-time Jacobian only."""
+    options = {
+        "tolerance_factor": tolerance_factor,
+        "max_step_seconds": max_step_seconds,
+    }
+    tdb_epochs = tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai)
+
+    def analytic_for(propagation_options: dict[str, float]) -> np.ndarray:
+        prop = propagate(state, tdb_epochs, assets, **propagation_options)
+        rows = []
+        for tai in reception_epochs_tai:
+            observer, _, _ = assets.observer_state(tai)
+            rows.append(
+                predict_observation(prop, tai, observer, assets).jacobian_unit_wrt_initial_state
+            )
+        return np.stack(rows).reshape(-1, 6)
+
+    base_prop = propagate(state, tdb_epochs, assets, **options)
+    analytical = []
+    for tai in reception_epochs_tai:
+        observer, _, _ = assets.observer_state(tai)
+        pred = predict_observation(base_prop, tai, observer, assets)
+        analytical.append(pred.jacobian_unit_wrt_initial_state)
+    analytic_matrix = np.stack(analytical).reshape(-1, 6)
+    ordinary_matrix = analytic_for({})
+    integration_delta = float(
+        np.linalg.norm(analytic_matrix - ordinary_matrix, ord=2)
+        / max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
+    )
+    best_error = math.inf
+    best_step = math.nan
+    sweep: list[dict[str, float]] = []
+    for step in steps_km:
+        columns = []
+        for j in range(6):
+            plus_state = np.concatenate(
+                [state.position_barycentric_km, state.velocity_barycentric_km_s]
+            )
+            minus_state = plus_state.copy()
+            h = step if j < 3 else step / 1000.0
+            plus_state[j] += h
+            minus_state[j] -= h
+            values = []
+            for vector in (plus_state, minus_state):
+                perturbed = PhysicalState(vector[:3], vector[3:], state.epoch_tdb)
+                prop = propagate(
+                    perturbed,
+                    tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai),
+                    assets,
+                    **options,
+                )
+                dirs = []
+                for tai in reception_epochs_tai:
+                    observer, _, _ = assets.observer_state(tai)
+                    dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
+                values.append(np.concatenate(dirs))
+            columns.append((values[0] - values[1]) / (2 * h))
+        numeric = np.column_stack(columns)
+        denominator = max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
+        error = float(np.linalg.norm(analytic_matrix - numeric, ord=2) / denominator)
+        sweep.append({"position_step_km": float(step), "relative_spectral_error": error})
+        if error < best_error:
+            best_error, best_step = error, step
+    best_index = next(
+        index for index, row in enumerate(sweep) if row["relative_spectral_error"] == best_error
+    )
+    adjacent = [
+        float(sweep[index]["relative_spectral_error"])
+        for index in (best_index - 1, best_index + 1)
+        if 0 <= index < len(sweep)
+    ]
+    finite_difference_margin = (
+        min(abs(value - best_error) for value in adjacent) if adjacent else best_error
+    )
+    conservative_floor = best_error + finite_difference_margin + integration_delta
+    return {
+        "status": "measured",
+        "relative_spectral_error_floor": conservative_floor,
+        "minimum_fd_discrepancy": best_error,
+        "finite_difference_step_margin": finite_difference_margin,
+        "ordinary_to_tight_integration_delta": integration_delta,
+        "best_position_step_km": best_step,
+        "rank_cutoff_minimum_factor": 1000.0,
+        "rank_cutoff_minimum": conservative_floor * 1000.0,
+        "tolerance_factor": tolerance_factor,
+        "max_step_seconds": max_step_seconds,
+        "sweep": sweep,
+    }
+
+
+def validate_stage1_refit_jacobian(
+    batch: AstrometryBatch,
+    seed: PhysicalState,
+    assets: DynamicsAssets,
+    *,
+    scaled_steps: tuple[float, ...] = (1e-2, 1e-3, 1e-4),
+    tolerance_factor: float = 10.0,
+    max_step_seconds: float = 10_800.0,
+) -> dict[str, object]:
+    """Validate the full seeded-stage parameter chain against finite differences."""
+    if len(batch.original_exposure_ids) != 4:
+        raise SchemaError("stage1_original_exposure_identity_required")
+    raw_covariance = np.asarray(batch.covariance_arcsec2, dtype=np.float64)
+    if raw_covariance.shape == (len(batch.tai_epochs), 2, len(batch.tai_epochs), 2):
+        raw_covariance = raw_covariance.reshape(
+            2 * len(batch.tai_epochs), 2 * len(batch.tai_epochs)
+        )
+    raw_ids = np.asarray(batch.exposure_ids, dtype=object)
+    original_indices = np.asarray(
+        [int(np.flatnonzero(raw_ids == name)[0]) for name in batch.original_exposure_ids],
+        dtype=int,
+    )
+    original_coordinates = np.ravel(
+        np.column_stack((2 * original_indices, 2 * original_indices + 1))
+    )
+    original = AstrometryBatch(
+        tai_epochs=tuple(np.asarray(batch.tai_epochs, dtype=object)[original_indices]),
+        ra_rad=np.asarray(batch.ra_rad)[original_indices],
+        dec_rad=np.asarray(batch.dec_rad)[original_indices],
+        covariance_arcsec2=raw_covariance[np.ix_(original_coordinates, original_coordinates)],
+        exposure_ids=tuple(batch.exposure_ids[index] for index in original_indices),
+        parent_sha256=batch.parent_sha256,
+        astrometric_convention=batch.astrometric_convention,
+        original_exposure_ids=batch.original_exposure_ids,
+    )
+    attributable = build_attributable(original, assets)
+    parameters = _chart_seed_parameters(seed, attributable, assets)
+    scales = np.asarray(
+        [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
+    )
+    ra, dec, covariance, order = _validate_batch(batch)
+    sorted_epochs = tuple(np.asarray(batch.tai_epochs, dtype=object)[order])
+    obs_dirs, obs_east, obs_north = _observation_bases(ra, dec)
+    obs = (sorted_epochs, obs_dirs, obs_east, obs_north, np.linalg.cholesky(covariance))
+    options = {"tolerance_factor": tolerance_factor, "max_step_seconds": max_step_seconds}
+    baseline = _evaluate_stage1_parameters(batch, attributable, parameters, assets, obs, options)
+    analytic = baseline[1] * scales[None, :]
+    ordinary = _evaluate_stage1_parameters(batch, attributable, parameters, assets, obs)
+    ordinary_jacobian = ordinary[1] * scales[None, :]
+    integration_delta = float(
+        np.linalg.norm(analytic - ordinary_jacobian, ord=2)
+        / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
+    )
+    sweep: list[dict[str, object]] = []
+    for step in scaled_steps:
+        numeric = np.empty_like(analytic)
+        for column in range(6):
+            delta = np.zeros(6)
+            delta[column] = step * scales[column]
+            plus = _evaluate_stage1_parameters(
+                batch, attributable, parameters + delta, assets, obs, options
+            )[0]
+            minus = _evaluate_stage1_parameters(
+                batch, attributable, parameters - delta, assets, obs, options
+            )[0]
+            numeric[:, column] = (plus - minus) / (2.0 * step)
+        error = float(
+            np.linalg.norm(analytic - numeric, ord=2)
+            / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
+        )
+        sweep.append({"scaled_step": step, "relative_spectral_error": error})
+    errors = [float(row["relative_spectral_error"]) for row in sweep]
+    best_index = int(np.argmin(errors))
+    adjacent = [
+        errors[index] for index in (best_index - 1, best_index + 1) if 0 <= index < len(errors)
+    ]
+    finite_difference_margin = (
+        min(abs(value - errors[best_index]) for value in adjacent)
+        if adjacent
+        else errors[best_index]
+    )
+    floor = errors[best_index] + finite_difference_margin + integration_delta
+    return {
+        "status": "measured",
+        "relative_spectral_error_floor": floor,
+        "rank_cutoff_minimum": 1000.0 * floor,
+        "minimum_fd_discrepancy": errors[best_index],
+        "finite_difference_step_margin": finite_difference_margin,
+        "ordinary_to_tight_integration_delta": integration_delta,
+        "sweep": sweep,
+    }
+
+
+def initial_mode_state_covariance(
+    attributable: Attributable,
+    parameters: np.ndarray,
+    range_au: float,
+    range_rate_km_s: float,
+    covariance_parameters: np.ndarray,
+    assets: DynamicsAssets,
+) -> tuple[PhysicalState, np.ndarray]:
+    """Map a fixed-range four-parameter covariance to Cartesian state."""
+    state, jacobian = chart_state_and_jacobian(
+        attributable, parameters, range_au, range_rate_km_s, assets
+    )
+    covariance = np.asarray(covariance_parameters, dtype=np.float64)
+    if covariance.shape != (4, 4) or not np.isfinite(covariance).all():
+        raise SchemaError("initial_mode_covariance_invalid")
+    result = jacobian @ covariance @ jacobian.T
+    return state, (result + result.T) / 2.0
+
+
+def stage1_mode_state_covariance(
+    attributable: Attributable,
+    parameters: np.ndarray,
+    covariance_parameters: np.ndarray,
+    assets: DynamicsAssets,
+) -> tuple[PhysicalState, np.ndarray]:
+    """Map the full Stage-I covariance to one fixed Cartesian epoch."""
+    state, jacobian, epoch_derivative = _state_from_stage1_parameters(
+        attributable, parameters, assets
+    )
+    jacobian -= np.outer(_physical_derivative(state, assets), epoch_derivative)
+    covariance = np.asarray(covariance_parameters, dtype=np.float64)
+    if covariance.shape != (6, 6) or not np.isfinite(covariance).all():
+        raise SchemaError("stage1_mode_covariance_invalid")
+    result = jacobian @ covariance @ jacobian.T
+    return state, (result + result.T) / 2.0
+
+
+def propagate_sigma_point_envelope(
+    state: PhysicalState,
+    covariance_state: np.ndarray,
+    epochs_tai: tuple[Time, ...],
+    assets: DynamicsAssets,
+    *,
+    numerical_tolerance_arcsec: float = 0.01,
+) -> PredictionEnvelopeWork:
+    """Measure nonlinear 13-point prediction spread without claiming continuum coverage."""
+    covariance = np.asarray(covariance_state, dtype=np.float64)
+    if (
+        covariance.shape != (6, 6)
+        or not np.isfinite(covariance).all()
+        or not epochs_tai
+        or any(epoch.scale != "tai" or not epoch.isscalar for epoch in epochs_tai)
+        or not math.isfinite(numerical_tolerance_arcsec)
+        or numerical_tolerance_arcsec <= 0
+    ):
+        raise SchemaError("prediction_envelope_input_invalid")
+    covariance = (covariance + covariance.T) / 2.0
+    try:
+        root = np.linalg.cholesky(covariance)
+    except np.linalg.LinAlgError as error:
+        raise SchemaError("prediction_envelope_covariance_not_positive_definite") from error
+    offsets = [np.zeros(6)]
+    for column in range(6):
+        offsets.extend((3.0 * root[:, column], -3.0 * root[:, column]))
+    offsets_array = np.asarray(offsets)
+    central_propagation = propagate(
+        state, tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai), assets
+    )
+    central_predictions: list[ObservationPrediction] = []
+    observer_positions: list[np.ndarray] = []
+    for epoch in epochs_tai:
+        observer, _, _ = assets.observer_state(epoch)
+        observer_positions.append(observer)
+        central_predictions.append(
+            predict_observation(central_propagation, epoch, observer, assets)
+        )
+    predictions = [[prediction.unit_icrs for prediction in central_predictions]]
+    rhs_calls = central_propagation.rhs_calls
+    integrations = central_propagation.integration_count
+    light_iterations = sum(item.light_time_iterations for item in central_predictions)
+    for offset in offsets_array[1:]:
+        sigma_state = PhysicalState(
+            state.position_barycentric_km + offset[:3],
+            state.velocity_barycentric_km_s + offset[3:],
+            state.epoch_tdb,
+        )
+        sigma_propagation = propagate(
+            sigma_state,
+            tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
+            assets,
+        )
+        rhs_calls += sigma_propagation.rhs_calls
+        integrations += sigma_propagation.integration_count
+        current = []
+        for epoch, observer in zip(epochs_tai, observer_positions, strict=True):
+            prediction = predict_observation(sigma_propagation, epoch, observer, assets)
+            current.append(prediction.unit_icrs)
+            light_iterations += prediction.light_time_iterations
+        predictions.append(current)
+
+    samples: list[PredictionEnvelopeSample] = []
+    any_outside = False
+    tolerance_rad = numerical_tolerance_arcsec * ARCSEC_RAD
+    for index, (epoch, center) in enumerate(zip(epochs_tai, central_predictions, strict=True)):
+        _, east, north = _direction_and_basis(center.ra_rad, center.dec_rad)
+        jacobian = np.vstack(
+            [
+                east @ center.jacobian_unit_wrt_initial_state,
+                north @ center.jacobian_unit_wrt_initial_state,
+            ]
+        )
+        angular_covariance = jacobian @ covariance @ jacobian.T
+        angular_covariance = (angular_covariance + angular_covariance.T) / 2.0
+        try:
+            inverse = np.linalg.inv(angular_covariance)
+        except np.linalg.LinAlgError as error:
+            raise SchemaError("prediction_angular_covariance_singular") from error
+        maximum_radius = 0.0
+        outward_scale = 1.0
+        for units in predictions[1:]:
+            direction = units[index]
+            denominator = float(direction @ center.unit_icrs)
+            if denominator <= 0:
+                raise SchemaError("sigma_point_outside_local_angular_chart")
+            displacement = np.asarray(
+                [direction @ east / denominator, direction @ north / denominator]
+            )
+            norm = float(np.linalg.norm(displacement))
+            radius2 = float(displacement @ inverse @ displacement)
+            radius = math.sqrt(max(radius2, 0.0))
+            maximum_radius = max(maximum_radius, radius)
+            boundary = 3.0 * norm / radius if radius > 0 else math.inf
+            gap = norm - boundary
+            if gap > tolerance_rad:
+                any_outside = True
+                outward_scale = max(outward_scale, radius / 3.0)
+        samples.append(
+            PredictionEnvelopeSample(
+                epoch_tai=epoch,
+                center_ra_rad=center.ra_rad,
+                center_dec_rad=center.dec_rad,
+                covariance_east_north_rad2=angular_covariance * outward_scale**2,
+                maximum_sigma_point_mahalanobis_radius=maximum_radius,
+                outward_scale=outward_scale,
+            )
+        )
+    return PredictionEnvelopeWork(
+        samples=tuple(samples),
+        status="nonlinear_sigma_points_require_outward_expansion"
+        if any_outside
+        else "linear_ellipse_contains_sigma_points",
+        rhs_calls=rhs_calls,
+        integrations=integrations,
+        light_time_iterations=light_iterations,
+        sigma_point_count=len(offsets_array),
+        containment_claim="deterministic 13-point check only; continuous and intersample containment still require a certified bound",
+    )

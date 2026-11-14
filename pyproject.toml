@@ -15,6 +15,7 @@ dependencies = [
     "pillow>=10,<13",
     "scipy>=1.14,<2",
     "sep==1.4.1",
+    "jplephem==2.24",
 ]
 
 [dependency-groups]
