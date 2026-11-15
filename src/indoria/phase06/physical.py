@@ -120,6 +120,8 @@ class FitRecord:
     integrations: int
     light_time_iterations: int
     failure: str | None
+    convergence: str = "ordinary"
+    jacobian: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -666,6 +668,9 @@ def _lm_solve(
     *,
     max_steps: int = 25,
     project: Callable[[np.ndarray], np.ndarray] | None = None,
+    numerical_floor_delta_r: float | None = None,
+    numerical_floor_objective_margin: float = 0.0,
+    relative_rank_cutoff: float | None = None,
 ) -> tuple[np.ndarray, tuple, int, int, str | None]:
     parameters = np.zeros(parameter_count, dtype=np.float64)
     try:
@@ -712,6 +717,42 @@ def _lm_solve(
                 converged = True
                 break
         else:
+            if (
+                numerical_floor_delta_r is not None
+                and relative_rank_cutoff is not None
+                and math.isfinite(numerical_floor_delta_r)
+                and numerical_floor_delta_r >= 0.0
+                and math.isfinite(numerical_floor_objective_margin)
+                and numerical_floor_objective_margin >= 0.0
+                and math.isfinite(trial_objective)
+                and trial
+            ):
+                delta = float(numerical_floor_delta_r)
+                ambiguity = 2.0 * np.linalg.norm(current[0]) * delta + delta * delta
+                objective_increase = trial_objective - objective
+                state = trial[2]
+                singular = np.linalg.svd(trial[1], compute_uv=False)
+                rank = (
+                    int(np.sum(singular / singular[0] >= relative_rank_cutoff))
+                    if len(singular) and singular[0] > 0.0
+                    else 0
+                )
+                trial_gradient = trial[1].T @ trial[0]
+                finite_state = (
+                    isinstance(state, PhysicalState)
+                    and np.isfinite(state.position_barycentric_km).all()
+                    and np.isfinite(state.velocity_barycentric_km_s).all()
+                )
+                if (
+                    0.0 <= objective_increase <= ambiguity + numerical_floor_objective_margin
+                    and finite_state
+                    and rank == parameter_count
+                    and np.isfinite(trial_gradient).all()
+                    and np.linalg.norm(trial_gradient, ord=np.inf) <= 1e-6
+                ):
+                    parameters, current, objective = trial_parameters, trial, trial_objective
+                    accepted += 1
+                    return parameters, current, attempted, accepted, "converged_numerical_floor"
             damping = min(damping * 10.0, 1e12)
     if not converged:
         return (
@@ -888,6 +929,10 @@ def fit_initial_range_cell(
     assets: DynamicsAssets,
     *,
     relative_rank_cutoff: float,
+    tolerance_factor: float = 1.0,
+    max_step_seconds: float = 21600.0,
+    numerical_floor_delta_r: float | None = None,
+    numerical_floor_objective_margin: float = 0.0,
 ) -> FitRecord:
     """Fit four attributable variables at one fixed admissible-range cell."""
     ra, dec, covariance, order = _validate_batch(batch)
@@ -901,14 +946,30 @@ def fit_initial_range_cell(
 
     def evaluate(q: np.ndarray) -> tuple:
         result = _evaluate_initial_parameters(
-            batch, attributable, base + q * parameter_scale, range_au, range_rate_km_s, assets, obs
+            batch,
+            attributable,
+            base + q * parameter_scale,
+            range_au,
+            range_rate_km_s,
+            assets,
+            obs,
+            {"tolerance_factor": tolerance_factor, "max_step_seconds": max_step_seconds},
         )
         cumulative["rhs"] += result[4]
         cumulative["integrations"] += result[5]
         cumulative["light"] += result[6]
         return result[0], result[1] * parameter_scale[None, :], result[2], result[3]
 
-    q, current, attempted, accepted, failure = _lm_solve(evaluate, 4)
+    q, current, attempted, accepted, failure = _lm_solve(
+        evaluate,
+        4,
+        numerical_floor_delta_r=numerical_floor_delta_r,
+        numerical_floor_objective_margin=numerical_floor_objective_margin,
+        relative_rank_cutoff=relative_rank_cutoff,
+    )
+    convergence = "ordinary"
+    if failure == "converged_numerical_floor":
+        convergence, failure = "converged_numerical_floor", None
     if failure or not current:
         return FitRecord(
             "rejected",
@@ -960,6 +1021,8 @@ def fit_initial_range_cell(
         cumulative["integrations"],
         cumulative["light"],
         failure,
+        convergence,
+        jacobian.copy(),
     )
 
 
@@ -970,6 +1033,8 @@ def fit_stage1_seed(
     *,
     relative_rank_cutoff: float,
     max_steps: int = 25,
+    tolerance_factor: float = 1.0,
+    max_step_seconds: float = 21600.0,
 ) -> FitRecord:
     """Refit angular state, log range, and range rate for a measured Stage-I link."""
     ra, dec, covariance, order = _validate_batch(batch)
@@ -1015,7 +1080,12 @@ def fit_stage1_seed(
 
     def evaluate(q: np.ndarray) -> tuple:
         result = _evaluate_stage1_parameters(
-            batch, attributable, parameters0 + q * parameter_scale, assets, obs
+            batch,
+            attributable,
+            parameters0 + q * parameter_scale,
+            assets,
+            obs,
+            {"tolerance_factor": tolerance_factor, "max_step_seconds": max_step_seconds},
         )
         cumulative["rhs"] += result[4]
         cumulative["integrations"] += result[5]
@@ -1108,6 +1178,8 @@ def fit_stage1_seed(
         cumulative["integrations"],
         cumulative["light"],
         failure,
+        "ordinary",
+        jacobian.copy(),
     )
 
 

@@ -93,6 +93,31 @@ class DynamicsAssets:
         jd1, jd2 = _tdb_parts(tdb)
         return _body_state_direct(body, jd1, jd2, self.kernel)
 
+    def body_positions_packed(
+        self, bodies: tuple[int, ...], jd1: np.ndarray, jd2: np.ndarray
+    ) -> np.ndarray:
+        """Return packed SSB body positions [km] at vector two-part TDB epochs.
+
+        The result has shape ``(epoch, body, xyz)``.  This position-only API is
+        the dynamics hot path; it deliberately does not calculate velocities.
+        """
+        first = np.asarray(jd1, dtype=np.float64)
+        second = np.asarray(jd2, dtype=np.float64)
+        if (
+            first.ndim != 1
+            or second.shape != first.shape
+            or not np.isfinite(first).all()
+            or not np.isfinite(second).all()
+        ):
+            raise SchemaError("packed_ephemeris_epoch_shape_invalid")
+        if (
+            not bodies
+            or len(set(bodies)) != len(bodies)
+            or not set(bodies).issubset(REQUIRED_BODIES)
+        ):
+            raise SchemaError("packed_ephemeris_body_order_invalid")
+        return _body_positions_packed(bodies, first, second, self.segments)
+
     def observer_state(self, tai: Time) -> tuple[np.ndarray, np.ndarray, Time]:
         """Return I41 barycentric state at an exact TAI reception instant."""
         if not isinstance(tai, Time) or not tai.isscalar or tai.scale != "tai":
@@ -383,6 +408,58 @@ def _body_state_cached(
         return _evaluate_segment(segments[(0, body)], jd1, jd2)
     except KeyError as error:
         raise IsolationError(f"de440_body_unavailable:{body}") from error
+
+
+def _evaluate_segment_positions_packed(
+    segment: SegmentCache, jd1: np.ndarray, jd2: np.ndarray
+) -> np.ndarray:
+    delta = (jd1 - segment.initial_jd) + jd2
+    if np.any(delta < -1e-10) or np.any(delta > segment.end_jd - segment.initial_jd + 1e-10):
+        raise IsolationError("cached_spk_segment_out_of_range")
+    delta = np.clip(delta, 0.0, segment.end_jd - segment.initial_jd)
+    raw_index = delta / segment.interval_days
+    index = np.floor(raw_index).astype(np.int64)
+    final = index == segment.coefficients_km.shape[0]
+    index[final] -= 1
+    fraction = raw_index - index
+    fraction[final] = 1.0
+    if np.any(index < 0) or np.any(index >= segment.coefficients_km.shape[0]):
+        raise IsolationError("cached_spk_record_index_out_of_range")
+    x = 2.0 * fraction - 1.0
+    coefficients = segment.coefficients_km[index]
+    # Vectorized Clenshaw recurrence over epoch and Cartesian axes.
+    b1 = np.zeros((len(jd1), 3), dtype=np.float64)
+    b2 = np.zeros_like(b1)
+    for order in range(coefficients.shape[2] - 1, 0, -1):
+        b0 = coefficients[:, :, order] + 2.0 * x[:, None] * b1 - b2
+        b2, b1 = b1, b0
+    return np.ascontiguousarray(coefficients[:, :, 0] + x[:, None] * b1 - b2)
+
+
+def _body_positions_packed(
+    bodies: tuple[int, ...],
+    jd1: np.ndarray,
+    jd2: np.ndarray,
+    segments: dict[tuple[int, int], SegmentCache],
+) -> np.ndarray:
+    result = np.empty((len(jd1), len(bodies), 3), dtype=np.float64)
+    cache: dict[tuple[int, int], np.ndarray] = {}
+
+    def segment(center: int, target: int) -> np.ndarray:
+        key = (center, target)
+        if key not in cache:
+            try:
+                cache[key] = _evaluate_segment_positions_packed(segments[key], jd1, jd2)
+            except KeyError as error:
+                raise IsolationError(f"de440_segment_unavailable:{center}:{target}") from error
+        return cache[key]
+
+    for column, body in enumerate(bodies):
+        if body in (301, 399):
+            result[:, column] = segment(0, 3) + segment(3, body)
+        else:
+            result[:, column] = segment(0, body)
+    return result
 
 
 def _body_state_direct(

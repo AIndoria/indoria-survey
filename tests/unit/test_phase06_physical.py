@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 from astropy.time import Time, TimeDelta
 
+from indoria.phase06.batched import coefficient_identity, integrate_batched
+from indoria.phase06.batched_fit import fit_initial_range_row, fit_stage1_batch
 from indoria.phase06.ephemeris import (
     AU_KM,
     C_KM_S,
@@ -20,6 +22,7 @@ from indoria.phase06.physical import (
     PhysicalState,
     _chart_seed_parameters,
     _direction_and_basis,
+    _lm_solve,
     build_attributable,
     chart_state_and_jacobian,
     fit_initial_range_cell,
@@ -124,6 +127,219 @@ def test_pinned_i41_site_state_uses_offline_eop_and_erfa_oracle(dynamics):
     geocentric = epoch.tdb
     assert abs((topocentric - geocentric).to_value("sec")) < 0.01
     assert dynamics.observer_state(epoch)[0].shape == (3,)
+
+
+def test_packed_body_position_api_matches_cached_and_direct_evaluators(dynamics):
+    epochs = tuple(
+        dynamics.tdb_from_tai(Time(f"2026-09-{day:02d}T00:00:00", scale="tai"))
+        for day in (14, 15, 16)
+    )
+    first = np.asarray([float(epoch.jd1) for epoch in epochs])
+    second = np.asarray([float(epoch.jd2) for epoch in epochs])
+    bodies = (10, 1, 2, 399, 301, 4, 5, 6, 7, 8)
+    packed = dynamics.body_positions_packed(bodies, first, second)
+    assert packed.shape == (3, len(bodies), 3)
+    for row, epoch in enumerate(epochs):
+        for col, body in enumerate(bodies):
+            cached = dynamics.body_state(body, epoch)[0]
+            direct = dynamics.direct_body_state(body, epoch)[0]
+            assert np.linalg.norm(packed[row, col] - cached) <= 1e-3
+            assert np.linalg.norm(packed[row, col] - direct) <= 1e-3
+
+
+def test_batched_dop853_dense_state_and_reduced_sensitivity_match_scalar(dynamics):
+    identity = coefficient_identity()
+    assert identity["source"] == "scipy.integrate._ivp.dop853_coefficients"
+    assert identity["sha256"] == "b6d7212d9b5faa6eb208d1d4cbeb5bd3b636637ad0757d6a4a8459a251ae1833"
+    t0 = Time("2026-09-15T00:00:00", scale="tai")
+    origins = tuple(
+        dynamics.tdb_from_tai(t0 + TimeDelta(offset, format="sec"))
+        for offset in (-120.0, 0.0, 240.0)
+    )
+    states = tuple(
+        _synthetic_state(dynamics, t0 + TimeDelta(offset, format="sec"))
+        for offset in (-120.0, 0.0, 240.0)
+    )
+    targets = np.asarray([-850.0, 0.0, 3600.0])
+    low = np.asarray([-1000.0, 0.0, -500.0])
+    high = np.asarray([2500.0, 2000.0, 5000.0])
+    sensitivities = np.broadcast_to(np.eye(6), (3, 6, 6)).copy()
+    batched = integrate_batched(
+        np.asarray([state.position_barycentric_km for state in states]),
+        np.asarray([state.velocity_barycentric_km_s for state in states]),
+        np.asarray([float(epoch.jd1) for epoch in origins]),
+        np.asarray([float(epoch.jd2) for epoch in origins]),
+        sensitivities,
+        low,
+        high,
+        dynamics,
+    )
+    assert not batched.fallback_indices
+    assert all(not item.failed_indices for item in batched.bucket_history)
+    sampled_state, sampled_sensitivity = batched.sample(targets)
+    replay = integrate_batched(
+        np.asarray([state.position_barycentric_km for state in states]),
+        np.asarray([state.velocity_barycentric_km_s for state in states]),
+        np.asarray([float(epoch.jd1) for epoch in origins]),
+        np.asarray([float(epoch.jd2) for epoch in origins]),
+        sensitivities,
+        low,
+        high,
+        dynamics,
+    )
+    replay_state, replay_sensitivity = replay.sample(targets)
+    assert sampled_state.tobytes() == replay_state.tobytes()
+    assert sampled_sensitivity.tobytes() == replay_sensitivity.tobytes()
+    state_only = integrate_batched(
+        np.asarray([state.position_barycentric_km for state in states]),
+        np.asarray([state.velocity_barycentric_km_s for state in states]),
+        np.asarray([float(epoch.jd1) for epoch in origins]),
+        np.asarray([float(epoch.jd2) for epoch in origins]),
+        None,
+        low,
+        high,
+        dynamics,
+    )
+    state_only_values, _ = state_only.sample(targets)
+    assert np.max(np.abs(sampled_state - state_only_values)) <= 1e-10
+    physical_scale = np.diag([1.0 / AU_KM] * 3 + [1.0 / 30.0] * 3)
+    inverse_scale = np.linalg.inv(physical_scale)
+    for index, state in enumerate(states):
+        scalar = propagate(
+            state,
+            (state.epoch_tdb + TimeDelta(float(targets[index]), format="sec"),),
+            dynamics,
+        )
+        expected_position, expected_velocity, expected_phi = scalar.sample(float(targets[index]))
+        assert np.linalg.norm(sampled_state[index, :3] * AU_KM - expected_position) <= 0.01
+        assert np.linalg.norm(sampled_state[index, 3:6] * 30.0 - expected_velocity) <= 1e-7
+        expected_scaled = physical_scale @ expected_phi @ inverse_scale
+        assert np.linalg.norm(sampled_sensitivity[index] - expected_scaled, ord=2) <= 1e-7
+
+
+def test_batched_initial_fit_matches_scalar_full_gate_result(dynamics):
+    _t0, _original_times, _truth_state, batch = _synthetic_batch(dynamics)
+    attributable = build_attributable(batch, dynamics)
+    range_au = 3.2
+    rates = np.asarray([-1.0, 0.0, 1.0])
+    scalar = tuple(
+        fit_initial_range_cell(
+            batch,
+            attributable,
+            range_au,
+            float(rate),
+            dynamics,
+            relative_rank_cutoff=1e-12,
+        )
+        for rate in rates
+    )
+    batched = fit_initial_range_row(
+        batch,
+        attributable,
+        range_au,
+        rates,
+        dynamics,
+        relative_rank_cutoff=1e-12,
+    )
+    assert tuple(record.status for record in batched.records) == tuple(
+        record.status for record in scalar
+    )
+    for actual, expected in zip(batched.records, scalar, strict=True):
+        assert actual.chi2 == pytest.approx(expected.chi2, abs=1e-6)
+        np.testing.assert_allclose(
+            actual.residual_whitened, expected.residual_whitened, rtol=0, atol=1e-6
+        )
+        np.testing.assert_allclose(actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12)
+        if actual.state is not None and expected.state is not None:
+            assert (
+                np.linalg.norm(
+                    actual.state.position_barycentric_km - expected.state.position_barycentric_km
+                )
+                <= 0.01
+            )
+
+
+def test_batched_stage1_refits_use_per_seed_epochs_and_match_scalar(dynamics):
+    _t0, _original_times, _truth_state, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original_batch = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original_batch, dynamics)
+    seeds = (
+        seed_state(attributable, 3.1, -0.5, dynamics),
+        seed_state(attributable, 3.3, 0.75, dynamics),
+    )
+    scalar = tuple(
+        fit_stage1_seed(batch, seed, dynamics, relative_rank_cutoff=1e-12) for seed in seeds
+    )
+    batched = fit_stage1_batch(
+        batch,
+        attributable,
+        seeds,
+        dynamics,
+        relative_rank_cutoff=1e-12,
+    )
+    assert tuple(record.status for record in batched.records) == tuple(
+        record.status for record in scalar
+    )
+    for actual, expected in zip(batched.records, scalar, strict=True):
+        if actual.chi2 is not None and expected.chi2 is not None:
+            assert actual.chi2 == pytest.approx(expected.chi2, abs=1e-6)
+        np.testing.assert_allclose(
+            actual.residual_whitened, expected.residual_whitened, rtol=0, atol=1e-6
+        )
+        if actual.covariance is not None and expected.covariance is not None:
+            np.testing.assert_allclose(actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12)
+
+
+def test_initial_fit_numerical_floor_accepts_only_ambiguity_bounded_trial():
+    state = PhysicalState(np.asarray([1.0, 2.0, 3.0]), np.asarray([0.1, 0.2, 0.3]), Time("2026-09-15", scale="tdb"))
+
+    def bounded_evaluation(parameters):
+        if parameters[0] == 0.0:
+            jacobian = np.asarray([[1.0]])
+        else:
+            jacobian = np.asarray([[1e-8]])
+        return np.asarray([1.0]), jacobian, state, np.asarray([0.0])
+
+    result = _lm_solve(
+        bounded_evaluation,
+        1,
+        numerical_floor_delta_r=1e-3,
+        numerical_floor_objective_margin=0.0,
+        relative_rank_cutoff=1e-12,
+    )
+    parameters, residual, attempted, accepted, convergence = result
+    assert convergence == "converged_numerical_floor"
+    assert parameters[0] != 0.0
+    assert residual[0][0] == 1.0
+    assert attempted == accepted == 1
+
+    def unbounded_evaluation(parameters):
+        if parameters[0] == 0.0:
+            residual_value = 1.0
+            jacobian = 1.0
+        else:
+            residual_value = 1.1
+            jacobian = 1e-8
+        return np.asarray([residual_value]), np.asarray([[jacobian]]), state, np.asarray([0.0])
+
+    _, _, failed_attempts, failed_accepts, failed = _lm_solve(
+        unbounded_evaluation,
+        1,
+        numerical_floor_delta_r=1e-3,
+        numerical_floor_objective_margin=0.0,
+        relative_rank_cutoff=1e-12,
+    )
+    assert failed == "no_accepted_step"
+    assert failed_attempts == 25
+    assert failed_accepts == 0
 
 
 def test_attributable_handles_ra_wrap_and_full_covariance(dynamics):

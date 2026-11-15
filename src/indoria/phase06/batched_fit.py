@@ -1,0 +1,737 @@
+"""Batched four-parameter initial and six-state Stage-I physical refits."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import numpy as np
+from astropy.time import Time
+
+from indoria.phase06.batched import integrate_batched
+from indoria.phase06.contracts import SchemaError
+from indoria.phase06.ephemeris import AU_KM, C_KM_S, DynamicsAssets
+from indoria.phase06.physical import (
+    ARCSEC_RAD,
+    AstrometryBatch,
+    Attributable,
+    FitRecord,
+    PhysicalState,
+    _chart_seed_parameters,
+    _evaluate_initial_parameters,
+    _evaluate_stage1_parameters,
+    _gnomonic_residual_and_jacobian,
+    _marginal_epoch_chi2,
+    _mode_covariance,
+    _original_joint_chi2,
+    _physical_derivative,
+    _state_from_stage1_parameters,
+    _state_range_and_rate,
+    _validate_batch,
+    _whitened_measurements,
+    chart_state_and_jacobian,
+    earth_hill_and_energy,
+)
+
+
+@dataclass(frozen=True)
+class BatchedFitWork:
+    records: tuple[FitRecord, ...]
+    active_cell_indices: tuple[int, ...]
+    shared_operations: tuple[dict[str, float | int | str], ...]
+    elapsed_cpu_seconds: float
+    fallback_cell_indices: tuple[int, ...]
+
+
+def _time_offsets(
+    epochs: tuple[Time, ...], states: list[PhysicalState], assets: DynamicsAssets
+) -> np.ndarray:
+    reception_tdb = tuple(assets.tdb_from_tai(epoch) for epoch in epochs)
+    reception_first = np.asarray([float(epoch.jd1) for epoch in reception_tdb])
+    reception_second = np.asarray([float(epoch.jd2) for epoch in reception_tdb])
+    state_first = np.asarray([float(state.epoch_tdb.jd1) for state in states])
+    state_second = np.asarray([float(state.epoch_tdb.jd2) for state in states])
+    return (
+        (reception_first[None, :] - state_first[:, None])
+        + (reception_second[None, :] - state_second[:, None])
+    ) * 86400.0
+
+
+def _predict_batch(
+    batch: AstrometryBatch,
+    epochs: tuple[Time, ...],
+    states: list[PhysicalState],
+    sensitivities_scaled: np.ndarray | None,
+    assets: DynamicsAssets,
+    observed: tuple[np.ndarray, ...],
+    base_step_seconds: float = 21600.0,
+) -> tuple[np.ndarray, np.ndarray, int, int, int, tuple[int, ...]]:
+    """Return measured-frame residuals and q-Jacobians for an active batch."""
+    count = len(states)
+    parameter_count = (
+        0 if sensitivities_scaled is None else int(sensitivities_scaled.shape[2])
+    )
+    offsets = _time_offsets(epochs, states, assets)
+    low = offsets.min(axis=1) - (50.0 * AU_KM / C_KM_S) - 1e-3
+    high = offsets.max(axis=1) + 1e-3
+    origins = [state.epoch_tdb for state in states]
+    propagation = integrate_batched(
+        np.asarray([state.position_barycentric_km for state in states]),
+        np.asarray([state.velocity_barycentric_km_s for state in states]),
+        np.asarray([float(epoch.jd1) for epoch in origins]),
+        np.asarray([float(epoch.jd2) for epoch in origins]),
+        sensitivities_scaled,
+        low,
+        high,
+        assets,
+        base_step_seconds=base_step_seconds,
+    )
+    fallback = propagation.fallback_indices
+    fallback_set = set(fallback)
+    raw_residual = np.full((count, 2 * len(epochs)), np.nan, dtype=np.float64)
+    raw_jacobian = np.full((count, 2 * len(epochs), parameter_count), np.nan, dtype=np.float64)
+    directions, east, north, chol, sorted_epochs = observed
+    light_iterations = 0
+    successful = np.asarray(
+        [index for index in range(count) if index not in fallback_set], dtype=int
+    )
+
+    for observation_index, epoch in enumerate(sorted_epochs):
+        observer_pos, _, _ = assets.observer_state(epoch)
+        reception_offset = offsets[:, observation_index]
+        initial_range = np.asarray(
+            [np.linalg.norm(state.position_barycentric_km - observer_pos) for state in states],
+            dtype=np.float64,
+        )
+        emission = reception_offset - initial_range / C_KM_S
+        converged = np.zeros(count, dtype=bool)
+        iterations = np.zeros(count, dtype=np.int64)
+        for iteration in range(1, 13):
+            position_scaled, _ = propagation.sample(emission, allow_fallback=True)
+            position = position_scaled[:, :3] * AU_KM
+            relative = position - observer_pos[None, :]
+            distance = np.linalg.norm(relative, axis=1)
+            valid = np.isfinite(distance) & (distance > 0.0)
+            direction = np.zeros_like(relative)
+            direction[valid] = relative[valid] / distance[valid, None]
+            updated = reception_offset - distance / C_KM_S
+            newly = (
+                valid
+                & ~converged
+                & (np.abs(updated - emission) <= 1e-6)
+                & np.asarray([index not in fallback_set for index in range(count)])
+            )
+            iterations[~converged & valid] = iteration
+            emission[newly] = updated[newly]
+            converged |= newly
+            emission[~converged & valid] = updated[~converged & valid]
+            if np.all(converged | np.asarray([index in fallback_set for index in range(count)])):
+                break
+        failed_light = (~converged) & np.asarray(
+            [index not in fallback_set for index in range(count)]
+        )
+        if np.any(failed_light):
+            raise SchemaError("light_time_failed_to_converge_in_batched_fit")
+        if len(successful):
+            position_scaled, sensitivity_scaled = propagation.sample(emission, allow_fallback=True)
+            position = position_scaled[:, :3] * AU_KM
+            velocity = position_scaled[:, 3:6] * 30.0
+            relative = position - observer_pos[None, :]
+            distance = np.linalg.norm(relative, axis=1)
+            unit = relative / distance[:, None]
+            final_update = offsets[:, observation_index] - distance / C_KM_S
+            if np.any(np.abs(final_update[successful] - emission[successful]) > 1e-6):
+                raise SchemaError("light_time_final_equation_not_converged")
+            sensitivity_position = sensitivity_scaled[:, :3, :] * AU_KM
+            denominator = C_KM_S + np.einsum("ni,ni->n", unit, velocity)
+            if (
+                np.any(denominator[successful] <= 0.0)
+                or not np.isfinite(denominator[successful]).all()
+            ):
+                raise SchemaError("light_time_jacobian_denominator_invalid")
+            d_emission = -np.einsum("ni,nip->np", unit, sensitivity_position) / denominator[:, None]
+            retarded_sensitivity = (
+                sensitivity_position + velocity[:, :, None] * d_emission[:, None, :]
+            )
+            projection = np.eye(3)[None, :, :] - unit[:, :, None] * unit[:, None, :]
+            direction_jacobian = (
+                np.einsum("nij,njp->nip", projection, retarded_sensitivity)
+                / distance[:, None, None]
+            )
+            for index in successful:
+                if not np.isfinite(unit[index]).all():
+                    raise SchemaError("light_time_range_invalid")
+                coords, jac = _gnomonic_residual_and_jacobian(
+                    unit[index],
+                    direction_jacobian[index],
+                    directions[observation_index],
+                    east[observation_index],
+                    north[observation_index],
+                )
+                raw_residual[index, 2 * observation_index : 2 * observation_index + 2] = coords
+                raw_jacobian[index, 2 * observation_index : 2 * observation_index + 2] = jac
+        light_iterations += int(iterations[successful].sum())
+
+    # The batch covariance is shared by cells; solve all right-hand sides in
+    # one triangular solve while retaining the full cross-exposure terms.
+    whitened = np.full_like(raw_residual, np.nan)
+    whitened_jacobian = np.full_like(raw_jacobian, np.nan)
+    if len(successful):
+        whitened[successful] = np.linalg.solve(chol, raw_residual[successful].T).T
+        if parameter_count:
+            right = raw_jacobian[successful].transpose(1, 0, 2).reshape(2 * len(epochs), -1)
+            solved = np.linalg.solve(chol, right)
+            whitened_jacobian[successful] = solved.reshape(
+                2 * len(epochs), len(successful), parameter_count
+            ).transpose(1, 0, 2)
+
+    # Any trajectory that exhausted the fixed-step schedule uses the corrected
+    # scalar DOP853 oracle. Its values replace that row in the joint batch.
+    scalar_rhs_calls = 0
+    scalar_integrations = 0
+    scalar_light_iterations = 0
+    for index in fallback:
+        if parameter_count == 4:
+            parameters = _initial_parameters_for_state(states[index], batch, assets)
+            # The caller supplies the exact parameter vector below via a private
+            # temporary attribute on the batch evaluator's closure.
+            parameters = getattr(batch, "_phase06_fallback_parameters", {}).get(index, parameters)
+            scalar = _evaluate_initial_parameters(
+                batch,
+                batch._phase06_attributable,
+                parameters,
+                float(batch._phase06_ranges[index]),
+                float(batch._phase06_rates[index]),
+                assets,
+                observed,
+            )
+            scalar_rhs_calls += int(scalar[4])
+            scalar_integrations += int(scalar[5])
+            scalar_light_iterations += int(scalar[6])
+            whitened[index] = scalar[0]
+            if parameter_count:
+                whitened_jacobian[index] = (
+                    scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
+                )
+            raw_residual[index] = scalar[3]
+        else:
+            parameters = getattr(batch, "_phase06_fallback_parameters", {})[index]
+            scalar = _evaluate_stage1_parameters(
+                batch, batch._phase06_attributable, parameters, assets, observed
+            )
+            scalar_rhs_calls += int(scalar[4])
+            scalar_integrations += int(scalar[5])
+            scalar_light_iterations += int(scalar[6])
+            whitened[index] = scalar[0]
+            if parameter_count:
+                whitened_jacobian[index] = (
+                    scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
+                )
+            raw_residual[index] = scalar[3]
+    return (
+        whitened,
+        whitened_jacobian,
+        propagation.rhs_calls + scalar_rhs_calls,
+        sum(propagation.refinement_counts.values()) + scalar_integrations,
+        light_iterations + scalar_light_iterations,
+        fallback,
+    )
+
+
+def _initial_parameters_for_state(
+    state: PhysicalState, batch: AstrometryBatch, assets: DynamicsAssets
+) -> np.ndarray:
+    # Only used if a caller omitted the exact fallback vector; normal fit
+    # evaluations attach it before entering _predict_batch.
+    return np.zeros(4, dtype=np.float64)
+
+
+def _normalize_sensitivity(jacobian: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    physical_scale = np.asarray([1.0 / AU_KM] * 3 + [1.0 / 30.0] * 3)
+    return physical_scale[None, :, None] * jacobian * scale[None, None, :]
+
+
+def _fit_batched(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    assets: DynamicsAssets,
+    ranges: np.ndarray,
+    rates: np.ndarray,
+    *,
+    relative_rank_cutoff: float,
+    stage1: bool,
+    seed_states: tuple[PhysicalState, ...] | None = None,
+    base_step_seconds: float = 21600.0,
+    numerical_floor_delta_r: float | None = None,
+    numerical_floor_objective_margin: float = 0.0,
+    max_steps: int = 25,
+) -> BatchedFitWork:
+    """Shared bounded LM implementation; inputs stay in original row order."""
+    fit_cpu_start = time.process_time()
+    n = len(ranges)
+    if n == 0 or rates.shape != (n,) or ranges.shape != (n,):
+        raise SchemaError("batched_fit_cell_shape_invalid")
+    ra, dec, covariance, order = _validate_batch(batch)
+    sorted_ids = np.asarray(batch.exposure_ids, dtype=object)[order]
+    original_mask = np.isin(sorted_ids, np.asarray(batch.original_exposure_ids, dtype=object))
+    original_positions = np.flatnonzero(original_mask)
+    stage1_positions = np.flatnonzero(~original_mask)
+    directions, east, north, chol, epochs = _whitened_measurements(
+        batch, ra, dec, covariance, order
+    )
+    observed = (directions, east, north, chol, epochs)
+    if stage1:
+        if len(batch.original_exposure_ids) != 4 or seed_states is None or len(seed_states) != n:
+            raise SchemaError("stage1_original_exposure_identity_required")
+        parameters0 = np.asarray(
+            [_chart_seed_parameters(seed, attributable, assets) for seed in seed_states],
+            dtype=np.float64,
+        )
+        parameter_scale = np.asarray(
+            [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
+        )
+    else:
+        parameters0 = np.broadcast_to(attributable.chart_parameters, (n, 4)).copy()
+        parameter_scale = np.asarray(
+            [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0]
+        )
+
+    p = len(parameter_scale)
+
+    # Python dataclasses are frozen; a local dict carries immutable fit inputs
+    # to the rare scalar fallback without changing the public observation API.
+    class _FitBatch:
+        pass
+
+    fit_batch = _FitBatch()
+    fit_batch.__dict__.update(batch.__dict__)
+    fit_batch._phase06_attributable = attributable
+    fit_batch._phase06_ranges = ranges
+    fit_batch._phase06_rates = rates
+    fit_batch._phase06_parameter_scale = parameter_scale
+
+    counters = np.zeros((n, 4), dtype=np.float64)  # CPU, RHS, integrations, light time
+    shared_operations: list[dict[str, float | int | str]] = []
+    fallback_cells: set[int] = set()
+
+    def evaluate(
+        indices: np.ndarray, q: np.ndarray, *, with_jacobian: bool
+    ) -> tuple[np.ndarray, np.ndarray, list[PhysicalState]]:
+        states: list[PhysicalState] = []
+        jacobians: list[np.ndarray] = []
+        actual_parameters: list[np.ndarray] = []
+        for local, index in enumerate(indices):
+            parameters = parameters0[index] + q[local] * parameter_scale
+            actual_parameters.append(parameters)
+            if stage1:
+                state, jacobian, epoch_derivative = _state_from_stage1_parameters(
+                    attributable, parameters, assets
+                )
+                jacobian -= np.outer(_physical_derivative(state, assets), epoch_derivative)
+            else:
+                state, jacobian = chart_state_and_jacobian(
+                    attributable, parameters, float(ranges[index]), float(rates[index]), assets
+                )
+            states.append(state)
+            jacobians.append(jacobian)
+        sens = (
+            _normalize_sensitivity(np.asarray(jacobians), parameter_scale)
+            if with_jacobian
+            else None
+        )
+        fit_batch._phase06_fallback_parameters = {
+            local: actual_parameters[local] for local in range(len(indices))
+        }
+        fit_batch._phase06_ranges = ranges[indices]
+        fit_batch._phase06_rates = rates[indices]
+        start = time.process_time()
+        residual, jacobian, rhs_calls, integrations, light, fallback = _predict_batch(
+            fit_batch, epochs, states, sens, assets, observed, base_step_seconds
+        )
+        cpu = time.process_time() - start
+        fallback_cells.update(int(indices[index]) for index in fallback)
+        shared_operations.append(
+            {
+                "operation": (
+                    "batched_stage1_augmented_evaluation"
+                    if stage1 and with_jacobian
+                    else "batched_initial_augmented_evaluation"
+                    if with_jacobian
+                    else "batched_stage1_state_only_trial"
+                    if stage1
+                    else "batched_initial_state_only_trial"
+                ),
+                "active_cell_indices": ",".join(str(int(index)) for index in indices),
+                "cpu_seconds": cpu,
+                "rhs_calls": rhs_calls,
+                "integration_attempts": integrations,
+                "light_time_iterations": light,
+            }
+        )
+        if len(indices):
+            counters[indices, 0] += cpu / len(indices)
+            counters[indices, 1] += rhs_calls / len(indices)
+            counters[indices, 2] += integrations / len(indices)
+            counters[indices, 3] += light / len(indices)
+        if not np.isfinite(residual).all() or not np.isfinite(jacobian).all():
+            raise SchemaError("batched_fit_nonfinite_evaluation")
+        return residual, jacobian, states
+
+    q = np.zeros((n, p), dtype=np.float64)
+    attempted = np.zeros(n, dtype=np.int64)
+    accepted = np.zeros(n, dtype=np.int64)
+    damping = np.full(n, 1e-3, dtype=np.float64)
+    failed = np.zeros(n, dtype=bool)
+    converged = np.zeros(n, dtype=bool)
+    convergence = np.full(n, "ordinary", dtype=object)
+    current_r, current_j, current_states = evaluate(
+        np.arange(n, dtype=int), q, with_jacobian=True
+    )
+    objective = np.einsum("ni,ni->n", current_r, current_r)
+    gradient = np.einsum("nip,ni->np", current_j, current_r)
+    converged = np.linalg.norm(gradient, ord=np.inf, axis=1) <= 1e-6
+
+    while np.any(~(converged | failed) & (attempted < max_steps)):
+        active = np.flatnonzero(~(converged | failed) & (attempted < max_steps))
+        trial_q = np.empty((len(active), p), dtype=np.float64)
+        step_norms = np.empty(len(active), dtype=np.float64)
+        for local, index in enumerate(active):
+            jac = current_j[index]
+            scale = np.maximum(np.linalg.norm(jac, axis=0), 1e-12)
+            augmented = np.vstack((jac, math.sqrt(damping[index]) * np.diag(scale)))
+            target = np.concatenate((-current_r[index], np.zeros(p)))
+            step, *_ = np.linalg.lstsq(augmented, target, rcond=None)
+            trial_q[local] = q[index] + step
+            if stage1:
+                values = parameters0[index] + trial_q[local] * parameter_scale
+                values[4] = np.clip(values[4], math.log(0.01), math.log(50.0))
+                values[5] = np.clip(values[5], -80.0, 80.0)
+                trial_q[local] = (values - parameters0[index]) / parameter_scale
+            step_norms[local] = np.linalg.norm(step)
+            attempted[index] += 1
+        try:
+            trial_r, _unused_trial_j, trial_states = evaluate(
+                active, trial_q, with_jacobian=False
+            )
+            trial_objective = np.einsum("ni,ni->n", trial_r, trial_r)
+        except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError):
+            trial_r = np.full((len(active), current_r.shape[1]), np.nan)
+            trial_objective = np.full(len(active), math.inf)
+            trial_states = []
+        candidate_trials: list[tuple[int, int]] = []
+        for local, index in enumerate(active):
+            if (
+                math.isfinite(float(trial_objective[local]))
+                and trial_objective[local] < objective[index]
+            ):
+                candidate_trials.append((local, int(index)))
+            else:
+                floor_candidate = False
+                if (
+                    not stage1
+                    and numerical_floor_delta_r is not None
+                    and math.isfinite(numerical_floor_delta_r)
+                    and numerical_floor_delta_r >= 0.0
+                    and math.isfinite(numerical_floor_objective_margin)
+                    and numerical_floor_objective_margin >= 0.0
+                    and math.isfinite(float(trial_objective[local]))
+                    and trial_states
+                ):
+                    delta = float(numerical_floor_delta_r)
+                    ambiguity = 2.0 * np.linalg.norm(current_r[index]) * delta + delta * delta
+                    increase = float(trial_objective[local] - objective[index])
+                    if 0.0 <= increase <= ambiguity + numerical_floor_objective_margin:
+                        candidate_trials.append((local, int(index)))
+                        floor_candidate = True
+                if not floor_candidate:
+                    damping[index] = min(damping[index] * 10.0, 1e12)
+
+        if candidate_trials:
+            candidate_active = np.asarray([index for _, index in candidate_trials], dtype=int)
+            candidate_q = np.asarray([trial_q[local] for local, _ in candidate_trials])
+            try:
+                candidate_r, candidate_j, candidate_states = evaluate(
+                    candidate_active, candidate_q, with_jacobian=True
+                )
+            except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError):
+                candidate_r = np.full((len(candidate_active), current_r.shape[1]), np.nan)
+                candidate_j = np.full((len(candidate_active), current_j.shape[1], p), np.nan)
+                candidate_states = []
+            for candidate, (local, index) in enumerate(candidate_trials):
+                if (
+                    not np.isfinite(candidate_r[candidate]).all()
+                    or not np.isfinite(candidate_j[candidate]).all()
+                ):
+                    damping[index] = min(damping[index] * 10.0, 1e12)
+                    continue
+                actual_objective = float(candidate_r[candidate] @ candidate_r[candidate])
+                improvement = (objective[index] - actual_objective) / max(objective[index], 1.0)
+                state = candidate_states[candidate]
+                if actual_objective < objective[index]:
+                    q[index] = trial_q[local]
+                    current_r[index] = candidate_r[candidate]
+                    current_j[index] = candidate_j[candidate]
+                    current_states[index] = state
+                    objective[index] = actual_objective
+                    accepted[index] += 1
+                    damping[index] = max(damping[index] / 3.0, 1e-12)
+                    grad = current_j[index].T @ current_r[index]
+                    if np.linalg.norm(grad, ord=np.inf) <= 1e-6 or (
+                        improvement <= 1e-9 and step_norms[local] <= 1e-6
+                    ):
+                        converged[index] = True
+                    continue
+                delta = float(numerical_floor_delta_r or 0.0)
+                ambiguity = 2.0 * np.linalg.norm(current_r[index]) * delta + delta * delta
+                increase = actual_objective - objective[index]
+                state = candidate_states[candidate]
+                singular = np.linalg.svd(candidate_j[candidate], compute_uv=False)
+                rank = (
+                    int(np.sum(singular / singular[0] >= relative_rank_cutoff))
+                    if len(singular) and singular[0] > 0.0
+                    else 0
+                )
+                floor_gradient = candidate_j[candidate].T @ candidate_r[candidate]
+                if (
+                    not stage1
+                    and numerical_floor_delta_r is not None
+                    and 0.0 <= increase <= ambiguity + numerical_floor_objective_margin
+                    and rank == p
+                    and np.isfinite(state.position_barycentric_km).all()
+                    and np.isfinite(state.velocity_barycentric_km_s).all()
+                    and np.isfinite(floor_gradient).all()
+                    and np.linalg.norm(floor_gradient, ord=np.inf) <= 1e-6
+                ):
+                    q[index] = trial_q[local]
+                    current_r[index] = candidate_r[candidate]
+                    current_j[index] = candidate_j[candidate]
+                    current_states[index] = state
+                    objective[index] = float(candidate_r[candidate] @ candidate_r[candidate])
+                    accepted[index] += 1
+                    converged[index] = True
+                    convergence[index] = "converged_numerical_floor"
+                else:
+                    damping[index] = min(damping[index] * 10.0, 1e12)
+    failed = ~converged
+    # Final independent residual/Jacobian evaluation for every converged cell.
+    final_indices = np.flatnonzero(converged)
+    final_r = current_r.copy()
+    final_j = current_j.copy()
+    if len(final_indices):
+        fr, fj, states = evaluate(final_indices, q[final_indices], with_jacobian=True)
+        final_r[final_indices], final_j[final_indices] = fr, fj
+        for local, index in enumerate(final_indices):
+            current_states[index] = states[local]
+
+    records: list[FitRecord] = []
+    for index in range(n):
+        if failed[index]:
+            failure_name = "iteration_limit" if accepted[index] else "no_accepted_step"
+            records.append(
+                FitRecord(
+                    "rejected",
+                    None,
+                    q[index],
+                    current_r[index],
+                    float(objective[index]),
+                    None,
+                    0,
+                    np.empty(0),
+                    int(attempted[index]),
+                    int(accepted[index]),
+                    round(counters[index, 1]),
+                    round(counters[index, 2]),
+                    round(counters[index, 3]),
+                    failure_name,
+                    convergence[index],
+                )
+            )
+            continue
+        state = current_states[index]
+        residual = final_r[index]
+        jacobian = final_j[index]
+        covariance_mode, rank, singular = _mode_covariance(
+            jacobian, parameter_scale, relative_rank_cutoff=relative_rank_cutoff
+        )
+        rho_geo, hill, energy = earth_hill_and_energy(state, state.epoch_tdb, assets)
+        raw = chol @ residual
+        if rank != p:
+            status, reason = (
+                "insufficient",
+                "unconstrained_stage1_direction" if stage1 else "unconstrained_angular_direction",
+            )
+        elif stage1 and not (
+            0.01 <= _state_range_and_rate(state, attributable.t0_tai, assets)[0] <= 50.0
+            and -80.0 <= _state_range_and_rate(state, attributable.t0_tai, assets)[1] <= 80.0
+        ):
+            status, reason = "excluded", "closed_range_rate_bounds"
+        elif rho_geo <= hill:
+            status, reason = "excluded", "inside_earth_hill_radius_at_e0"
+        elif energy >= 0:
+            status, reason = "excluded", "unbound_heliocentric_energy_at_e0"
+        elif (
+            stage1
+            and _original_joint_chi2(
+                raw[
+                    np.ravel(np.column_stack((2 * original_positions, 2 * original_positions + 1)))
+                ],
+                covariance[
+                    np.ix_(
+                        np.ravel(
+                            np.column_stack((2 * original_positions, 2 * original_positions + 1))
+                        ),
+                        np.ravel(
+                            np.column_stack((2 * original_positions, 2 * original_positions + 1))
+                        ),
+                    )
+                ],
+                4,
+            )
+            > 18.47
+        ):
+            status, reason = "rejected", "stage1_original_joint_chi2_gate"
+        elif not stage1 and float(residual @ residual) > 18.47:
+            status, reason = "rejected", "original_joint_chi2_gate"
+        elif np.any(
+            _marginal_epoch_chi2(
+                (
+                    raw[
+                        np.ravel(
+                            np.column_stack((2 * original_positions, 2 * original_positions + 1))
+                        )
+                    ]
+                    if stage1
+                    else raw
+                ),
+                (
+                    covariance[
+                        np.ix_(
+                            np.ravel(
+                                np.column_stack(
+                                    (2 * original_positions, 2 * original_positions + 1)
+                                )
+                            ),
+                            np.ravel(
+                                np.column_stack(
+                                    (2 * original_positions, 2 * original_positions + 1)
+                                )
+                            ),
+                        )
+                    ]
+                    if stage1
+                    else covariance
+                ),
+            )
+            > 9.0
+        ):
+            status, reason = "rejected", "original_member_standardized_radial_gate"
+        elif stage1 and np.any(
+            np.asarray(
+                [
+                    float(
+                        raw[2 * exposure_index : 2 * exposure_index + 2]
+                        @ np.linalg.solve(
+                            covariance[
+                                2 * exposure_index : 2 * exposure_index + 2,
+                                2 * exposure_index : 2 * exposure_index + 2,
+                            ],
+                            raw[2 * exposure_index : 2 * exposure_index + 2],
+                        )
+                    )
+                    for exposure_index in stage1_positions
+                ]
+            )
+            > 9.21034
+        ):
+            status, reason = "rejected", "stage1_per_exposure_compatibility_gate"
+        else:
+            status, reason = "supported", None
+        records.append(
+            FitRecord(
+                status,
+                state,
+                q[index],
+                residual,
+                float(residual @ residual),
+                covariance_mode,
+                rank,
+                singular,
+                int(attempted[index]),
+                int(accepted[index]),
+                round(counters[index, 1]),
+                round(counters[index, 2]),
+                round(counters[index, 3]),
+                reason,
+                convergence[index],
+                jacobian.copy(),
+            )
+        )
+    return BatchedFitWork(
+        tuple(records),
+        tuple(range(n)),
+        tuple(shared_operations),
+        time.process_time() - fit_cpu_start,
+        tuple(sorted(fallback_cells)),
+    )
+
+
+def fit_initial_range_row(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    range_au: float,
+    range_rates_km_s: np.ndarray,
+    assets: DynamicsAssets,
+    *,
+    relative_rank_cutoff: float,
+    base_step_seconds: float = 21600.0,
+    numerical_floor_delta_r: float | None = None,
+    numerical_floor_objective_margin: float = 0.0,
+) -> BatchedFitWork:
+    rates = np.asarray(range_rates_km_s, dtype=np.float64)
+    ranges = np.full(len(rates), float(range_au), dtype=np.float64)
+    return _fit_batched(
+        batch,
+        attributable,
+        assets,
+        ranges,
+        rates,
+        relative_rank_cutoff=relative_rank_cutoff,
+        stage1=False,
+        base_step_seconds=base_step_seconds,
+        numerical_floor_delta_r=numerical_floor_delta_r,
+        numerical_floor_objective_margin=numerical_floor_objective_margin,
+    )
+
+
+def fit_stage1_batch(
+    batch: AstrometryBatch,
+    attributable: Attributable,
+    seed_states: tuple[PhysicalState, ...],
+    assets: DynamicsAssets,
+    *,
+    relative_rank_cutoff: float,
+    max_steps: int = 25,
+) -> BatchedFitWork:
+    """Refit each supplied Stage-I seed at its own range-informed epoch."""
+    ranges = np.empty(len(seed_states), dtype=np.float64)
+    rates = np.empty(len(seed_states), dtype=np.float64)
+    observer_pos, observer_vel, _ = assets.observer_state(attributable.t0_tai)
+    for index, state in enumerate(seed_states):
+        delta = state.position_barycentric_km - observer_pos
+        distance = float(np.linalg.norm(delta))
+        direction = delta / distance
+        radial = float((state.velocity_barycentric_km_s - observer_vel) @ direction)
+        ranges[index] = distance / AU_KM
+        rates[index] = radial / (1.0 + float(observer_vel @ direction) / C_KM_S + radial / C_KM_S)
+    return _fit_batched(
+        batch,
+        attributable,
+        assets,
+        ranges,
+        rates,
+        relative_rank_cutoff=relative_rank_cutoff,
+        stage1=True,
+        seed_states=seed_states,
+        max_steps=max_steps,
+    )

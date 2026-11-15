@@ -1,0 +1,1744 @@
+#!/usr/bin/env python3
+"""Authorized bounded Phase-06 batched numerical microbenchmark."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import platform
+import socket
+import subprocess
+import sys
+import time
+import traceback
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+from astropy.time import Time, TimeDelta
+
+from indoria.phase06.batched import (
+    BODY_FORCE_ORDER,
+    _rhs_batch,
+    coefficient_identity,
+    integrate_batched,
+)
+from indoria.phase06.batched_fit import fit_initial_range_row, fit_stage1_batch
+from indoria.phase06.ephemeris import (
+    AU_KM,
+    C_KM_S,
+    open_dynamics_assets,
+    validate_testpo,
+)
+from indoria.phase06.physical import (
+    ARCSEC_RAD,
+    AstrometryBatch,
+    PhysicalState,
+    _chart_seed_parameters,
+    _validate_batch,
+    build_attributable,
+    chart_state_and_jacobian,
+    earth_hill_and_energy,
+    fit_initial_range_cell,
+    fit_stage1_seed,
+    predict_observation,
+    propagate,
+    propagate_sigma_point_envelope,
+    seed_state,
+    stage1_mode_state_covariance,
+    validate_analytic_state_jacobian,
+    validate_stage1_refit_jacobian,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = ROOT / "tests/fixtures/phase06/physical-batched-microbenchmark-inputs-v1.json"
+ASSET_MANIFEST = ROOT / "data/reference/phase06-dynamics/manifest.json"
+PREVIOUS_HELPERS = ROOT / "scripts/phase06_physical_benchmark.py"
+CODE_FILES = (
+    ROOT / "src/indoria/phase06/batched.py",
+    ROOT / "src/indoria/phase06/batched_fit.py",
+    ROOT / "src/indoria/phase06/ephemeris.py",
+    ROOT / "src/indoria/phase06/physical.py",
+    ROOT / "scripts/phase06_physical_benchmark.py",
+    ROOT / "tests/unit/test_phase06_physical.py",
+    Path(__file__).resolve(),
+    CONFIG_PATH,
+)
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _atomic_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    data = (
+        json.dumps(
+            value, sort_keys=True, indent=2, allow_nan=False, default=_json_default
+        )
+        + "\n"
+    ).encode()
+    with temporary.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _json_default(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple):
+        return list(value)
+    raise TypeError(f"value is not JSON serializable: {type(value).__name__}")
+
+
+def _append_jsonl(path: Path, value: object) -> None:
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _freeze_socket_api() -> None:
+    def denied(*_args, **_kwargs):
+        raise RuntimeError("Phase-06 synthetic microbenchmark network access denied")
+
+    socket.socket.connect = denied
+    socket.socket.connect_ex = denied
+    socket.create_connection = denied
+    socket.getaddrinfo = denied
+
+
+def _code_identity() -> dict[str, object]:
+    return {
+        "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "source_sha256": {str(path.relative_to(ROOT)): _sha256_file(path) for path in CODE_FILES},
+        "config_sha256": _sha256_file(CONFIG_PATH),
+        "asset_manifest_sha256": _sha256_file(ASSET_MANIFEST),
+    }
+
+
+def _validate_frozen_configuration(config: dict) -> None:
+    grid = config["initial_grid"]
+    regimes = config["synthetic_regimes"]
+    rows = [int(value) for value in grid["range_row_indices"]]
+    stage_axis = [int(value) for value in config["stage1_seeds"]["indices_per_axis"]]
+    contract = config["resource_contract"]
+    if (
+        len(regimes) != 3
+        or len(rows) != 16
+        or len(set(rows)) != 16
+        or any(value < 0 or value >= int(grid["count"]) for value in rows)
+        or len(stage_axis) != 16
+        or len(set(stage_axis)) != 16
+        or len(stage_axis) ** 2 != config["stage1_seeds"]["per_regime"]
+        or len(stage_axis) ** 2 * len(regimes) != config["stage1_seeds"]["expected_total"]
+        or len(rows) * int(grid["count"]) * len(regimes)
+        != grid["expected_total_cells"]
+        or len(rows) * int(grid["count"]) != grid["expected_cells_per_regime"]
+        or contract["scientific_workers"] != 1
+        or contract["numerical_threads"] != 1
+        or contract["aggregate_process_tree_rss_bytes"] != 4 * 1024**3
+        or contract["swap_bytes"] != 0
+        or contract["elapsed_cap_seconds"] != 7200
+        or contract["cpu_cap_seconds"] != 7200
+    ):
+        raise RuntimeError("frozen microbenchmark configuration violates its authorization")
+    thread_values = (
+        os.environ.get("OPENBLAS_NUM_THREADS"),
+        os.environ.get("OMP_NUM_THREADS"),
+        os.environ.get("MKL_NUM_THREADS"),
+        os.environ.get("NUMEXPR_NUM_THREADS"),
+    )
+    if any(value != "1" for value in thread_values):
+        raise RuntimeError("single-thread numerical environment was not frozen")
+
+
+def _previous_helpers():
+    spec = importlib.util.spec_from_file_location("phase06_previous_benchmark_helpers", PREVIOUS_HELPERS)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("historical synthetic fixture builder unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _scenarios(config: dict, assets, config_sha: str) -> dict[str, tuple[Time, AstrometryBatch, AstrometryBatch]]:
+    helpers = _previous_helpers()
+    return {
+        name: helpers._make_batch(name, settings, config, assets, config_sha)
+        for name, settings in config["synthetic_regimes"].items()
+    }
+
+
+def _serialize_record(record) -> dict:
+    state = None
+    if record.state is not None:
+        state = {
+            "position_barycentric_km": record.state.position_barycentric_km.tolist(),
+            "velocity_barycentric_km_s": record.state.velocity_barycentric_km_s.tolist(),
+            "epoch_tdb_jd1": float(record.state.epoch_tdb.jd1),
+            "epoch_tdb_jd2": float(record.state.epoch_tdb.jd2),
+        }
+    covariance = None if record.covariance is None else record.covariance.tolist()
+    return {
+        "status": record.status,
+        "failure": record.failure,
+        "convergence": record.convergence,
+        "parameters_scaled": np.asarray(record.parameters_scaled).tolist(),
+        "residual_whitened": np.asarray(record.residual_whitened).tolist(),
+        "chi2": record.chi2,
+        "rank": record.rank,
+        "singular_values": np.asarray(record.singular_values).tolist(),
+        "jacobian": None if record.jacobian is None else record.jacobian.tolist(),
+        "covariance": covariance,
+        "state": state,
+        "attempted_steps": record.attempted_steps,
+        "accepted_steps": record.accepted_steps,
+        "rhs_calls": record.rhs_calls,
+        "integrations": record.integrations,
+        "light_time_iterations": record.light_time_iterations,
+    }
+
+
+def _fit_difference(
+    actual,
+    reference,
+    observer_state: tuple[np.ndarray, np.ndarray] | None = None,
+    assets=None,
+) -> dict[str, float | int | bool | str | None]:
+    result: dict[str, float | int | bool | str | None] = {
+        "status_match": actual.status == reference.status,
+        "convergence_match": actual.convergence == reference.convergence,
+        "rank_match": actual.rank == reference.rank,
+        "covariance_presence_match": (actual.covariance is None) == (reference.covariance is None),
+        "actual_status": actual.status,
+        "reference_status": reference.status,
+        "actual_convergence": actual.convergence,
+        "reference_convergence": reference.convergence,
+    }
+    if actual.residual_whitened.shape == reference.residual_whitened.shape and actual.residual_whitened.size:
+        delta = np.asarray(actual.residual_whitened) - np.asarray(reference.residual_whitened)
+        result["whitened_residual_l2"] = float(np.linalg.norm(delta))
+        result["actual_residual_l2"] = float(np.linalg.norm(actual.residual_whitened))
+        result["reference_residual_l2"] = float(np.linalg.norm(reference.residual_whitened))
+    else:
+        result["whitened_residual_l2"] = None
+    if actual.chi2 is not None and reference.chi2 is not None:
+        result["chi2_absolute_delta"] = abs(float(actual.chi2) - float(reference.chi2))
+    else:
+        result["chi2_absolute_delta"] = None
+    if actual.state is not None and reference.state is not None:
+        result["position_delta_km"] = float(
+            np.linalg.norm(actual.state.position_barycentric_km - reference.state.position_barycentric_km)
+        )
+        result["velocity_delta_km_s"] = float(
+            np.linalg.norm(actual.state.velocity_barycentric_km_s - reference.state.velocity_barycentric_km_s)
+        )
+        if observer_state is not None:
+            observer_position, observer_velocity = observer_state
+            actual_relative = actual.state.position_barycentric_km - observer_position
+            reference_relative = reference.state.position_barycentric_km - observer_position
+            actual_direction = actual_relative / np.linalg.norm(actual_relative)
+            reference_direction = reference_relative / np.linalg.norm(reference_relative)
+            result["state_direction_delta_arcsec"] = math.atan2(
+                float(np.linalg.norm(np.cross(actual_direction, reference_direction))),
+                float(actual_direction @ reference_direction),
+            ) / ARCSEC_RAD
+            delta_direction = actual_direction - reference_direction
+            relative_velocity = reference.state.velocity_barycentric_km_s - observer_velocity
+            tangent_velocity = relative_velocity - reference_direction * float(reference_direction @ relative_velocity)
+            angular_rate = float(np.linalg.norm(tangent_velocity)) / np.linalg.norm(reference_relative)
+            if angular_rate > 0.0:
+                along_direction = tangent_velocity / np.linalg.norm(tangent_velocity)
+                along_angle = float(delta_direction @ along_direction)
+                result["along_track_time_equivalent_seconds"] = along_angle / angular_rate
+            else:
+                result["along_track_time_equivalent_seconds"] = None
+    else:
+        result["position_delta_km"] = None
+        result["velocity_delta_km_s"] = None
+        result["state_direction_delta_arcsec"] = None
+        result["along_track_time_equivalent_seconds"] = None
+    if assets is not None and actual.state is not None and reference.state is not None:
+        actual_geo, actual_hill, actual_energy = earth_hill_and_energy(
+            actual.state, actual.state.epoch_tdb, assets
+        )
+        reference_geo, reference_hill, reference_energy = earth_hill_and_energy(
+            reference.state, reference.state.epoch_tdb, assets
+        )
+        actual_hill_margin = actual_geo - actual_hill
+        reference_hill_margin = reference_geo - reference_hill
+        result.update(
+            {
+                "actual_earth_hill_margin_km": actual_hill_margin,
+                "reference_earth_hill_margin_km": reference_hill_margin,
+                "earth_hill_margin_absolute_delta_km": abs(
+                    actual_hill_margin - reference_hill_margin
+                ),
+                "earth_hill_boundary_sign_match": (actual_hill_margin > 0.0)
+                == (reference_hill_margin > 0.0),
+                "actual_heliocentric_energy_km2_s2": actual_energy,
+                "reference_heliocentric_energy_km2_s2": reference_energy,
+                "heliocentric_energy_absolute_delta_km2_s2": abs(
+                    actual_energy - reference_energy
+                ),
+                "heliocentric_energy_boundary_sign_match": (actual_energy < 0.0)
+                == (reference_energy < 0.0),
+            }
+        )
+    else:
+        for name in (
+            "actual_earth_hill_margin_km",
+            "reference_earth_hill_margin_km",
+            "earth_hill_margin_absolute_delta_km",
+            "actual_heliocentric_energy_km2_s2",
+            "reference_heliocentric_energy_km2_s2",
+            "heliocentric_energy_absolute_delta_km2_s2",
+        ):
+            result[name] = None
+        result["earth_hill_boundary_sign_match"] = None
+        result["heliocentric_energy_boundary_sign_match"] = None
+    if actual.covariance is not None and reference.covariance is not None:
+        denominator = max(float(np.linalg.norm(reference.covariance, ord=2)), 1e-300)
+        result["covariance_relative_spectral_delta"] = float(
+            np.linalg.norm(actual.covariance - reference.covariance, ord=2) / denominator
+        )
+    else:
+        result["covariance_relative_spectral_delta"] = None
+    if actual.jacobian is not None and reference.jacobian is not None:
+        denominator = max(float(np.linalg.norm(reference.jacobian, ord=2)), 1e-300)
+        result["jacobian_relative_spectral_delta"] = float(
+            np.linalg.norm(actual.jacobian - reference.jacobian, ord=2) / denominator
+        )
+    else:
+        result["jacobian_relative_spectral_delta"] = None
+    return result
+
+
+def _residual_threshold_ambiguities(
+    batch: AstrometryBatch,
+    record: dict,
+    delta_r: float,
+    objective_margin: float,
+) -> list[dict[str, float | str]]:
+    """Bound numerical uncertainty at the original joint and member gates."""
+    residual = np.asarray(record["residual_whitened"], dtype=np.float64)
+    _ra, _dec, covariance, _order = _validate_batch(batch)
+    if residual.shape != (covariance.shape[0],) or not np.isfinite(residual).all():
+        return [{"gate": "residual_vector_unavailable"}]
+    full_cholesky = np.linalg.cholesky(covariance)
+    raw = full_cholesky @ residual
+    ambiguous = []
+    joint_chi2 = float(residual @ residual)
+    joint_epsilon = 2.0 * float(np.linalg.norm(residual)) * delta_r + delta_r**2 + objective_margin
+    if abs(18.47 - joint_chi2) <= joint_epsilon:
+        ambiguous.append(
+            {
+                "gate": "original_joint_chi2",
+                "distance_to_threshold": abs(18.47 - joint_chi2),
+                "uncertainty_bound": joint_epsilon,
+            }
+        )
+    for exposure_index in range(len(batch.tai_epochs)):
+        coords = np.asarray([2 * exposure_index, 2 * exposure_index + 1], dtype=int)
+        marginal = covariance[np.ix_(coords, coords)]
+        marginal_cholesky = np.linalg.cholesky(marginal)
+        standardized = np.linalg.solve(marginal_cholesky, raw[coords])
+        sensitivity = np.linalg.solve(marginal_cholesky, full_cholesky[coords, :])
+        vector_bound = float(np.linalg.norm(sensitivity, ord=2)) * delta_r
+        member_chi2 = float(standardized @ standardized)
+        member_epsilon = 2.0 * float(np.linalg.norm(standardized)) * vector_bound + vector_bound**2
+        if abs(9.0 - member_chi2) <= member_epsilon:
+            ambiguous.append(
+                {
+                    "gate": f"original_member_{exposure_index}_radial_chi2",
+                    "distance_to_threshold": abs(9.0 - member_chi2),
+                    "uncertainty_bound": member_epsilon,
+                }
+            )
+    return ambiguous
+
+
+def _load_historical_rows(config: dict) -> dict[tuple[str, int, int], dict]:
+    entry = config["historical_scalar_baseline"]
+    path = Path(entry["path"])
+    if _sha256_file(path) != entry["compressed_sha256"]:
+        raise RuntimeError("historical scalar baseline digest mismatch")
+    rows = {}
+    uncompressed = hashlib.sha256()
+    with gzip.open(path, "rb") as stream:
+        for line in stream:
+            uncompressed.update(line)
+            row = json.loads(line)
+            key = (row["regime"], int(row["range_index"]), int(row["range_rate_index"]))
+            rows[key] = row
+    if uncompressed.hexdigest() != entry["uncompressed_sha256"] or len(rows) != entry["rows"]:
+        raise RuntimeError("historical scalar baseline content mismatch")
+    return rows
+
+
+def _matched_kernel_timing_probe(config: dict, scenarios: dict, assets) -> dict:
+    """Time direct, packed, state-only and augmented kernels on fixed inputs."""
+    epochs = tuple(sorted({
+        (float(epoch.jd1), float(epoch.jd2))
+        for segment in assets.segments.values()
+        for epoch in (
+            Time(segment.initial_jd, format="jd", scale="tdb"),
+            Time(segment.initial_jd + segment.interval_days, format="jd", scale="tdb"),
+            Time(segment.end_jd, format="jd", scale="tdb"),
+        )
+    }))[:64]
+    jd1 = np.asarray([item[0] for item in epochs], dtype=np.float64)
+    jd2 = np.asarray([item[1] for item in epochs], dtype=np.float64)
+    direct_start = time.process_time()
+    direct = np.asarray(
+        [
+            assets.direct_body_state(body, (first, second))[0]
+            for first, second in epochs
+            for body in BODY_FORCE_ORDER
+        ],
+        dtype=np.float64,
+    ).reshape(len(epochs), len(BODY_FORCE_ORDER), 3)
+    direct_cpu = time.process_time() - direct_start
+    packed_start = time.process_time()
+    packed = assets.body_positions_packed(BODY_FORCE_ORDER, jd1, jd2)
+    packed_cpu = time.process_time() - packed_start
+    if not np.array_equal(direct.shape, packed.shape):
+        raise RuntimeError("matched direct/packed timing probe shape mismatch")
+
+    selected_states = []
+    selected_sensitivities = []
+    parameter_scale = np.asarray(
+        [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0]
+    )
+    state_scale = np.asarray([1.0 / AU_KM] * 3 + [1.0 / 30.0] * 3)
+    for regime in config["synthetic_regimes"]:
+        _t0, original, _full = scenarios[regime]
+        attributable = build_attributable(original, assets)
+        for range_au, rate in ((0.01, -80.0), (0.05, 1.5), (50.0, 80.0)):
+            state, jacobian = chart_state_and_jacobian(
+                attributable, attributable.chart_parameters, range_au, rate, assets
+            )
+            selected_states.append(state)
+            selected_sensitivities.append(
+                state_scale[:, None] * jacobian * parameter_scale[None, :]
+            )
+    positions = np.asarray([state.position_barycentric_km for state in selected_states])
+    velocities = np.asarray([state.velocity_barycentric_km_s for state in selected_states])
+    origins = [state.epoch_tdb for state in selected_states]
+    origin_jd1 = np.asarray([float(epoch.jd1) for epoch in origins])
+    origin_jd2 = np.asarray([float(epoch.jd2) for epoch in origins])
+    state_start = time.process_time()
+    state_rhs = _rhs_batch(
+        0.0,
+        np.column_stack((positions / AU_KM, velocities / 30.0)),
+        origin_jd1,
+        origin_jd2,
+        assets,
+        0,
+    )
+    state_cpu = time.process_time() - state_start
+    augmented = np.concatenate(
+        (
+            np.column_stack((positions / AU_KM, velocities / 30.0)),
+            np.asarray(selected_sensitivities).reshape(len(origins), -1),
+        ),
+        axis=1,
+    )
+    augmented_start = time.process_time()
+    augmented_rhs = _rhs_batch(
+        0.0, augmented, origin_jd1, origin_jd2, assets, 4
+    )
+    augmented_cpu = time.process_time() - augmented_start
+    if not np.isfinite(state_rhs).all() or not np.isfinite(augmented_rhs).all():
+        raise RuntimeError("matched batched RHS probe produced a nonfinite derivative")
+    return {
+        "packed_epoch_count": len(epochs),
+        "body_count": len(BODY_FORCE_ORDER),
+        "direct_jplephem_body_calls": len(epochs) * len(BODY_FORCE_ORDER),
+        "direct_jplephem_cpu_seconds": direct_cpu,
+        "packed_position_cpu_seconds": packed_cpu,
+        "maximum_direct_packed_discrepancy_m": float(
+            np.max(np.linalg.norm(direct - packed, axis=2)) * 1000.0
+        ),
+        "rhs_trajectory_count": len(origins),
+        "state_only_rhs_cpu_seconds": state_cpu,
+        "augmented_sensitivity_rhs_cpu_seconds": augmented_cpu,
+        "state_only_rhs_evaluations": 1,
+        "augmented_rhs_evaluations": 1,
+    }
+
+
+def _write_preflight_failure(output: Path, identity: dict, error: BaseException) -> None:
+    _atomic_json(
+        output / "preflight.json",
+        {
+            "schema_name": "phase06_batched_preflight",
+            "schema_version": 1,
+            "status": "HOLD",
+            "failure": f"{type(error).__name__}: {error}",
+            "traceback": traceback.format_exc(),
+            "identity": identity,
+        },
+    )
+
+
+def preflight(output: Path) -> dict:
+    """Complete and persist numerical preflight before any timed campaign."""
+    _freeze_socket_api()
+    config_bytes = CONFIG_PATH.read_bytes()
+    config = json.loads(config_bytes)
+    config_sha = _sha256_bytes(config_bytes)
+    identity = _code_identity()
+    _atomic_json(
+        output / "preflight-start.json",
+        {
+            "schema_name": "phase06_batched_preflight_start",
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "identity": identity,
+        },
+    )
+    try:
+        _validate_frozen_configuration(config)
+        if identity["asset_manifest_sha256"] != config["asset_manifest_sha256"]:
+            raise RuntimeError("frozen dynamics manifest hash mismatch")
+        assets = open_dynamics_assets(ASSET_MANIFEST, ROOT)
+        scenarios = _scenarios(config, assets, config_sha)
+        coefficient_id = coefficient_identity()
+        kernel_timing = _matched_kernel_timing_probe(config, scenarios, assets)
+        regimes = tuple(config["synthetic_regimes"])
+
+        # Packed/direct parity includes all force bodies, reception epochs and
+        # deterministic segment-record boundaries from the pinned type-2 cache.
+        packed_errors_m = []
+        packed_epochs: set[tuple[float, float]] = set()
+        for day in (14, 15, 16):
+            epoch = assets.tdb_from_tai(Time(f"2026-09-{day:02d}T00:00:00", scale="tai"))
+            packed_epochs.add((float(epoch.jd1), float(epoch.jd2)))
+        for segment in assets.segments.values():
+            for jd in (segment.initial_jd, segment.initial_jd + segment.interval_days, segment.end_jd):
+                epoch = Time(jd, format="jd", scale="tdb")
+                packed_epochs.add((float(epoch.jd1), float(epoch.jd2)))
+        packed_ordered = sorted(packed_epochs)
+        packed_jd1 = np.asarray([item[0] for item in packed_ordered])
+        packed_jd2 = np.asarray([item[1] for item in packed_ordered])
+        packed = assets.body_positions_packed(BODY_FORCE_ORDER, packed_jd1, packed_jd2)
+        for epoch_index, (jd1, jd2) in enumerate(packed_ordered):
+            for body_index, body in enumerate(BODY_FORCE_ORDER):
+                direct = assets.direct_body_state(body, (jd1, jd2))[0]
+                packed_errors_m.append(float(np.linalg.norm(packed[epoch_index, body_index] - direct) * 1000.0))
+        testpo = validate_testpo(ROOT / "data/reference/phase06-dynamics/raw/testpo.440", assets)
+        if max(packed_errors_m, default=0.0) > 1.0:
+            raise RuntimeError("packed position/direct jplephem parity exceeded 1 m")
+
+        # Rank threshold comes from independently checked analytic Jacobians.
+        rank_rows = []
+        jacobian_floors = []
+        for regime in regimes:
+            _t0, original, full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            ranges = np.geomspace(0.01, 50.0, 128)
+            rates = np.linspace(-80.0, 80.0, 128)
+            strata = ((0, 0), (64, 64), (127, 127))
+            for range_index, rate_index in strata:
+                seed = seed_state(
+                    attributable,
+                    float(ranges[range_index]),
+                    float(rates[rate_index]),
+                    assets,
+                )
+                state_check = validate_analytic_state_jacobian(
+                    seed, tuple(original.tai_epochs), assets
+                )
+                stage1_check = validate_stage1_refit_jacobian(full, seed, assets)
+                floor = max(
+                    float(state_check["relative_spectral_error_floor"]),
+                    float(stage1_check["relative_spectral_error_floor"]),
+                )
+                jacobian_floors.append(floor)
+                rank_rows.append(
+                    {
+                        "regime": regime,
+                        "range_index": range_index,
+                        "range_rate_index": rate_index,
+                        "state_transition": state_check,
+                        "stage1_parameter": stage1_check,
+                        "conservative_relative_error_floor": floor,
+                        "rank_cutoff_minimum": 1000.0 * floor,
+                    }
+                )
+        relative_rank_cutoff = 1000.0 * max(jacobian_floors)
+        if not math.isfinite(relative_rank_cutoff) or relative_rank_cutoff <= 0.0:
+            raise RuntimeError("Jacobian rank cutoff could not be frozen")
+
+        # Corrected scalar versus production batches on the predeclared
+        # stratified subset. Indices 5, 10 and 17 are withheld per regime.
+        initial_pairs = config["scalar_parity"]["initial_cells_per_regime"]
+        calibration_indices = set(config["scalar_parity"]["calibration_pair_indices_per_regime"])
+        withheld_indices = set(config["scalar_parity"]["withheld_pair_indices_per_regime"])
+        ranges = np.geomspace(0.01, 50.0, 128)
+        rates = np.linspace(-80.0, 80.0, 128)
+        parity_rows = []
+        residual_deltas_calibration: list[float] = []
+        objective_differences_calibration: list[tuple[float, float]] = []
+        withheld_residual_deltas: list[float] = []
+        withheld_objective_differences: list[tuple[float, float]] = []
+        grouped_pairs: dict[tuple[str, int], list[tuple[int, int, int]]] = defaultdict(list)
+        for regime in regimes:
+            for pair_index, (range_index, rate_index) in enumerate(initial_pairs):
+                grouped_pairs[(regime, int(range_index))].append(
+                    (pair_index, int(range_index), int(rate_index))
+                )
+        standard_records: dict[tuple[str, int, int], object] = {}
+        for (regime, range_index), pairs in grouped_pairs.items():
+            _, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            selected_rates = np.asarray([rates[rate_index] for _, _, rate_index in pairs])
+            work = fit_initial_range_row(
+                original,
+                attributable,
+                float(ranges[range_index]),
+                selected_rates,
+                assets,
+                relative_rank_cutoff=relative_rank_cutoff,
+            )
+            for local_index, (pair_index, ri, rri) in enumerate(pairs):
+                batched_record = work.records[local_index]
+                scalar_record = fit_initial_range_cell(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    float(rates[rri]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                )
+                key = (regime, ri, rri)
+                standard_records[key] = batched_record
+                difference = _fit_difference(batched_record, scalar_record, observer_pair, assets)
+                difference.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "pair_index": pair_index,
+                        "role": "calibration" if pair_index in calibration_indices else "withheld",
+                        "scalar_fallback": local_index in work.fallback_cell_indices,
+                        "scalar": _serialize_record(scalar_record),
+                        "batched": _serialize_record(batched_record),
+                    }
+                )
+                parity_rows.append(difference)
+                delta = difference["whitened_residual_l2"]
+                if delta is not None and math.isfinite(float(delta)):
+                    if pair_index in calibration_indices:
+                        residual_deltas_calibration.append(float(delta))
+                    elif pair_index in withheld_indices:
+                        withheld_residual_deltas.append(float(delta))
+                if (
+                    pair_index in calibration_indices | withheld_indices
+                    and scalar_record.chi2 is not None
+                    and batched_record.chi2 is not None
+                ):
+                    objective_pair = (
+                        abs(float(scalar_record.chi2) - float(batched_record.chi2)),
+                        float(np.linalg.norm(scalar_record.residual_whitened)),
+                    )
+                    if pair_index in calibration_indices:
+                        objective_differences_calibration.append(objective_pair)
+                    else:
+                        withheld_objective_differences.append(objective_pair)
+
+        # Tightened scalar cells, alternate batch composition, and a refined
+        # two-times step subset are prospectively selected in the input file.
+        tightened_differences = []
+        for regime in regimes:
+            _, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            for ri, rri in config["scalar_parity"]["tightened_scalar_cells_per_regime"]:
+                default = fit_initial_range_cell(
+                    original, attributable, float(ranges[ri]), float(rates[rri]), assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                )
+                tight = fit_initial_range_cell(
+                    original, attributable, float(ranges[ri]), float(rates[rri]), assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    **config["scalar_parity"]["scalar_tightening"],
+                )
+                difference = _fit_difference(tight, default, observer_pair, assets)
+                difference.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "actual_record": _serialize_record(tight),
+                        "reference_record": _serialize_record(default),
+                    }
+                )
+                tightened_differences.append(difference)
+                if difference["whitened_residual_l2"] is not None:
+                    residual_deltas_calibration.append(float(difference["whitened_residual_l2"]))
+                if tight.chi2 is not None and default.chi2 is not None:
+                    objective_differences_calibration.append(
+                        (
+                            abs(float(tight.chi2) - float(default.chi2)),
+                            float(np.linalg.norm(default.residual_whitened)),
+                        )
+                    )
+
+        refined_differences = []
+        alternate_shape_differences = []
+        for regime in regimes:
+            _, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            for ri, rri in ((0, 0), (64, 64), (127, 127)):
+                reference = standard_records[(regime, ri, rri)]
+                base_work = fit_initial_range_row(
+                    original, attributable, float(ranges[ri]), np.asarray([rates[rri]]), assets,
+                    relative_rank_cutoff=relative_rank_cutoff, base_step_seconds=10800.0,
+                )
+                refined = base_work.records[0]
+                difference = _fit_difference(refined, reference, observer_pair, assets)
+                difference.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "actual_record": _serialize_record(refined),
+                        "reference_record": _serialize_record(reference),
+                    }
+                )
+                refined_differences.append(difference)
+                if difference["whitened_residual_l2"] is not None:
+                    residual_deltas_calibration.append(float(difference["whitened_residual_l2"]))
+                if refined.chi2 is not None and reference.chi2 is not None:
+                    objective_differences_calibration.append(
+                        (
+                            abs(float(refined.chi2) - float(reference.chi2)),
+                            float(np.linalg.norm(reference.residual_whitened)),
+                        )
+                    )
+                alternate_work = fit_initial_range_row(
+                    original, attributable, float(ranges[ri]), np.asarray([rates[rri]]), assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                )
+                alternate = alternate_work.records[0]
+                shape_diff = _fit_difference(alternate, reference, observer_pair, assets)
+                shape_diff.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "actual_record": _serialize_record(alternate),
+                        "reference_record": _serialize_record(reference),
+                    }
+                )
+                alternate_shape_differences.append(shape_diff)
+                if shape_diff["whitened_residual_l2"] is not None:
+                    residual_deltas_calibration.append(float(shape_diff["whitened_residual_l2"]))
+                if alternate.chi2 is not None and reference.chi2 is not None:
+                    objective_differences_calibration.append(
+                        (
+                            abs(float(alternate.chi2) - float(reference.chi2)),
+                            float(np.linalg.norm(reference.residual_whitened)),
+                        )
+                    )
+
+        floating_floor = 1e-12
+        maximum_pairwise_delta = max(residual_deltas_calibration, default=0.0)
+        delta_r = max(10.0 * maximum_pairwise_delta, floating_floor)
+        m_chi = max(
+            (
+                max(
+                    0.0,
+                    discrepancy - (2.0 * residual_norm * delta_r + delta_r * delta_r),
+                )
+                for discrepancy, residual_norm in objective_differences_calibration
+            ),
+            default=0.0,
+        )
+        withheld_ok = (
+            bool(withheld_residual_deltas)
+            and max(withheld_residual_deltas) <= delta_r
+            and len(withheld_residual_deltas)
+            == len(regimes) * len(withheld_indices)
+        )
+        withheld_objective_ok = (
+            len(withheld_objective_differences)
+            == len(regimes) * len(withheld_indices)
+            and all(
+                discrepancy <= 2.0 * residual_norm * delta_r + delta_r * delta_r + m_chi
+                for discrepancy, residual_norm in withheld_objective_differences
+            )
+        )
+        margin_calibration_rows = [
+            row for row in parity_rows if row["role"] == "calibration"
+        ] + tightened_differences + refined_differences + alternate_shape_differences
+        hill_margin_delta = max(
+            10.0
+            * max(
+                (
+                    float(row["earth_hill_margin_absolute_delta_km"])
+                    for row in margin_calibration_rows
+                    if row["earth_hill_margin_absolute_delta_km"] is not None
+                ),
+                default=0.0,
+            ),
+            1e-6,
+        )
+        energy_margin_delta = max(
+            10.0
+            * max(
+                (
+                    float(row["heliocentric_energy_absolute_delta_km2_s2"])
+                    for row in margin_calibration_rows
+                    if row["heliocentric_energy_absolute_delta_km2_s2"] is not None
+                ),
+                default=0.0,
+            ),
+            1e-12,
+        )
+        withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
+        withheld_margins_passed = (
+            len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
+            and all(
+                row["earth_hill_margin_absolute_delta_km"] is not None
+                and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
+                and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
+                and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+                for row in withheld_margin_rows
+            )
+        )
+        threshold_rows = (
+            parity_rows + tightened_differences + refined_differences + alternate_shape_differences
+        )
+        residual_threshold_passed = True
+        for row in threshold_rows:
+            regime = row["regime"]
+            original = scenarios[regime][1]
+            first_record = row.get("scalar", row.get("reference_record"))
+            second_record = row.get("batched", row.get("actual_record"))
+            row["residual_gate_threshold_ambiguities"] = (
+                _residual_threshold_ambiguities(original, first_record, delta_r, m_chi)
+                + _residual_threshold_ambiguities(original, second_record, delta_r, m_chi)
+            )
+            residual_threshold_passed &= not row["residual_gate_threshold_ambiguities"]
+        threshold_ambiguity_free = residual_threshold_passed and all(
+            row["actual_earth_hill_margin_km"] is not None
+            and row["reference_earth_hill_margin_km"] is not None
+            and abs(row["actual_earth_hill_margin_km"]) > hill_margin_delta
+            and abs(row["reference_earth_hill_margin_km"]) > hill_margin_delta
+            and abs(row["actual_heliocentric_energy_km2_s2"]) > energy_margin_delta
+            and abs(row["reference_heliocentric_energy_km2_s2"]) > energy_margin_delta
+            for row in threshold_rows
+        )
+        numerical_floor_rows = []
+        numerical_floor_parity_passed = True
+        for regime in regimes:
+            _, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            for ri, rri in config["scalar_parity"]["tightened_scalar_cells_per_regime"]:
+                scalar_floor = fit_initial_range_cell(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    float(rates[rri]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    numerical_floor_delta_r=delta_r,
+                    numerical_floor_objective_margin=m_chi,
+                )
+                batched_floor = fit_initial_range_row(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    np.asarray([rates[rri]]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    numerical_floor_delta_r=delta_r,
+                    numerical_floor_objective_margin=m_chi,
+                ).records[0]
+                difference = _fit_difference(batched_floor, scalar_floor, observer_pair, assets)
+                residual_delta = difference["whitened_residual_l2"]
+                scalar_norm = (
+                    float(np.linalg.norm(scalar_floor.residual_whitened))
+                    if scalar_floor.residual_whitened.size
+                    else math.inf
+                )
+                objective_bound = (
+                    2.0 * scalar_norm * delta_r + delta_r * delta_r + m_chi
+                )
+                objective_ok = (
+                    difference["chi2_absolute_delta"] is not None
+                    and difference["chi2_absolute_delta"] <= objective_bound
+                )
+                residual_gate_ambiguities = (
+                    _residual_threshold_ambiguities(
+                        original, _serialize_record(scalar_floor), delta_r, m_chi
+                    )
+                    + _residual_threshold_ambiguities(
+                        original, _serialize_record(batched_floor), delta_r, m_chi
+                    )
+                )
+                row_passed = (
+                    bool(difference["status_match"])
+                    and residual_delta is not None
+                    and residual_delta <= delta_r
+                    and objective_ok
+                    and bool(difference["rank_match"])
+                    and difference["state_direction_delta_arcsec"] is not None
+                    and difference["state_direction_delta_arcsec"] <= 0.01
+                    and difference["along_track_time_equivalent_seconds"] is not None
+                    and abs(difference["along_track_time_equivalent_seconds"]) <= 0.1
+                    and difference["jacobian_relative_spectral_delta"] is not None
+                    and difference["jacobian_relative_spectral_delta"] <= relative_rank_cutoff
+                    and difference["earth_hill_margin_absolute_delta_km"] is not None
+                    and difference["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
+                    and difference["heliocentric_energy_absolute_delta_km2_s2"] is not None
+                    and difference["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+                    and difference["actual_earth_hill_margin_km"] is not None
+                    and abs(difference["actual_earth_hill_margin_km"]) > hill_margin_delta
+                    and difference["reference_earth_hill_margin_km"] is not None
+                    and abs(difference["reference_earth_hill_margin_km"]) > hill_margin_delta
+                    and difference["actual_heliocentric_energy_km2_s2"] is not None
+                    and abs(difference["actual_heliocentric_energy_km2_s2"]) > energy_margin_delta
+                    and difference["reference_heliocentric_energy_km2_s2"] is not None
+                    and abs(difference["reference_heliocentric_energy_km2_s2"]) > energy_margin_delta
+                    and not residual_gate_ambiguities
+                )
+                difference.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "objective_ambiguity_bound": objective_bound,
+                        "objective_ambiguity_passed": objective_ok,
+                        "residual_gate_threshold_ambiguities": residual_gate_ambiguities,
+                        "passed": row_passed,
+                        "scalar": _serialize_record(scalar_floor),
+                        "batched": _serialize_record(batched_floor),
+                    }
+                )
+                numerical_floor_rows.append(difference)
+                numerical_floor_parity_passed &= row_passed
+        status_parity = all(bool(row["status_match"]) for row in parity_rows)
+        residual_complete = all(row["whitened_residual_l2"] is not None for row in parity_rows)
+        output_parity_complete = all(
+            row["rank_match"]
+            and row["covariance_presence_match"]
+            and row["jacobian_relative_spectral_delta"] is not None
+            for row in parity_rows
+        )
+        maximum_jacobian_delta = max(
+            (
+                float(row["jacobian_relative_spectral_delta"])
+                for row in parity_rows
+                if row["jacobian_relative_spectral_delta"] is not None
+            ),
+            default=math.inf,
+        )
+        jacobian_parity_passed = (
+            output_parity_complete and maximum_jacobian_delta <= relative_rank_cutoff
+        )
+        direction_parity_rows = (
+            parity_rows
+            + tightened_differences
+            + refined_differences
+            + alternate_shape_differences
+        )
+        direction_parity_passed = all(
+            row.get("state_direction_delta_arcsec") is not None
+            and row["state_direction_delta_arcsec"] <= 0.01
+            and row.get("along_track_time_equivalent_seconds") is not None
+            and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
+            for row in direction_parity_rows
+        )
+
+        # Corrected scalar/batch Stage-I comparison uses three fixed extremes
+        # per regime. Stage-I keeps ordinary convergence.
+        fine_grid = 256
+        fine_ranges = np.geomspace(0.01, 50.0, fine_grid)
+        fine_rates = np.linspace(-80.0, 80.0, fine_grid)
+        stage1_rows = []
+        stage1_fallbacks = []
+        stage1_parity_passed = True
+        stage1_convergence_parity_passed = True
+        stage1_residual_complete = True
+        stage1_output_parity_complete = True
+        stage1_direction_parity_passed = True
+        stage1_jacobian_deltas = []
+        stage1_residual_deltas = []
+        for regime in regimes:
+            _, original, full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            pair_list = config["scalar_parity"]["stage1_seed_pairs_per_regime"]
+            seeds = tuple(
+                seed_state(attributable, float(fine_ranges[ri]), float(fine_rates[rri]), assets)
+                for ri, rri in pair_list
+            )
+            batch_work = fit_stage1_batch(
+                full, attributable, seeds, assets, relative_rank_cutoff=relative_rank_cutoff
+            )
+            stage1_fallbacks.extend(
+                {"regime": regime, "cell_index": int(index)}
+                for index in batch_work.fallback_cell_indices
+            )
+            for local, ((ri, rri), batched_record) in enumerate(zip(pair_list, batch_work.records, strict=True)):
+                scalar_record = fit_stage1_seed(
+                    full, seeds[local], assets, relative_rank_cutoff=relative_rank_cutoff
+                )
+                difference = _fit_difference(batched_record, scalar_record, observer_pair, assets)
+                difference.update(
+                    {
+                        "regime": regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "scalar_fallback": local in batch_work.fallback_cell_indices,
+                        "scalar": _serialize_record(scalar_record),
+                        "batched": _serialize_record(batched_record),
+                    }
+                )
+                stage1_rows.append(difference)
+                stage1_parity_passed &= bool(difference["status_match"])
+                stage1_convergence_parity_passed &= bool(difference["convergence_match"])
+                stage1_residual_complete &= difference["whitened_residual_l2"] is not None
+                stage1_direction_parity_passed &= (
+                    difference["state_direction_delta_arcsec"] is not None
+                    and difference["state_direction_delta_arcsec"] <= 0.01
+                    and difference["along_track_time_equivalent_seconds"] is not None
+                    and abs(difference["along_track_time_equivalent_seconds"]) <= 0.1
+                )
+                stage1_output_parity_complete &= (
+                    bool(difference["rank_match"])
+                    and bool(difference["covariance_presence_match"])
+                    and difference["jacobian_relative_spectral_delta"] is not None
+                )
+                if difference["jacobian_relative_spectral_delta"] is not None:
+                    stage1_jacobian_deltas.append(
+                        float(difference["jacobian_relative_spectral_delta"])
+                    )
+                if difference["whitened_residual_l2"] is not None:
+                    stage1_residual_deltas.append(float(difference["whitened_residual_l2"]))
+
+        # Actual retarded-epoch dense direction parity on a measured batch.
+        dense_case = None
+        for regime in regimes:
+            candidates = [
+                (key, record)
+                for key, record in standard_records.items()
+                if key[0] == regime and record.state is not None
+            ]
+            if not candidates:
+                continue
+            key, record = candidates[len(candidates) // 2]
+            _, original, _full = scenarios[regime]
+            dense_case = _dense_direction_parity(record.state, original.tai_epochs, assets)
+            dense_case.update({"regime": regime, "range_index": key[1], "range_rate_index": key[2]})
+            break
+
+        historical = _load_historical_rows(config)
+        selected_historical_count = sum(
+            (regime, ri, rri) in historical
+            for regime in regimes
+            for ri in config["initial_grid"]["range_row_indices"]
+            for rri in range(128)
+        )
+        if selected_historical_count != config["historical_scalar_baseline"]["selected_rows_expected"]:
+            raise RuntimeError("historical baseline selected-row coverage differs from frozen input")
+        historical_status_differences = Counter()
+        for regime in regimes:
+            for ri in config["initial_grid"]["range_row_indices"]:
+                for rri in range(128):
+                    old = historical.get((regime, ri, rri))
+                    if old is None:
+                        continue
+                    # The small fresh subset is the corrected scalar oracle;
+                    # this comparison remains historical context only.
+                    fresh = next(
+                        (
+                            row for row in parity_rows
+                            if row["regime"] == regime and row["range_index"] == ri
+                            and row["range_rate_index"] == rri
+                        ),
+                        None,
+                    )
+                    if fresh and old["status"] != fresh["reference_status"]:
+                        historical_status_differences[
+                            f"{regime}:{old['status']}->{fresh['reference_status']}"
+                        ] += 1
+
+        passed = (
+            status_parity
+            and residual_complete
+            and withheld_ok
+            and withheld_objective_ok
+            and withheld_margins_passed
+            and threshold_ambiguity_free
+            and numerical_floor_parity_passed
+            and dense_case is not None
+            and dense_case["maximum_direction_delta_arcsec"] <= 0.01
+            and dense_case["maximum_emission_epoch_delta_seconds"] <= 0.1
+            and dense_case["final_state_and_sensitivity_embedded_controls_passed"]
+            and stage1_parity_passed
+            and stage1_convergence_parity_passed
+            and stage1_residual_complete
+            and stage1_direction_parity_passed
+            and jacobian_parity_passed
+            and direction_parity_passed
+            and stage1_output_parity_complete
+            and max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff
+        )
+        result = {
+            "schema_name": "phase06_batched_preflight",
+            "schema_version": 1,
+            "status": "preflight_passed" if passed else "HOLD",
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "identity": identity,
+            "input_fixture": {"path": str(CONFIG_PATH.relative_to(ROOT)), "sha256": config_sha},
+            "pinned_environment": {
+                "python": sys.version,
+                "platform": platform.platform(),
+                "numpy": np.__version__,
+                "scipy": __import__("scipy").__version__,
+                "jplephem": __import__("jplephem").__version__,
+                "dtype": "float64",
+                "thread_environment": {
+                    key: os.environ.get(key) for key in (
+                        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"
+                    )
+                },
+            },
+            "solver_coefficients": coefficient_id,
+            "matched_kernel_timing": kernel_timing,
+            "packed_spk": {
+                "body_order": list(BODY_FORCE_ORDER),
+                "epoch_count_including_record_boundaries": len(packed_ordered),
+                "maximum_position_error_m": max(packed_errors_m, default=0.0),
+                "limit_m": 1.0,
+                "testpo_440": testpo,
+            },
+            "jacobian_rank": {
+                "strata": rank_rows,
+                "relative_error_floor": max(jacobian_floors),
+                "relative_rank_cutoff": relative_rank_cutoff,
+                "rule": "1000 times maximum conservative measured spectral error floor",
+            },
+            "residual_error_bound": {
+                "calibration_pair_indices_per_regime": sorted(calibration_indices),
+                "withheld_pair_indices_per_regime": sorted(withheld_indices),
+                "maximum_calibration_pairwise_l2": maximum_pairwise_delta,
+                "floating_point_floor": floating_floor,
+                "delta_r": delta_r,
+                "objective_ambiguity_formula": "2*||r||_2*delta_r + delta_r^2",
+                "m_chi": m_chi,
+                "withheld_maximum_l2": max(withheld_residual_deltas, default=None),
+                "withheld_bound_passed": withheld_ok,
+                "withheld_objective_bound_passed": withheld_objective_ok,
+                "withheld_objective_discrepancies": [
+                    {"objective_delta": item[0], "scalar_residual_l2": item[1]}
+                    for item in withheld_objective_differences
+                ],
+                "earth_hill_margin_bound_km": hill_margin_delta,
+                "heliocentric_energy_margin_bound_km2_s2": energy_margin_delta,
+                "withheld_physical_margin_bound_passed": withheld_margins_passed,
+                "scientific_threshold_ambiguity_free": threshold_ambiguity_free,
+                "residual_threshold_ambiguity_free": residual_threshold_passed,
+                "numerical_floor_scalar_batch_parity_passed": numerical_floor_parity_passed,
+                "numerical_floor_scalar_batch_parity": numerical_floor_rows,
+                "scalar_tightening": tightened_differences,
+                "refined_step": refined_differences,
+                "alternate_batch_shape": alternate_shape_differences,
+                "initial_scalar_batch_parity": parity_rows,
+                "status_parity_passed": status_parity,
+                "complete_residuals_available": residual_complete,
+            "complete_state_jacobian_covariance_parity": output_parity_complete,
+            "maximum_jacobian_relative_spectral_delta": maximum_jacobian_delta,
+            "jacobian_parity_tolerance": relative_rank_cutoff,
+            "jacobian_parity_passed": jacobian_parity_passed,
+            "tightened_refined_direction_and_along_track_parity_passed": direction_parity_passed,
+            },
+            "stage1_scalar_batch_parity": stage1_rows,
+            "stage1_scalar_batch_parity_passed": stage1_parity_passed,
+            "stage1_convergence_parity_passed": stage1_convergence_parity_passed,
+            "stage1_complete_residuals_available": stage1_residual_complete,
+            "stage1_complete_state_jacobian_covariance_parity": stage1_output_parity_complete,
+            "stage1_maximum_jacobian_relative_spectral_delta": max(stage1_jacobian_deltas, default=None),
+            "stage1_state_direction_and_along_track_parity_passed": stage1_direction_parity_passed,
+            "stage1_maximum_whitened_residual_l2_delta": max(stage1_residual_deltas, default=None),
+            "stage1_refinement_fallbacks": stage1_fallbacks,
+            "dense_output_at_retarded_observation_epochs": dense_case,
+            "historical_baseline": {
+                "compressed_sha256": config["historical_scalar_baseline"]["compressed_sha256"],
+                "uncompressed_sha256": config["historical_scalar_baseline"]["uncompressed_sha256"],
+                "total_rows": len(historical),
+                "selected_rows_with_history": selected_historical_count,
+                "selected_rows_without_history": 6144 - selected_historical_count,
+                "status_differences_in_fresh_scalar_subset": dict(historical_status_differences),
+                "limitation": "historical rows are status/cost context only; corrected scalar is the fresh parity oracle",
+            },
+            "issues": [] if passed else [
+                label for label, condition in (
+                    ("scalar_batch_status_mismatch", status_parity),
+                    ("missing_complete_residual_parity", residual_complete),
+                ("state_jacobian_covariance_parity_failed", output_parity_complete and jacobian_parity_passed),
+                ("tightened_refined_angle_or_along_track_parity_failed", direction_parity_passed),
+                    ("withheld_delta_r_validation_failed", withheld_ok),
+                    ("withheld_objective_bound_failed", withheld_objective_ok),
+                    ("withheld_physical_margin_bound_failed", withheld_margins_passed),
+                    ("physical_threshold_ambiguity", threshold_ambiguity_free),
+                    ("numerical_floor_scalar_batch_parity_failed", numerical_floor_parity_passed),
+                (
+                    "retarded_dense_direction_or_embedded_error_failed",
+                    dense_case is not None
+                    and dense_case["maximum_direction_delta_arcsec"] <= 0.01
+                    and dense_case["maximum_emission_epoch_delta_seconds"] <= 0.1
+                    and dense_case["final_state_and_sensitivity_embedded_controls_passed"],
+                ),
+                ("stage1_status_parity_failed", stage1_parity_passed),
+                ("stage1_convergence_parity_failed", stage1_convergence_parity_passed),
+                ("stage1_residual_parity_missing", stage1_residual_complete),
+                ("stage1_direction_or_along_track_parity_failed", stage1_direction_parity_passed),
+                ("stage1_state_jacobian_covariance_parity_failed", stage1_output_parity_complete),
+                ("stage1_jacobian_parity_failed", max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff),
+                ) if not condition
+            ],
+            "benchmark_execution_started": False,
+        }
+        _atomic_json(output / "preflight.json", result)
+        return result
+    except BaseException as error:
+        _write_preflight_failure(output, identity, error)
+        raise
+
+
+def _dense_direction_parity(state: PhysicalState, epochs_tai: tuple[Time, ...], assets) -> dict:
+    scalar = propagate(state, tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai), assets)
+    scale = np.diag([1.0 / AU_KM] * 3 + [1.0 / 30.0] * 3)
+    inverse = np.linalg.inv(scale)
+    sensitivity = (scale @ np.eye(6) @ inverse)[None, :, :]
+    offsets = np.asarray(
+        [(assets.tdb_from_tai(epoch) - state.epoch_tdb).to_value("sec") for epoch in epochs_tai]
+    )
+    low = np.full(1, offsets.min() - 50.0 * AU_KM / C_KM_S - 1e-3)
+    high = np.full(1, offsets.max() + 1e-3)
+    batched = integrate_batched(
+        state.position_barycentric_km[None, :],
+        state.velocity_barycentric_km_s[None, :],
+        np.asarray([float(state.epoch_tdb.jd1)]),
+        np.asarray([float(state.epoch_tdb.jd2)]),
+        sensitivity,
+        low,
+        high,
+        assets,
+    )
+    if batched.fallback_indices:
+        raise RuntimeError("dense validation state required scalar refinement fallback")
+    angular_errors = []
+    emission_errors = []
+    for index, epoch in enumerate(epochs_tai):
+        observer, _, _ = assets.observer_state(epoch)
+        reference = predict_observation(scalar, epoch, observer, assets)
+        offset = offsets[index]
+        emission = offset - np.linalg.norm(state.position_barycentric_km - observer) / C_KM_S
+        for _ in range(12):
+            value, _ = batched.sample(np.asarray([emission]))
+            position = value[0, :3] * AU_KM
+            updated = offset - np.linalg.norm(position - observer) / C_KM_S
+            if abs(updated - emission) <= 1e-6:
+                emission = updated
+                break
+            emission = updated
+        else:
+            raise RuntimeError("batched dense light-time validation did not converge")
+        value, _ = batched.sample(np.asarray([emission]))
+        unit = value[0, :3] * AU_KM - observer
+        unit /= np.linalg.norm(unit)
+        angle = math.atan2(
+            float(np.linalg.norm(np.cross(unit, reference.unit_icrs))),
+            float(unit @ reference.unit_icrs),
+        )
+        angular_errors.append(angle / ARCSEC_RAD)
+        emission_errors.append(abs(emission - reference.emission_offset_seconds))
+    final_bucket_checks = {}
+    for item in batched.bucket_history:
+        for local, cell_index in enumerate(item.cell_indices):
+            final_bucket_checks[(cell_index, item.direction)] = (
+                cell_index not in item.failed_indices
+                and item.maximum_state_error_by_cell[local] <= 1.0
+                and item.maximum_sensitivity_error_by_cell[local] <= 1.0
+            )
+    embedded_controls_passed = all(
+        final_bucket_checks.get((0, direction), False)
+        for direction in ("forward", "backward")
+    )
+    return {
+        "maximum_direction_delta_arcsec": max(angular_errors, default=0.0),
+        "maximum_emission_epoch_delta_seconds": max(emission_errors, default=0.0),
+        "observation_count": len(epochs_tai),
+        "fallback_indices": list(batched.fallback_indices),
+        "final_state_and_sensitivity_embedded_controls_passed": embedded_controls_passed,
+        "bucket_history": [
+            {
+                "direction": item.direction,
+                "factor": item.factor,
+                "cell_indices": list(item.cell_indices),
+                "failed_indices": list(item.failed_indices),
+                "state_error_norm_peak": max(item.maximum_state_error_by_cell, default=0.0),
+                "sensitivity_error_norm_peak": max(item.maximum_sensitivity_error_by_cell, default=0.0),
+            }
+            for item in batched.bucket_history
+        ],
+    }
+
+
+def _cell_payload(regime: str, ri: int, rri: int, range_au: float, rate: float, record, assets) -> dict:
+    result = {
+        "regime": regime,
+        "range_index": ri,
+        "range_rate_index": rri,
+        "range_au": range_au,
+        "range_rate_km_s": rate,
+        **_serialize_record(record),
+    }
+    if record.state is not None:
+        geo, hill, energy = earth_hill_and_energy(record.state, record.state.epoch_tdb, assets)
+        result["geocentric_distance_km"] = geo
+        result["earth_hill_radius_km"] = hill
+        result["earth_hill_margin_km"] = geo - hill
+        result["heliocentric_specific_energy_km2_s2"] = energy
+    return result
+
+
+def _attributed_batch_cost(work, cell_count: int) -> tuple[list[float], dict]:
+    """Allocate operation CPU to active cells and reconcile to process CPU."""
+    attributed = np.zeros(cell_count, dtype=np.float64)
+    operations = []
+    allocated = 0.0
+    for operation in work.shared_operations:
+        raw_ids = str(operation["active_cell_indices"])
+        ids = [int(value) for value in raw_ids.split(",") if value]
+        cpu = float(operation["cpu_seconds"])
+        if ids:
+            attributed[ids] += cpu / len(ids)
+            allocated += cpu
+        operations.append(dict(operation))
+    total = float(work.elapsed_cpu_seconds)
+    remainder = total - allocated
+    if remainder < -max(1e-6, total * 1e-6):
+        raise RuntimeError("batch cost allocation exceeded measured process CPU")
+    if cell_count:
+        attributed += max(0.0, remainder) / cell_count
+    if abs(float(attributed.sum()) - total) > max(1e-6, total * 1e-6):
+        raise RuntimeError("per-cell attributed CPU did not reconcile to the batch total")
+    return attributed.tolist(), {
+        "measured_process_cpu_seconds": total,
+        "shared_operation_cpu_seconds": allocated,
+        "fit_bookkeeping_cpu_seconds": max(0.0, remainder),
+        "attributed_cpu_seconds_sum": float(attributed.sum()),
+        "accounting_tolerance_seconds": max(1e-6, total * 1e-6),
+        "shared_operations": operations,
+    }
+
+
+def _summary_cost(rows: list[dict]) -> dict:
+    costs = np.asarray([float(row["attributed_cpu_seconds"]) for row in rows], dtype=np.float64)
+    attempts = np.asarray([int(row["attempted_steps"]) for row in rows], dtype=np.int64)
+    rhs = np.asarray([int(row["rhs_calls"]) for row in rows], dtype=np.int64)
+    p95_attempts = math.ceil(float(np.quantile(attempts, 0.95))) if len(attempts) else 0
+    same = costs[attempts == p95_attempts]
+    return {
+        "count": len(rows),
+        "cpu_seconds": {
+            "sum": float(costs.sum()) if len(costs) else 0.0,
+            "p50": float(np.quantile(costs, 0.50)) if len(costs) else None,
+            "p95": float(np.quantile(costs, 0.95)) if len(costs) else None,
+            "p99": float(np.quantile(costs, 0.99)) if len(costs) else None,
+            "p95_at_measured_p95_attempt_count": float(np.quantile(same, 0.95)) if len(same) else None,
+            "p95_attempt_count_cells": len(same),
+        },
+        "attempted_steps": {
+            "p50": float(np.quantile(attempts, 0.50)) if len(attempts) else None,
+            "p95": p95_attempts,
+            "p99": float(np.quantile(attempts, 0.99)) if len(attempts) else None,
+        },
+        "rhs_calls": {
+            "sum": int(rhs.sum()) if len(rhs) else 0,
+            "p95": float(np.quantile(rhs, 0.95)) if len(rhs) else None,
+        },
+        "statuses": dict(sorted(Counter(row["status"] for row in rows).items())),
+        "fallback_cells": int(sum(bool(row.get("scalar_fallback")) for row in rows)),
+    }
+
+
+def run_benchmark(output: Path) -> dict:
+    """Run only the frozen 6,144-cell, 768-seed and envelope checkpoint."""
+    _freeze_socket_api()
+    config = json.loads(CONFIG_PATH.read_text())
+    _validate_frozen_configuration(config)
+    identity = _code_identity()
+    preflight_path = output / "preflight.json"
+    if not preflight_path.is_file():
+        raise RuntimeError("durable numerical preflight must precede timed execution")
+    preflight_record = json.loads(preflight_path.read_text())
+    if preflight_record.get("status") != "preflight_passed":
+        raise RuntimeError("numerical preflight did not pass; timed benchmark is forbidden")
+    if preflight_record.get("identity") != identity:
+        raise RuntimeError("source, fixture, asset or commit identity changed after preflight")
+    assets = open_dynamics_assets(ASSET_MANIFEST, ROOT)
+    config_sha = _sha256_file(CONFIG_PATH)
+    scenarios = _scenarios(config, assets, config_sha)
+    historical = _load_historical_rows(config)
+    rank_cutoff = float(preflight_record["jacobian_rank"]["relative_rank_cutoff"])
+    delta_r = float(preflight_record["residual_error_bound"]["delta_r"])
+    m_chi = float(preflight_record["residual_error_bound"]["m_chi"])
+    grid = config["initial_grid"]
+    ranges = np.geomspace(grid["range_min_au"], grid["range_max_au"], grid["count"])
+    rates = np.linspace(grid["range_rate_min_km_s"], grid["range_rate_max_km_s"], grid["count"])
+    cell_output = output / "initial-grid-cells.ndjson"
+    row_output = output / "initial-grid-row-ledger.ndjson"
+    stage_output = output / "stage1-seed-ledger.ndjson"
+    stage_parity_output = output / "stage1-scalar-parity.ndjson"
+    for path in (cell_output, row_output, stage_output, stage_parity_output):
+        path.write_text("")
+    summary = {
+        "schema_name": "phase06_batched_microbenchmark_result",
+        "schema_version": 1,
+        "status": "running",
+        "identity": identity,
+        "input_fixture_sha256": config_sha,
+        "preflight_sha256": _sha256_file(preflight_path),
+        "rank_cutoff": rank_cutoff,
+        "delta_r": delta_r,
+        "m_chi": m_chi,
+        "initial_rows_completed": 0,
+        "initial_cells_completed": 0,
+        "stage1_regimes_completed": 0,
+        "stage1_seeds_completed": 0,
+        "initial_by_regime": {},
+        "stage1_by_regime": {},
+        "prediction_envelopes": {},
+        "projection": {},
+        "resources": {"maximum_process_tree_rss_bytes": 4294967296, "swap_bytes": 0},
+    }
+    _atomic_json(output / "benchmark-checkpoint.json", summary)
+    all_initial_rows: dict[str, list[dict]] = defaultdict(list)
+    range_row_indices = [int(value) for value in grid["range_row_indices"]]
+    for regime in config["synthetic_regimes"]:
+        _, original, _full = scenarios[regime]
+        attributable = build_attributable(original, assets)
+        regime_rows = []
+        for range_index in range_row_indices:
+            row_start = time.monotonic()
+            cpu_start = time.process_time()
+            work = fit_initial_range_row(
+                original,
+                attributable,
+                float(ranges[range_index]),
+                rates,
+                assets,
+                relative_rank_cutoff=rank_cutoff,
+                numerical_floor_delta_r=delta_r,
+                numerical_floor_objective_margin=m_chi,
+            )
+            row_cpu = time.process_time() - cpu_start
+            attributed, accounting = _attributed_batch_cost(work, 128)
+            row_cells = []
+            for rate_index, record in enumerate(work.records):
+                key = (regime, range_index, rate_index)
+                old = historical.get(key)
+                parity = next(
+                    (
+                        item for item in preflight_record["residual_error_bound"]["initial_scalar_batch_parity"]
+                        if item["regime"] == regime
+                        and item["range_index"] == range_index
+                        and item["range_rate_index"] == rate_index
+                    ),
+                    None,
+                )
+                cell = _cell_payload(
+                    regime,
+                    range_index,
+                    rate_index,
+                    float(ranges[range_index]),
+                    float(rates[rate_index]),
+                    record,
+                    assets,
+                )
+                cell["attributed_cpu_seconds"] = attributed[rate_index]
+                cell["historical_status"] = None if old is None else old["status"]
+                cell["historical_cpu_seconds"] = None if old is None else old["cpu_seconds"]
+                cell["historical_status_is_oracle"] = False
+                cell["fresh_scalar_status"] = None if parity is None else parity["reference_status"]
+                cell["fresh_scalar_status_match"] = None if parity is None else parity["status_match"]
+                cell["scalar_fallback"] = rate_index in work.fallback_cell_indices
+                row_cells.append(cell)
+                _append_jsonl(cell_output, cell)
+            wall = time.monotonic() - row_start
+            row_entry = {
+                "regime": regime,
+                "range_index": range_index,
+                "range_au": float(ranges[range_index]),
+                "range_rate_indices": list(range(128)),
+                "cells": len(row_cells),
+                "process_cpu_seconds": row_cpu,
+                "fit_work_cpu_seconds": work.elapsed_cpu_seconds,
+                "wall_seconds": wall,
+                "accounting": accounting,
+                "rhs_calls_sum": int(sum(record.rhs_calls for record in work.records)),
+                "integrations_sum": int(sum(record.integrations for record in work.records)),
+                "light_time_iterations_sum": int(sum(record.light_time_iterations for record in work.records)),
+                "refinement_fallback_indices": list(work.fallback_cell_indices),
+            }
+            if wall > config["resource_contract"]["per_grid_row_wall_cap_seconds"]:
+                _atomic_json(output / "benchmark-checkpoint.json", summary | {"status": "HOLD", "failure": "per_grid_row_wall_cap"})
+                raise RuntimeError(f"selected range row exceeded 20-minute cap: {regime}:{range_index}")
+            _append_jsonl(row_output, row_entry)
+            regime_rows.extend(row_cells)
+            all_initial_rows[regime].extend(row_cells)
+            summary["initial_rows_completed"] += 1
+            summary["initial_cells_completed"] += len(row_cells)
+            summary["initial_by_regime"][regime] = _summary_cost(regime_rows)
+            _atomic_json(output / "benchmark-checkpoint.json", summary)
+        summary["initial_by_regime"][regime] = _summary_cost(regime_rows)
+
+    # Stage-I population is frozen at exactly 256 seeds per synthetic regime.
+    fine_ranges = np.geomspace(0.01, 50.0, 256)
+    fine_rates = np.linspace(-80.0, 80.0, 256)
+    seed_axis = [int(value) for value in config["stage1_seeds"]["indices_per_axis"]]
+    stage_records_by_regime = {}
+    for regime in config["synthetic_regimes"]:
+        _, original, full = scenarios[regime]
+        attributable = build_attributable(original, assets)
+        pairs = [(ri, rri) for ri in seed_axis for rri in seed_axis]
+        seeds = tuple(
+            seed_state(attributable, float(fine_ranges[ri]), float(fine_rates[rri]), assets)
+            for ri, rri in pairs
+        )
+        cpu_start = time.process_time()
+        work = fit_stage1_batch(
+            full, attributable, seeds, assets, relative_rank_cutoff=rank_cutoff
+        )
+        stage_cpu = time.process_time() - cpu_start
+        attributed, accounting = _attributed_batch_cost(work, len(pairs))
+        stage_rows = []
+        for index, ((ri, rri), record) in enumerate(zip(pairs, work.records, strict=True)):
+            row = {
+                "regime": regime,
+                "range_index": ri,
+                "range_rate_index": rri,
+                "range_au": float(fine_ranges[ri]),
+                "range_rate_km_s": float(fine_rates[rri]),
+                **_serialize_record(record),
+                "attributed_cpu_seconds": attributed[index],
+            }
+            stage_rows.append(row)
+            _append_jsonl(stage_output, row)
+        stage_records_by_regime[regime] = (attributable, pairs, seeds, work.records)
+        summary["stage1_seeds_completed"] += len(stage_rows)
+        summary["stage1_regimes_completed"] += 1
+        summary["stage1_by_regime"][regime] = {
+            **_summary_cost(stage_rows),
+            "population_cpu_seconds": stage_cpu,
+            "accounting": accounting,
+            "seed_index_sha256": _sha256_bytes(
+                json.dumps(pairs, separators=(",", ":")).encode()
+            ),
+        }
+        _atomic_json(output / "benchmark-checkpoint.json", summary)
+
+        for local, (ri, rri) in enumerate(config["scalar_parity"]["stage1_seed_pairs_per_regime"]):
+            selected = pairs.index((ri, rri))
+            scalar = fit_stage1_seed(
+                full, seeds[selected], assets, relative_rank_cutoff=rank_cutoff
+            )
+            batched_record = work.records[selected]
+            parity = _fit_difference(batched_record, scalar, assets=assets)
+            parity.update(
+                {
+                    "regime": regime,
+                    "range_index": ri,
+                    "range_rate_index": rri,
+                    "scalar": _serialize_record(scalar),
+                    "batched": _serialize_record(batched_record),
+                }
+            )
+            _append_jsonl(stage_parity_output, parity)
+
+    # Measure eight supported mode envelopes, retaining the close/high-curvature
+    # synthetic stratum when supported. The scalar path is the validated oracle.
+    hourly_epochs = tuple(
+        Time(config["t0_tai"], scale="tai") + TimeDelta(float(hour) * 3600.0, format="sec")
+        for hour in range(-48, 49)
+    )
+    mode_candidates = []
+    parameter_scale = np.asarray(
+        [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
+    )
+    for regime in config["synthetic_regimes"]:
+        attributable, pairs, seeds, records = stage_records_by_regime[regime]
+        for index, record in enumerate(records):
+            if record.status != "supported" or record.covariance is None:
+                continue
+            parameters0 = _chart_seed_parameters(seeds[index], attributable, assets)
+            parameters = parameters0 + record.parameters_scaled * parameter_scale
+            state, covariance_state = stage1_mode_state_covariance(
+                attributable, parameters, record.covariance, assets
+            )
+            mode_candidates.append((regime, index, state, covariance_state))
+    selected_modes = []
+    for regime in config["synthetic_regimes"]:
+        first = next((mode for mode in mode_candidates if mode[0] == regime), None)
+        if first is not None:
+            selected_modes.append(first)
+    for mode in mode_candidates:
+        if len(selected_modes) >= 8:
+            break
+        if not any(existing[0] == mode[0] and existing[1] == mode[1] for existing in selected_modes):
+            selected_modes.append(mode)
+    envelope_rows = []
+    for ordinal, (regime, seed_index, state, covariance_state) in enumerate(selected_modes[:8]):
+        cpu_start = time.process_time()
+        envelope = propagate_sigma_point_envelope(state, covariance_state, hourly_epochs, assets)
+        cpu = time.process_time() - cpu_start
+        envelope_rows.append(
+            {
+                "ordinal": ordinal,
+                "regime": regime,
+                "seed_index": seed_index,
+                "mode_cpu_seconds": cpu,
+                "sample_count": len(envelope.samples),
+                "sigma_point_count": envelope.sigma_point_count,
+                "rhs_calls": envelope.rhs_calls,
+                "integrations": envelope.integrations,
+                "light_time_iterations": envelope.light_time_iterations,
+                "status": envelope.status,
+                "maximum_sigma_point_mahalanobis_radius": max(
+                    (sample.maximum_sigma_point_mahalanobis_radius for sample in envelope.samples),
+                    default=0.0,
+                ),
+                "outward_scale_max": max((sample.outward_scale for sample in envelope.samples), default=1.0),
+            }
+        )
+        _atomic_json(output / "prediction-envelopes.json", envelope_rows)
+    summary["prediction_envelopes"] = {
+        "measured_mode_count": len(envelope_rows),
+        "required_mode_count": 8,
+        "includes_close_high_curvature": any(
+            row["regime"] == "near_0p0102_au_extreme_rate" for row in envelope_rows
+        ),
+        "rows": envelope_rows,
+        "measured_mode_cpu_p50": float(np.median([row["mode_cpu_seconds"] for row in envelope_rows])) if envelope_rows else None,
+        "measured_mode_cpu_p95": float(np.quantile([row["mode_cpu_seconds"] for row in envelope_rows], 0.95)) if envelope_rows else None,
+        "implementation": "corrected scalar full-STM envelope oracle; conservative cost reference; batched state-only sigma path not timed",
+    }
+    summary["initial_total_cost"] = {
+        regime: _summary_cost(rows) for regime, rows in all_initial_rows.items()
+    }
+    summary["projection"] = _project_full_workload(config, summary)
+    summary["status"] = summary["projection"]["gate"]
+    summary["completion_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _atomic_json(output / "benchmark-summary.json", summary)
+    _atomic_json(output / "benchmark-checkpoint.json", summary)
+    return summary
+
+
+def _project_full_workload(config: dict, summary: dict) -> dict:
+    initial_p95 = max(
+        (float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
+         for value in summary["initial_by_regime"].values()),
+        default=0.0,
+    )
+    stage1_p95 = max(
+        (float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
+         for value in summary["stage1_by_regime"].values()),
+        default=0.0,
+    )
+    counts = config["full_workload_projection"]
+    initial_seconds = initial_p95 * int(counts["initial_fits"])
+    stage1_seconds = stage1_p95 * int(counts["stage1_fits_upper_bound"])
+    envelope_p95 = summary["prediction_envelopes"].get("measured_mode_cpu_p95") or 0.0
+    envelope_seconds = float(envelope_p95) * 8.0 * 2.0
+    fit_seconds = initial_seconds + stage1_seconds
+    subtotal = fit_seconds + envelope_seconds
+    return {
+        "method": "worst measured synthetic stratum p95 cost at its measured p95 attempt count, multiplied by the authorized fit counts; envelopes use measured p95 per mode for eight modes across two ensembles",
+        "initial_fit_p95_seconds": initial_p95,
+        "initial_fit_cpu_seconds": initial_seconds,
+        "stage1_fit_p95_seconds": stage1_p95,
+        "stage1_fit_cpu_seconds": stage1_seconds,
+        "prediction_envelope_measured_p95_mode_seconds": envelope_p95,
+        "prediction_envelope_projection_seconds": envelope_seconds,
+        "known_subtotal_cpu_seconds": subtotal,
+        "known_subtotal_cpu_hours": subtotal / 3600.0,
+        "unmeasured_or_conservatively_missing": [
+            "three-by-500 covariance Monte Carlo",
+            "future offline control comparison",
+            "grid-discreteness and Stage-II envelope recomputation",
+            "independent offline replay and serialization overhead",
+            "64-mode scaling and state-only batched sigma propagation",
+        ],
+        "gate": "HOLD",
+        "gate_reason": "HOLD until all required parity, envelope scaling and full-workload cost terms are evidenced; this microbenchmark never authorizes the full grid",
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("preflight", "run"))
+    parser.add_argument("output_root", type=Path)
+    arguments = parser.parse_args()
+    arguments.output_root.mkdir(parents=True, exist_ok=True)
+    if arguments.mode == "preflight":
+        result = preflight(arguments.output_root)
+    else:
+        result = run_benchmark(arguments.output_root)
+    print(
+        json.dumps(
+            {
+                "status": result.get("status"),
+                "output_root": str(arguments.output_root),
+                "identity": result.get("identity"),
+            },
+            sort_keys=True,
+        )
+    )
+    return 0 if result.get("status") == "preflight_passed" or result.get("status") in ("GO", "REVIEW", "HOLD") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

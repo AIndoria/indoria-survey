@@ -1,0 +1,334 @@
+{
+  "approved_plan_commit": "1b471fbe405710af3ddd72e907ae1d112796ee62",
+  "asset_manifest_sha256": "94fc1e2f4a6b6656492dade2ce54e5bbc7eb8a0e79ba786a85d08f89c6cab0ac",
+  "astrometry_sigma_arcsec": 0.2,
+  "authorization_record_commit": "577fe2873abd2e761017d151a9ac503b627efcb5",
+  "code_main_commit": "cc606ea261d19453a35f1be372d53c2654eaa4bc",
+  "full_workload_projection": {
+    "covariance_monte_carlo_geometries": 3,
+    "covariance_monte_carlo_realizations_per_geometry": 500,
+    "include_replay_serialization_and_prediction_envelopes": true,
+    "initial_fits": 81920,
+    "known_object_controls": 2,
+    "retained_phase05_truth_queries": 0,
+    "stage1_fits_upper_bound": 131072
+  },
+  "historical_scalar_baseline": {
+    "compressed_sha256": "75e6d8933928b38a76d4835d95a98e57451e331bf048af41c7fe539a905347e7",
+    "path": "/home/aindoria/Projects/indoria-survey-plans/reports/evidence/phase06/physical-benchmark-v1/initial-grid-cells-partial.ndjson.gz",
+    "planning_commit": "ac098380f674b2d845518761ede9c9cb6f73d507",
+    "rows": 41366,
+    "selected_rows_expected": 5504,
+    "uncompressed_sha256": "affca464d2a04edfd9dd8597ad15288aba6af9dcb791b7ee2e7ddc38680604ff",
+    "use": "historical status/cost comparison only; corrected scalar remains parity oracle"
+  },
+  "implementation_spec_commit": "80202a8f3e89b5da715508dbb447c57567c4dace",
+  "initial_grid": {
+    "cell_order": "range-major, then increasing range-rate index",
+    "count": 128,
+    "expected_cells_per_regime": 2048,
+    "expected_total_cells": 6144,
+    "range_max_au": 50.0,
+    "range_min_au": 0.01,
+    "range_rate_max_km_s": 80.0,
+    "range_rate_min_km_s": -80.0,
+    "range_rate_sampling": "inclusive numpy.linspace",
+    "range_row_indices": [
+      0,
+      1,
+      4,
+      8,
+      16,
+      24,
+      32,
+      40,
+      48,
+      56,
+      64,
+      80,
+      96,
+      112,
+      126,
+      127
+    ],
+    "range_sampling": "inclusive numpy.geomspace",
+    "rates_per_row": 128
+  },
+  "original_exposure_offsets_seconds": [
+    -1350.0,
+    -450.0,
+    450.0,
+    1350.0
+  ],
+  "prediction_envelopes": {
+    "alternate_batch_population": 64,
+    "hourly_offsets_hours": [
+      -48,
+      48
+    ],
+    "representative_supported_modes": 8,
+    "required_includes_close_high_curvature_mode": true,
+    "sample_count": 97,
+    "sigma_points_per_six_state_mode": 13
+  },
+  "resource_contract": {
+    "aggregate_process_tree_rss_bytes": 4294967296,
+    "cpu_cap_seconds": 7200,
+    "elapsed_cap_seconds": 7200,
+    "network": "bwrap network namespace plus systemd cgroup network deny; no public sockets",
+    "numerical_threads": 1,
+    "per_grid_row_wall_cap_seconds": 1200,
+    "scientific_workers": 1,
+    "swap_bytes": 0
+  },
+  "scalar_parity": {
+    "calibration_pair_indices_per_regime": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      6,
+      7,
+      8,
+      9,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      18,
+      19
+    ],
+    "comparison_fields": [
+      "whitened_residual_vector",
+      "chi2",
+      "cartesian_state",
+      "retarded_light_time",
+      "sensitivity_jacobian",
+      "covariance",
+      "rank",
+      "earth_hill_margin",
+      "heliocentric_energy_margin",
+      "final_status"
+    ],
+    "initial_cells_per_regime": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        64
+      ],
+      [
+        0,
+        127
+      ],
+      [
+        1,
+        1
+      ],
+      [
+        4,
+        32
+      ],
+      [
+        8,
+        64
+      ],
+      [
+        16,
+        127
+      ],
+      [
+        24,
+        0
+      ],
+      [
+        32,
+        64
+      ],
+      [
+        40,
+        127
+      ],
+      [
+        48,
+        64
+      ],
+      [
+        56,
+        0
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        80,
+        127
+      ],
+      [
+        96,
+        0
+      ],
+      [
+        112,
+        64
+      ],
+      [
+        126,
+        127
+      ],
+      [
+        127,
+        0
+      ],
+      [
+        127,
+        64
+      ],
+      [
+        127,
+        127
+      ]
+    ],
+    "scalar_tightening": {
+      "max_step_seconds": 10800.0,
+      "tolerance_factor": 10.0
+    },
+    "stage1_seed_pairs_per_regime": [
+      [
+        0,
+        0
+      ],
+      [
+        127,
+        127
+      ],
+      [
+        255,
+        255
+      ]
+    ],
+    "tightened_scalar_cells_per_regime": [
+      [
+        0,
+        0
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        127,
+        127
+      ]
+    ],
+    "withheld_pair_indices_per_regime": [
+      5,
+      10,
+      17
+    ]
+  },
+  "schema_name": "phase06_batched_microbenchmark_inputs",
+  "schema_version": 1,
+  "solver": {
+    "float_dtype": "float64",
+    "initial_lm_damping": 0.001,
+    "initial_max_step_seconds": 21600,
+    "maximum_lm_attempts": 25,
+    "method": "batched fixed-step DOP853 with corrected scalar adaptive DOP853 fallback",
+    "numerical_threads": 1,
+    "position_absolute_tolerance_km": 0.001,
+    "rank_cutoff_rule": "1000 times the largest conservative validated relative Jacobian error floor across predeclared validation strata",
+    "refinement_factors": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "relative_tolerance": 1e-11,
+    "scalar_fallback_after_factor": 16,
+    "sensitivity_absolute_tolerance_dimensionless": 1e-12,
+    "velocity_absolute_tolerance_km_s": 1e-08
+  },
+  "stage1_exposure_offsets_seconds": [
+    85050.0,
+    85950.0,
+    86850.0,
+    87750.0
+  ],
+  "stage1_seeds": {
+    "expected_total": 768,
+    "grid_count": 256,
+    "indices_per_axis": [
+      0,
+      17,
+      34,
+      51,
+      68,
+      85,
+      102,
+      119,
+      136,
+      153,
+      170,
+      187,
+      204,
+      221,
+      238,
+      255
+    ],
+    "per_regime": 256,
+    "range_index_count": 16,
+    "range_max_au": 50.0,
+    "range_min_au": 0.01,
+    "range_rate_index_count": 16,
+    "range_rate_max_km_s": 80.0,
+    "range_rate_min_km_s": -80.0,
+    "selection_rule": "row-major Cartesian product of the listed evenly spaced integer indices; no fit-result-dependent selection"
+  },
+  "starting_code_commit": "63fba38f0e313942e10a7c7b0a0b6328ae4b83f1",
+  "synthetic_regimes": {
+    "main_belt_like": {
+      "generator_only_model": "heliocentric circular-speed state",
+      "heliocentric_radial_unit": [
+        0.82,
+        0.53,
+        0.21
+      ],
+      "heliocentric_radius_au": 3.2,
+      "heliocentric_transverse_rule": "normalized cross of +z with radial unit"
+    },
+    "near_0p0102_au_extreme_rate": {
+      "expected_interpretation": "may be excluded by bound-energy or Earth-Hill screen; exclusions remain in the benchmark denominator",
+      "generator_only_model": "geocentric local Cartesian challenge",
+      "icrs_direction_unit": [
+        -0.34,
+        0.72,
+        0.6
+      ],
+      "relative_radial_speed_km_s": 79.5,
+      "relative_transverse_speed_km_s": 2.0,
+      "topocentric_range_au_at_t0": 0.0102,
+      "transverse_rule": "normalized cross of +z with direction"
+    },
+    "neo_0p05_au": {
+      "generator_only_model": "geocentric local Cartesian state",
+      "icrs_direction_unit": [
+        0.21,
+        0.88,
+        0.42
+      ],
+      "relative_radial_speed_km_s": 1.5,
+      "relative_transverse_speed_km_s": 4.0,
+      "topocentric_range_au_at_t0": 0.05,
+      "transverse_rule": "normalized cross of +z with direction"
+    }
+  },
+  "t0_tai": "2026-09-15T00:00:00"
+}
