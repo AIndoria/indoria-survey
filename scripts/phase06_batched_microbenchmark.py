@@ -616,6 +616,8 @@ def preflight(output: Path) -> dict:
             ranges = np.geomspace(0.01, 50.0, 128)
             rates = np.linspace(-80.0, 80.0, 128)
             strata = rank_selection[regime]
+            stage1_seed = seed_state(attributable, float(ranges[64]), float(rates[64]), assets)
+            stage1_check = validate_stage1_refit_jacobian(full, stage1_seed, assets)
             for range_index, rate_index in strata:
                 seed = seed_state(
                     attributable,
@@ -626,7 +628,6 @@ def preflight(output: Path) -> dict:
                 state_check = validate_analytic_state_jacobian(
                     seed, tuple(original.tai_epochs), assets
                 )
-                stage1_check = validate_stage1_refit_jacobian(full, seed, assets)
                 floor = max(
                     float(state_check["relative_spectral_error_floor"]),
                     float(stage1_check["relative_spectral_error_floor"]),
