@@ -469,11 +469,18 @@ def propagate(
     if tolerance_factor < 1 or max_step_seconds <= 0:
         raise SchemaError("propagation_tolerance_invalid")
     seconds = np.asarray([(t - state.epoch_tdb).to_value(u.s) for t in epochs_tdb])
-    light_margin_seconds = 50.0 * AU_KM / C_KM_S
-    low, high = (
-        float(np.min(seconds)) - light_margin_seconds,
-        float(np.max(seconds)) + light_margin_seconds,
+    # Bound this trajectory's retarded interval from its barycentric state,
+    # velocity and observation span. Two au cover the observer's SSB offset;
+    # the frozen 120-second guard covers small fitted-state variation.
+    span = float(np.max(np.abs(seconds), initial=0.0))
+    range_bound_km = (
+        float(np.linalg.norm(state.position_barycentric_km))
+        + float(np.linalg.norm(state.velocity_barycentric_km_s)) * span
+        + 2.0 * AU_KM
     )
+    light_margin_seconds = range_bound_km / C_KM_S + 120.0
+    low = float(np.min(seconds)) - light_margin_seconds
+    high = float(np.max(seconds)) + 1.0
     if max(abs(low), abs(high)) > 100 * 365.25 * SECONDS_PER_DAY:
         raise SchemaError("propagation_interval_outside_frozen_domain")
     rhs, counters = _rhs_factory(
@@ -542,7 +549,13 @@ def predict_observation(
         raise SchemaError("observation_reception_epoch_must_be_tai")
     reception_tdb = assets.tdb_from_tai(reception_tai)
     t_reception = float((reception_tdb - propagation.state.epoch_tdb).to_value(u.s))
-    emission = t_reception
+    # Initialize fixed-point iteration from the range at reception. The
+    # retarded-time equation itself remains exactly unchanged.
+    reception_state = propagation.sample(t_reception)
+    initial_range = float(
+        np.linalg.norm(reception_state[0] - np.asarray(observer_position_km, dtype=np.float64))
+    )
+    emission = t_reception - initial_range / C_KM_S
     pos = vel = phi = None
     iterations = 0
     for iterations in range(1, 13):
