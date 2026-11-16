@@ -59,6 +59,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "tests/fixtures/phase06/physical-batched-microbenchmark-inputs-v1.json"
 ASSET_MANIFEST = ROOT / "data/reference/phase06-dynamics/manifest.json"
 PREVIOUS_HELPERS = ROOT / "scripts/phase06_physical_benchmark.py"
+_PREFLIGHT_STAGE_CLOCK: tuple[float, float] | None = None
+_APPEND_JSONL_CPU_SECONDS = 0.0
 CODE_FILES = (
     ROOT / "src/indoria/phase06/batched.py",
     ROOT / "src/indoria/phase06/batched_fit.py",
@@ -87,10 +89,7 @@ def _atomic_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     data = (
-        json.dumps(
-            value, sort_keys=True, indent=2, allow_nan=False, default=_json_default
-        )
-        + "\n"
+        json.dumps(value, sort_keys=True, indent=2, allow_nan=False, default=_json_default) + "\n"
     ).encode()
     with temporary.open("wb") as stream:
         stream.write(data)
@@ -117,11 +116,14 @@ def _json_default(value):
 
 
 def _append_jsonl(path: Path, value: object) -> None:
+    global _APPEND_JSONL_CPU_SECONDS
+    started = time.process_time()
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False))
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
+    _APPEND_JSONL_CPU_SECONDS += time.process_time() - started
 
 
 def _freeze_socket_api() -> None:
@@ -136,7 +138,9 @@ def _freeze_socket_api() -> None:
 
 def _code_identity() -> dict[str, object]:
     return {
-        "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "git_head": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
         "source_sha256": {str(path.relative_to(ROOT)): _sha256_file(path) for path in CODE_FILES},
         "config_sha256": _sha256_file(CONFIG_PATH),
         "asset_manifest_sha256": _sha256_file(ASSET_MANIFEST),
@@ -158,8 +162,7 @@ def _validate_frozen_configuration(config: dict) -> None:
         or len(set(stage_axis)) != 16
         or len(stage_axis) ** 2 != config["stage1_seeds"]["per_regime"]
         or len(stage_axis) ** 2 * len(regimes) != config["stage1_seeds"]["expected_total"]
-        or len(rows) * int(grid["count"]) * len(regimes)
-        != grid["expected_total_cells"]
+        or len(rows) * int(grid["count"]) * len(regimes) != grid["expected_total_cells"]
         or len(rows) * int(grid["count"]) != grid["expected_cells_per_regime"]
         or contract["scientific_workers"] != 1
         or contract["numerical_threads"] != 1
@@ -180,7 +183,9 @@ def _validate_frozen_configuration(config: dict) -> None:
 
 
 def _previous_helpers():
-    spec = importlib.util.spec_from_file_location("phase06_previous_benchmark_helpers", PREVIOUS_HELPERS)
+    spec = importlib.util.spec_from_file_location(
+        "phase06_previous_benchmark_helpers", PREVIOUS_HELPERS
+    )
     if spec is None or spec.loader is None:
         raise RuntimeError("historical synthetic fixture builder unavailable")
     module = importlib.util.module_from_spec(spec)
@@ -188,7 +193,9 @@ def _previous_helpers():
     return module
 
 
-def _scenarios(config: dict, assets, config_sha: str) -> dict[str, tuple[Time, AstrometryBatch, AstrometryBatch]]:
+def _scenarios(
+    config: dict, assets, config_sha: str
+) -> dict[str, tuple[Time, AstrometryBatch, AstrometryBatch]]:
     helpers = _previous_helpers()
     return {
         name: helpers._make_batch(name, settings, config, assets, config_sha)
@@ -242,7 +249,10 @@ def _fit_difference(
         "actual_convergence": actual.convergence,
         "reference_convergence": reference.convergence,
     }
-    if actual.residual_whitened.shape == reference.residual_whitened.shape and actual.residual_whitened.size:
+    if (
+        actual.residual_whitened.shape == reference.residual_whitened.shape
+        and actual.residual_whitened.size
+    ):
         delta = np.asarray(actual.residual_whitened) - np.asarray(reference.residual_whitened)
         result["whitened_residual_l2"] = float(np.linalg.norm(delta))
         result["actual_residual_l2"] = float(np.linalg.norm(actual.residual_whitened))
@@ -255,10 +265,14 @@ def _fit_difference(
         result["chi2_absolute_delta"] = None
     if actual.state is not None and reference.state is not None:
         result["position_delta_km"] = float(
-            np.linalg.norm(actual.state.position_barycentric_km - reference.state.position_barycentric_km)
+            np.linalg.norm(
+                actual.state.position_barycentric_km - reference.state.position_barycentric_km
+            )
         )
         result["velocity_delta_km_s"] = float(
-            np.linalg.norm(actual.state.velocity_barycentric_km_s - reference.state.velocity_barycentric_km_s)
+            np.linalg.norm(
+                actual.state.velocity_barycentric_km_s - reference.state.velocity_barycentric_km_s
+            )
         )
         if observer_state is not None:
             observer_position, observer_velocity = observer_state
@@ -266,14 +280,21 @@ def _fit_difference(
             reference_relative = reference.state.position_barycentric_km - observer_position
             actual_direction = actual_relative / np.linalg.norm(actual_relative)
             reference_direction = reference_relative / np.linalg.norm(reference_relative)
-            result["state_direction_delta_arcsec"] = math.atan2(
-                float(np.linalg.norm(np.cross(actual_direction, reference_direction))),
-                float(actual_direction @ reference_direction),
-            ) / ARCSEC_RAD
+            result["state_direction_delta_arcsec"] = (
+                math.atan2(
+                    float(np.linalg.norm(np.cross(actual_direction, reference_direction))),
+                    float(actual_direction @ reference_direction),
+                )
+                / ARCSEC_RAD
+            )
             delta_direction = actual_direction - reference_direction
             relative_velocity = reference.state.velocity_barycentric_km_s - observer_velocity
-            tangent_velocity = relative_velocity - reference_direction * float(reference_direction @ relative_velocity)
-            angular_rate = float(np.linalg.norm(tangent_velocity)) / np.linalg.norm(reference_relative)
+            tangent_velocity = relative_velocity - reference_direction * float(
+                reference_direction @ relative_velocity
+            )
+            angular_rate = float(np.linalg.norm(tangent_velocity)) / np.linalg.norm(
+                reference_relative
+            )
             if angular_rate > 0.0:
                 along_direction = tangent_velocity / np.linalg.norm(tangent_velocity)
                 along_angle = float(delta_direction @ along_direction)
@@ -305,9 +326,7 @@ def _fit_difference(
                 == (reference_hill_margin > 0.0),
                 "actual_heliocentric_energy_km2_s2": actual_energy,
                 "reference_heliocentric_energy_km2_s2": reference_energy,
-                "heliocentric_energy_absolute_delta_km2_s2": abs(
-                    actual_energy - reference_energy
-                ),
+                "heliocentric_energy_absolute_delta_km2_s2": abs(actual_energy - reference_energy),
                 "heliocentric_energy_boundary_sign_match": (actual_energy < 0.0)
                 == (reference_energy < 0.0),
             }
@@ -405,15 +424,19 @@ def _load_historical_rows(config: dict) -> dict[tuple[str, int, int], dict]:
 
 def _matched_kernel_timing_probe(config: dict, scenarios: dict, assets) -> dict:
     """Time direct, packed, state-only and augmented kernels on fixed inputs."""
-    epochs = tuple(sorted({
-        (float(epoch.jd1), float(epoch.jd2))
-        for segment in assets.segments.values()
-        for epoch in (
-            Time(segment.initial_jd, format="jd", scale="tdb"),
-            Time(segment.initial_jd + segment.interval_days, format="jd", scale="tdb"),
-            Time(segment.end_jd, format="jd", scale="tdb"),
+    epochs = tuple(
+        sorted(
+            {
+                (float(epoch.jd1), float(epoch.jd2))
+                for segment in assets.segments.values()
+                for epoch in (
+                    Time(segment.initial_jd, format="jd", scale="tdb"),
+                    Time(segment.initial_jd + segment.interval_days, format="jd", scale="tdb"),
+                    Time(segment.end_jd, format="jd", scale="tdb"),
+                )
+            }
         )
-    }))[:64]
+    )[:64]
     jd1 = np.asarray([item[0] for item in epochs], dtype=np.float64)
     jd2 = np.asarray([item[1] for item in epochs], dtype=np.float64)
     direct_start = time.process_time()
@@ -434,9 +457,7 @@ def _matched_kernel_timing_probe(config: dict, scenarios: dict, assets) -> dict:
 
     selected_states = []
     selected_sensitivities = []
-    parameter_scale = np.asarray(
-        [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0]
-    )
+    parameter_scale = np.asarray([ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0])
     state_scale = np.asarray([1.0 / AU_KM] * 3 + [1.0 / 30.0] * 3)
     for regime in config["synthetic_regimes"]:
         _t0, original, _full = scenarios[regime]
@@ -472,9 +493,7 @@ def _matched_kernel_timing_probe(config: dict, scenarios: dict, assets) -> dict:
         axis=1,
     )
     augmented_start = time.process_time()
-    augmented_rhs = _rhs_batch(
-        0.0, augmented, origin_jd1, origin_jd2, assets, 4
-    )
+    augmented_rhs = _rhs_batch(0.0, augmented, origin_jd1, origin_jd2, assets, 4)
     augmented_cpu = time.process_time() - augmented_start
     if not np.isfinite(state_rhs).all() or not np.isfinite(augmented_rhs).all():
         raise RuntimeError("matched batched RHS probe produced a nonfinite derivative")
@@ -511,6 +530,13 @@ def _write_preflight_failure(output: Path, identity: dict, error: BaseException)
 
 def _checkpoint_preflight(output: Path, number: int, name: str, details: dict) -> None:
     """Persist the last completed preflight stage independently of final status."""
+    global _PREFLIGHT_STAGE_CLOCK
+    now_wall = time.monotonic()
+    now_cpu = time.process_time()
+    if _PREFLIGHT_STAGE_CLOCK is None:
+        _PREFLIGHT_STAGE_CLOCK = (now_wall, now_cpu)
+    wall_seconds = now_wall - _PREFLIGHT_STAGE_CLOCK[0]
+    cpu_seconds = now_cpu - _PREFLIGHT_STAGE_CLOCK[1]
     _atomic_json(
         output / f"preflight-stage-{number:02d}-{name}.json",
         {
@@ -519,14 +545,22 @@ def _checkpoint_preflight(output: Path, number: int, name: str, details: dict) -
             "stage": number,
             "name": name,
             "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "stage_wall_seconds": wall_seconds,
+            "stage_process_cpu_seconds": cpu_seconds,
+            "stage_warning_over_20_minutes": wall_seconds > 1200.0,
             "details": details,
         },
     )
+    _PREFLIGHT_STAGE_CLOCK = (now_wall, now_cpu)
+    if wall_seconds > 1200.0:
+        raise RuntimeError(f"preflight_stage_exceeded_20_minutes:{name}")
 
 
 def preflight(output: Path) -> dict:
     """Complete and persist numerical preflight before any timed campaign."""
+    global _PREFLIGHT_STAGE_CLOCK
     _freeze_socket_api()
+    _PREFLIGHT_STAGE_CLOCK = (time.monotonic(), time.process_time())
     config_bytes = CONFIG_PATH.read_bytes()
     config = json.loads(config_bytes)
     config_sha = _sha256_bytes(config_bytes)
@@ -549,10 +583,16 @@ def preflight(output: Path) -> dict:
         coefficient_id = coefficient_identity()
         kernel_timing = _matched_kernel_timing_probe(config, scenarios, assets)
         regimes = tuple(config["synthetic_regimes"])
-        _checkpoint_preflight(output, 1, "identity-assets-coefficients", {
-            "identity": identity, "coefficient_identity": coefficient_id,
-            "asset_manifest_sha256": identity["asset_manifest_sha256"],
-        })
+        _checkpoint_preflight(
+            output,
+            1,
+            "identity-assets-coefficients",
+            {
+                "identity": identity,
+                "coefficient_identity": coefficient_id,
+                "asset_manifest_sha256": identity["asset_manifest_sha256"],
+            },
+        )
 
         # Packed/direct parity includes all force bodies, reception epochs and
         # deterministic segment-record boundaries from the pinned type-2 cache.
@@ -562,7 +602,11 @@ def preflight(output: Path) -> dict:
             epoch = assets.tdb_from_tai(Time(f"2026-09-{day:02d}T00:00:00", scale="tai"))
             packed_epochs.add((float(epoch.jd1), float(epoch.jd2)))
         for segment in assets.segments.values():
-            for jd in (segment.initial_jd, segment.initial_jd + segment.interval_days, segment.end_jd):
+            for jd in (
+                segment.initial_jd,
+                segment.initial_jd + segment.interval_days,
+                segment.end_jd,
+            ):
                 epoch = Time(jd, format="jd", scale="tdb")
                 packed_epochs.add((float(epoch.jd1), float(epoch.jd2)))
         packed_ordered = sorted(packed_epochs)
@@ -572,14 +616,22 @@ def preflight(output: Path) -> dict:
         for epoch_index, (jd1, jd2) in enumerate(packed_ordered):
             for body_index, body in enumerate(BODY_FORCE_ORDER):
                 direct = assets.direct_body_state(body, (jd1, jd2))[0]
-                packed_errors_m.append(float(np.linalg.norm(packed[epoch_index, body_index] - direct) * 1000.0))
+                packed_errors_m.append(
+                    float(np.linalg.norm(packed[epoch_index, body_index] - direct) * 1000.0)
+                )
         testpo = validate_testpo(ROOT / "data/reference/phase06-dynamics/raw/testpo.440", assets)
         if max(packed_errors_m, default=0.0) > 1.0:
             raise RuntimeError("packed position/direct jplephem parity exceeded 1 m")
-        _checkpoint_preflight(output, 2, "packed-spk-parity", {
-            "maximum_position_error_m": max(packed_errors_m, default=0.0),
-            "epoch_count": len(packed_ordered), "testpo": testpo,
-        })
+        _checkpoint_preflight(
+            output,
+            2,
+            "packed-spk-parity",
+            {
+                "maximum_position_error_m": max(packed_errors_m, default=0.0),
+                "epoch_count": len(packed_ordered),
+                "testpo": testpo,
+            },
+        )
 
         state_only_rows = []
         for regime in regimes:
@@ -594,21 +646,34 @@ def preflight(output: Path) -> dict:
                 observer, _, _ = assets.observer_state(epoch)
                 a = predict_observation(augmented, epoch, observer, assets)
                 b = predict_observation(state_only, epoch, observer, assets)
-                residual_delta = max(residual_delta, float(np.linalg.norm(a.unit_icrs - b.unit_icrs)))
+                residual_delta = max(
+                    residual_delta, float(np.linalg.norm(a.unit_icrs - b.unit_icrs))
+                )
             state_only_rows.append({"regime": regime, "maximum_direction_delta": residual_delta})
         if max(row["maximum_direction_delta"] for row in state_only_rows) > 1e-12:
             raise RuntimeError("state-only scalar residual parity failed")
-        _checkpoint_preflight(output, 3, "scalar-state-only-augmented-parity", {
-            "rows": state_only_rows, "maximum_direction_delta_limit": 1e-12,
-        })
+        _checkpoint_preflight(
+            output,
+            3,
+            "scalar-state-only-augmented-parity",
+            {
+                "rows": state_only_rows,
+                "maximum_direction_delta_limit": 1e-12,
+            },
+        )
 
         # Rank threshold comes from independently checked analytic Jacobians.
         rank_rows = []
         jacobian_floors = []
         rank_selection = {
-            regimes[0]: ((64, 64),),
-            regimes[1]: ((0, 127),),
-            regimes[2]: ((0, 0), (127, 127)),
+            regimes[0]: {"ordinary": (64, 64), "high_range_weak_direction": (127, 64)},
+            regimes[1]: {"close_fast_low_range": (0, 127), "mid_range": (24, 64)},
+            regimes[2]: {"low_range_low_rate": (0, 0), "low_range_high_rate": (0, 127)},
+        }
+        stage1_rank_seed = {
+            regimes[0]: (64, 64),
+            regimes[1]: (24, 64),
+            regimes[2]: (0, 127),
         }
         for regime in regimes:
             _t0, original, full = scenarios[regime]
@@ -616,9 +681,15 @@ def preflight(output: Path) -> dict:
             ranges = np.geomspace(0.01, 50.0, 128)
             rates = np.linspace(-80.0, 80.0, 128)
             strata = rank_selection[regime]
-            stage1_seed = seed_state(attributable, float(ranges[64]), float(rates[64]), assets)
+            stage1_range_index, stage1_rate_index = stage1_rank_seed[regime]
+            stage1_seed = seed_state(
+                attributable,
+                float(ranges[stage1_range_index]),
+                float(rates[stage1_rate_index]),
+                assets,
+            )
             stage1_check = validate_stage1_refit_jacobian(full, stage1_seed, assets)
-            for range_index, rate_index in strata:
+            for stratum, (range_index, rate_index) in strata.items():
                 seed = seed_state(
                     attributable,
                     float(ranges[range_index]),
@@ -636,6 +707,7 @@ def preflight(output: Path) -> dict:
                 rank_rows.append(
                     {
                         "regime": regime,
+                        "stratum": stratum,
                         "range_index": range_index,
                         "range_rate_index": rate_index,
                         "state_transition": state_check,
@@ -647,12 +719,17 @@ def preflight(output: Path) -> dict:
         relative_rank_cutoff = 1000.0 * max(jacobian_floors)
         if not math.isfinite(relative_rank_cutoff) or relative_rank_cutoff <= 0.0:
             raise RuntimeError("Jacobian rank cutoff could not be frozen")
-        _checkpoint_preflight(output, 4, "jacobian-rank-oracle", {
-            "strata": rank_rows,
-            "relative_error_floor": max(jacobian_floors),
-            "relative_rank_cutoff": relative_rank_cutoff,
-            "rule": "1000x conservative measured relative Jacobian error floor",
-        })
+        _checkpoint_preflight(
+            output,
+            4,
+            "jacobian-rank-oracle",
+            {
+                "strata": rank_rows,
+                "relative_error_floor": max(jacobian_floors),
+                "relative_rank_cutoff": relative_rank_cutoff,
+                "rule": "1000x conservative measured relative Jacobian error floor",
+            },
+        )
 
         # Corrected scalar versus production batches on the predeclared
         # stratified subset. Indices 5, 10 and 17 are withheld per regime.
@@ -733,13 +810,18 @@ def preflight(output: Path) -> dict:
                     else:
                         withheld_objective_differences.append(objective_pair)
 
-        _checkpoint_preflight(output, 5, "initial-scalar-batched-calibration", {
-            "pair_count": len(parity_rows),
-            "regimes": list(regimes),
-            "calibration_pair_indices": sorted(calibration_indices),
-            "withheld_pair_indices": sorted(withheld_indices),
-            "status_parity_so_far": all(bool(row["status_match"]) for row in parity_rows),
-        })
+        _checkpoint_preflight(
+            output,
+            5,
+            "initial-scalar-batched-calibration",
+            {
+                "pair_count": len(parity_rows),
+                "regimes": list(regimes),
+                "calibration_pair_indices": sorted(calibration_indices),
+                "withheld_pair_indices": sorted(withheld_indices),
+                "status_parity_so_far": all(bool(row["status_match"]) for row in parity_rows),
+            },
+        )
 
         # Tightened scalar cells, alternate batch composition, and a refined
         # two-times step subset are prospectively selected in the input file.
@@ -751,11 +833,19 @@ def preflight(output: Path) -> dict:
             observer_pair = (observer_position, observer_velocity)
             for ri, rri in config["scalar_parity"]["tightened_scalar_cells_per_regime"]:
                 default = fit_initial_range_cell(
-                    original, attributable, float(ranges[ri]), float(rates[rri]), assets,
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    float(rates[rri]),
+                    assets,
                     relative_rank_cutoff=relative_rank_cutoff,
                 )
                 tight = fit_initial_range_cell(
-                    original, attributable, float(ranges[ri]), float(rates[rri]), assets,
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    float(rates[rri]),
+                    assets,
                     relative_rank_cutoff=relative_rank_cutoff,
                     **config["scalar_parity"]["scalar_tightening"],
                 )
@@ -790,8 +880,13 @@ def preflight(output: Path) -> dict:
             for ri, rri in ((0, 0), (64, 64), (127, 127)):
                 reference = standard_records[(regime, ri, rri)]
                 base_work = fit_initial_range_row(
-                    original, attributable, float(ranges[ri]), np.asarray([rates[rri]]), assets,
-                    relative_rank_cutoff=relative_rank_cutoff, base_step_seconds=10800.0,
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    np.asarray([rates[rri]]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    base_step_seconds=10800.0,
                 )
                 refined = base_work.records[0]
                 difference = _fit_difference(refined, reference, observer_pair, assets)
@@ -815,7 +910,11 @@ def preflight(output: Path) -> dict:
                         )
                     )
                 alternate_work = fit_initial_range_row(
-                    original, attributable, float(ranges[ri]), np.asarray([rates[rri]]), assets,
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    np.asarray([rates[rri]]),
+                    assets,
                     relative_rank_cutoff=relative_rank_cutoff,
                 )
                 alternate = alternate_work.records[0]
@@ -856,20 +955,20 @@ def preflight(output: Path) -> dict:
         withheld_ok = (
             bool(withheld_residual_deltas)
             and max(withheld_residual_deltas) <= delta_r
-            and len(withheld_residual_deltas)
-            == len(regimes) * len(withheld_indices)
+            and len(withheld_residual_deltas) == len(regimes) * len(withheld_indices)
         )
-        withheld_objective_ok = (
-            len(withheld_objective_differences)
-            == len(regimes) * len(withheld_indices)
-            and all(
-                discrepancy <= 2.0 * residual_norm * delta_r + delta_r * delta_r + m_chi
-                for discrepancy, residual_norm in withheld_objective_differences
-            )
+        withheld_objective_ok = len(withheld_objective_differences) == len(regimes) * len(
+            withheld_indices
+        ) and all(
+            discrepancy <= 2.0 * residual_norm * delta_r + delta_r * delta_r + m_chi
+            for discrepancy, residual_norm in withheld_objective_differences
         )
-        margin_calibration_rows = [
-            row for row in parity_rows if row["role"] == "calibration"
-        ] + tightened_differences + refined_differences + alternate_shape_differences
+        margin_calibration_rows = (
+            [row for row in parity_rows if row["role"] == "calibration"]
+            + tightened_differences
+            + refined_differences
+            + alternate_shape_differences
+        )
         hill_margin_delta = max(
             10.0
             * max(
@@ -894,32 +993,42 @@ def preflight(output: Path) -> dict:
             ),
             1e-12,
         )
-        _checkpoint_preflight(output, 6, "residual-noise-bound", {
-            "delta_r": delta_r,
-            "maximum_calibration_pairwise_l2": maximum_pairwise_delta,
-            "floating_point_floor": floating_floor,
-            "m_chi": m_chi,
-            "hill_margin_bound_km": hill_margin_delta,
-            "energy_margin_bound_km2_s2": energy_margin_delta,
-        })
-        withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
-        withheld_margins_passed = (
-            len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
-            and all(
-                row["earth_hill_margin_absolute_delta_km"] is not None
-                and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
-                and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
-                and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
-                for row in withheld_margin_rows
-            )
+        _checkpoint_preflight(
+            output,
+            6,
+            "residual-noise-bound",
+            {
+                "delta_r": delta_r,
+                "maximum_calibration_pairwise_l2": maximum_pairwise_delta,
+                "floating_point_floor": floating_floor,
+                "m_chi": m_chi,
+                "hill_margin_bound_km": hill_margin_delta,
+                "energy_margin_bound_km2_s2": energy_margin_delta,
+            },
         )
-        _checkpoint_preflight(output, 7, "withheld-parity-validation", {
-            "delta_r": delta_r, "m_chi": m_chi,
-            "withheld_residual_deltas": withheld_residual_deltas,
-            "withheld_residual_passed": withheld_ok,
-            "withheld_objective_passed": withheld_objective_ok,
-            "withheld_margin_passed": withheld_margins_passed,
-        })
+        withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
+        withheld_margins_passed = len(withheld_margin_rows) == len(regimes) * len(
+            withheld_indices
+        ) and all(
+            row["earth_hill_margin_absolute_delta_km"] is not None
+            and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
+            and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
+            and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+            for row in withheld_margin_rows
+        )
+        _checkpoint_preflight(
+            output,
+            7,
+            "withheld-parity-validation",
+            {
+                "delta_r": delta_r,
+                "m_chi": m_chi,
+                "withheld_residual_deltas": withheld_residual_deltas,
+                "withheld_residual_passed": withheld_ok,
+                "withheld_objective_passed": withheld_objective_ok,
+                "withheld_margin_passed": withheld_margins_passed,
+            },
+        )
         threshold_rows = (
             parity_rows + tightened_differences + refined_differences + alternate_shape_differences
         )
@@ -929,10 +1038,9 @@ def preflight(output: Path) -> dict:
             original = scenarios[regime][1]
             first_record = row.get("scalar", row.get("reference_record"))
             second_record = row.get("batched", row.get("actual_record"))
-            row["residual_gate_threshold_ambiguities"] = (
-                _residual_threshold_ambiguities(original, first_record, delta_r, m_chi)
-                + _residual_threshold_ambiguities(original, second_record, delta_r, m_chi)
-            )
+            row["residual_gate_threshold_ambiguities"] = _residual_threshold_ambiguities(
+                original, first_record, delta_r, m_chi
+            ) + _residual_threshold_ambiguities(original, second_record, delta_r, m_chi)
             residual_threshold_passed &= not row["residual_gate_threshold_ambiguities"]
         threshold_ambiguity_free = residual_threshold_passed and all(
             row["actual_earth_hill_margin_km"] is not None
@@ -978,20 +1086,15 @@ def preflight(output: Path) -> dict:
                     if scalar_floor.residual_whitened.size
                     else math.inf
                 )
-                objective_bound = (
-                    2.0 * scalar_norm * delta_r + delta_r * delta_r + m_chi
-                )
+                objective_bound = 2.0 * scalar_norm * delta_r + delta_r * delta_r + m_chi
                 objective_ok = (
                     difference["chi2_absolute_delta"] is not None
                     and difference["chi2_absolute_delta"] <= objective_bound
                 )
-                residual_gate_ambiguities = (
-                    _residual_threshold_ambiguities(
-                        original, _serialize_record(scalar_floor), delta_r, m_chi
-                    )
-                    + _residual_threshold_ambiguities(
-                        original, _serialize_record(batched_floor), delta_r, m_chi
-                    )
+                residual_gate_ambiguities = _residual_threshold_ambiguities(
+                    original, _serialize_record(scalar_floor), delta_r, m_chi
+                ) + _residual_threshold_ambiguities(
+                    original, _serialize_record(batched_floor), delta_r, m_chi
                 )
                 row_passed = (
                     bool(difference["status_match"])
@@ -1008,7 +1111,8 @@ def preflight(output: Path) -> dict:
                     and difference["earth_hill_margin_absolute_delta_km"] is not None
                     and difference["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
                     and difference["heliocentric_energy_absolute_delta_km2_s2"] is not None
-                    and difference["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+                    and difference["heliocentric_energy_absolute_delta_km2_s2"]
+                    <= energy_margin_delta
                     and difference["actual_earth_hill_margin_km"] is not None
                     and abs(difference["actual_earth_hill_margin_km"]) > hill_margin_delta
                     and difference["reference_earth_hill_margin_km"] is not None
@@ -1016,7 +1120,8 @@ def preflight(output: Path) -> dict:
                     and difference["actual_heliocentric_energy_km2_s2"] is not None
                     and abs(difference["actual_heliocentric_energy_km2_s2"]) > energy_margin_delta
                     and difference["reference_heliocentric_energy_km2_s2"] is not None
-                    and abs(difference["reference_heliocentric_energy_km2_s2"]) > energy_margin_delta
+                    and abs(difference["reference_heliocentric_energy_km2_s2"])
+                    > energy_margin_delta
                     and not residual_gate_ambiguities
                 )
                 difference.update(
@@ -1054,10 +1159,7 @@ def preflight(output: Path) -> dict:
             output_parity_complete and maximum_jacobian_delta <= relative_rank_cutoff
         )
         direction_parity_rows = (
-            parity_rows
-            + tightened_differences
-            + refined_differences
-            + alternate_shape_differences
+            parity_rows + tightened_differences + refined_differences + alternate_shape_differences
         )
         direction_parity_passed = all(
             row.get("state_direction_delta_arcsec") is not None
@@ -1098,7 +1200,9 @@ def preflight(output: Path) -> dict:
                 {"regime": regime, "cell_index": int(index)}
                 for index in batch_work.fallback_cell_indices
             )
-            for local, ((ri, rri), batched_record) in enumerate(zip(pair_list, batch_work.records, strict=True)):
+            for local, ((ri, rri), batched_record) in enumerate(
+                zip(pair_list, batch_work.records, strict=True)
+            ):
                 scalar_record = fit_stage1_seed(
                     full, seeds[local], assets, relative_rank_cutoff=relative_rank_cutoff
                 )
@@ -1135,11 +1239,16 @@ def preflight(output: Path) -> dict:
                 if difference["whitened_residual_l2"] is not None:
                     stage1_residual_deltas.append(float(difference["whitened_residual_l2"]))
 
-        _checkpoint_preflight(output, 8, "stage1-scalar-batched-parity", {
-            "rows": stage1_rows,
-            "status_parity": stage1_parity_passed,
-            "fallbacks": stage1_fallbacks,
-        })
+        _checkpoint_preflight(
+            output,
+            8,
+            "stage1-scalar-batched-parity",
+            {
+                "rows": stage1_rows,
+                "status_parity": stage1_parity_passed,
+                "fallbacks": stage1_fallbacks,
+            },
+        )
 
         # Actual retarded-epoch dense direction parity on a measured batch.
         dense_case = None
@@ -1156,6 +1265,16 @@ def preflight(output: Path) -> dict:
             dense_case = _dense_direction_parity(record.state, original.tai_epochs, assets)
             dense_case.update({"regime": regime, "range_index": key[1], "range_rate_index": key[2]})
             break
+        _checkpoint_preflight(
+            output,
+            9,
+            "retarded-dense-output-error-control",
+            {
+                "dense_case": dense_case,
+                "maximum_direction_delta_arcsec_limit": 0.01,
+                "maximum_emission_epoch_delta_seconds_limit": 0.1,
+            },
+        )
 
         historical = _load_historical_rows(config)
         selected_historical_count = sum(
@@ -1164,8 +1283,13 @@ def preflight(output: Path) -> dict:
             for ri in config["initial_grid"]["range_row_indices"]
             for rri in range(128)
         )
-        if selected_historical_count != config["historical_scalar_baseline"]["selected_rows_expected"]:
-            raise RuntimeError("historical baseline selected-row coverage differs from frozen input")
+        if (
+            selected_historical_count
+            != config["historical_scalar_baseline"]["selected_rows_expected"]
+        ):
+            raise RuntimeError(
+                "historical baseline selected-row coverage differs from frozen input"
+            )
         historical_status_differences = Counter()
         for regime in regimes:
             for ri in config["initial_grid"]["range_row_indices"]:
@@ -1177,8 +1301,10 @@ def preflight(output: Path) -> dict:
                     # this comparison remains historical context only.
                     fresh = next(
                         (
-                            row for row in parity_rows
-                            if row["regime"] == regime and row["range_index"] == ri
+                            row
+                            for row in parity_rows
+                            if row["regime"] == regime
+                            and row["range_index"] == ri
                             and row["range_rate_index"] == rri
                         ),
                         None,
@@ -1209,6 +1335,19 @@ def preflight(output: Path) -> dict:
             and stage1_output_parity_complete
             and max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff
         )
+        stage_checkpoints = []
+        for path in sorted(output.glob("preflight-stage-*.json")):
+            checkpoint = json.loads(path.read_text())
+            stage_checkpoints.append(
+                {
+                    "path": path.name,
+                    "stage": checkpoint["stage"],
+                    "name": checkpoint["name"],
+                    "stage_wall_seconds": checkpoint["stage_wall_seconds"],
+                    "stage_process_cpu_seconds": checkpoint["stage_process_cpu_seconds"],
+                    "stage_warning_over_20_minutes": checkpoint["stage_warning_over_20_minutes"],
+                }
+            )
         result = {
             "schema_name": "phase06_batched_preflight",
             "schema_version": 1,
@@ -1224,8 +1363,12 @@ def preflight(output: Path) -> dict:
                 "jplephem": __import__("jplephem").__version__,
                 "dtype": "float64",
                 "thread_environment": {
-                    key: os.environ.get(key) for key in (
-                        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"
+                    key: os.environ.get(key)
+                    for key in (
+                        "OPENBLAS_NUM_THREADS",
+                        "OMP_NUM_THREADS",
+                        "MKL_NUM_THREADS",
+                        "NUMEXPR_NUM_THREADS",
                     )
                 },
             },
@@ -1272,18 +1415,20 @@ def preflight(output: Path) -> dict:
                 "initial_scalar_batch_parity": parity_rows,
                 "status_parity_passed": status_parity,
                 "complete_residuals_available": residual_complete,
-            "complete_state_jacobian_covariance_parity": output_parity_complete,
-            "maximum_jacobian_relative_spectral_delta": maximum_jacobian_delta,
-            "jacobian_parity_tolerance": relative_rank_cutoff,
-            "jacobian_parity_passed": jacobian_parity_passed,
-            "tightened_refined_direction_and_along_track_parity_passed": direction_parity_passed,
+                "complete_state_jacobian_covariance_parity": output_parity_complete,
+                "maximum_jacobian_relative_spectral_delta": maximum_jacobian_delta,
+                "jacobian_parity_tolerance": relative_rank_cutoff,
+                "jacobian_parity_passed": jacobian_parity_passed,
+                "tightened_refined_direction_and_along_track_parity_passed": direction_parity_passed,
             },
             "stage1_scalar_batch_parity": stage1_rows,
             "stage1_scalar_batch_parity_passed": stage1_parity_passed,
             "stage1_convergence_parity_passed": stage1_convergence_parity_passed,
             "stage1_complete_residuals_available": stage1_residual_complete,
             "stage1_complete_state_jacobian_covariance_parity": stage1_output_parity_complete,
-            "stage1_maximum_jacobian_relative_spectral_delta": max(stage1_jacobian_deltas, default=None),
+            "stage1_maximum_jacobian_relative_spectral_delta": max(
+                stage1_jacobian_deltas, default=None
+            ),
             "stage1_state_direction_and_along_track_parity_passed": stage1_direction_parity_passed,
             "stage1_maximum_whitened_residual_l2_delta": max(stage1_residual_deltas, default=None),
             "stage1_refinement_fallbacks": stage1_fallbacks,
@@ -1297,39 +1442,65 @@ def preflight(output: Path) -> dict:
                 "status_differences_in_fresh_scalar_subset": dict(historical_status_differences),
                 "limitation": "historical rows are status/cost context only; corrected scalar is the fresh parity oracle",
             },
-            "issues": [] if passed else [
-                label for label, condition in (
+            "issues": []
+            if passed
+            else [
+                label
+                for label, condition in (
                     ("scalar_batch_status_mismatch", status_parity),
                     ("missing_complete_residual_parity", residual_complete),
-                ("state_jacobian_covariance_parity_failed", output_parity_complete and jacobian_parity_passed),
-                ("tightened_refined_angle_or_along_track_parity_failed", direction_parity_passed),
+                    (
+                        "state_jacobian_covariance_parity_failed",
+                        output_parity_complete and jacobian_parity_passed,
+                    ),
+                    (
+                        "tightened_refined_angle_or_along_track_parity_failed",
+                        direction_parity_passed,
+                    ),
                     ("withheld_delta_r_validation_failed", withheld_ok),
                     ("withheld_objective_bound_failed", withheld_objective_ok),
                     ("withheld_physical_margin_bound_failed", withheld_margins_passed),
                     ("physical_threshold_ambiguity", threshold_ambiguity_free),
                     ("numerical_floor_scalar_batch_parity_failed", numerical_floor_parity_passed),
-                (
-                    "retarded_dense_direction_or_embedded_error_failed",
-                    dense_case is not None
-                    and dense_case["maximum_direction_delta_arcsec"] <= 0.01
-                    and dense_case["maximum_emission_epoch_delta_seconds"] <= 0.1
-                    and dense_case["final_state_and_sensitivity_embedded_controls_passed"],
-                ),
-                ("stage1_status_parity_failed", stage1_parity_passed),
-                ("stage1_convergence_parity_failed", stage1_convergence_parity_passed),
-                ("stage1_residual_parity_missing", stage1_residual_complete),
-                ("stage1_direction_or_along_track_parity_failed", stage1_direction_parity_passed),
-                ("stage1_state_jacobian_covariance_parity_failed", stage1_output_parity_complete),
-                ("stage1_jacobian_parity_failed", max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff),
-                ) if not condition
+                    (
+                        "retarded_dense_direction_or_embedded_error_failed",
+                        dense_case is not None
+                        and dense_case["maximum_direction_delta_arcsec"] <= 0.01
+                        and dense_case["maximum_emission_epoch_delta_seconds"] <= 0.1
+                        and dense_case["final_state_and_sensitivity_embedded_controls_passed"],
+                    ),
+                    ("stage1_status_parity_failed", stage1_parity_passed),
+                    ("stage1_convergence_parity_failed", stage1_convergence_parity_passed),
+                    ("stage1_residual_parity_missing", stage1_residual_complete),
+                    (
+                        "stage1_direction_or_along_track_parity_failed",
+                        stage1_direction_parity_passed,
+                    ),
+                    (
+                        "stage1_state_jacobian_covariance_parity_failed",
+                        stage1_output_parity_complete,
+                    ),
+                    (
+                        "stage1_jacobian_parity_failed",
+                        max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff,
+                    ),
+                )
+                if not condition
             ],
+            "progressive_stage_accounting": stage_checkpoints,
             "benchmark_execution_started": False,
         }
         _atomic_json(output / "preflight.json", result)
-        _checkpoint_preflight(output, 10, "final-disposition", {
-            "status": result["status"], "issues": result["issues"],
-            "identity": identity,
-        })
+        _checkpoint_preflight(
+            output,
+            10,
+            "final-disposition",
+            {
+                "status": result["status"],
+                "issues": result["issues"],
+                "identity": identity,
+            },
+        )
         return result
     except BaseException as error:
         _write_preflight_failure(output, identity, error)
@@ -1344,7 +1515,13 @@ def _dense_direction_parity(state: PhysicalState, epochs_tai: tuple[Time, ...], 
     offsets = np.asarray(
         [(assets.tdb_from_tai(epoch) - state.epoch_tdb).to_value("sec") for epoch in epochs_tai]
     )
-    low = np.full(1, offsets.min() - 50.0 * AU_KM / C_KM_S - 1e-3)
+    span = float(np.max(np.abs(offsets), initial=0.0))
+    range_bound = (
+        float(np.linalg.norm(state.position_barycentric_km))
+        + float(np.linalg.norm(state.velocity_barycentric_km_s)) * span
+        + 2.0 * AU_KM
+    )
+    low = np.asarray([offsets.min() - range_bound / C_KM_S - 120.0])
     high = np.full(1, offsets.max() + 1e-3)
     batched = integrate_batched(
         state.position_barycentric_km[None, :],
@@ -1393,8 +1570,7 @@ def _dense_direction_parity(state: PhysicalState, epochs_tai: tuple[Time, ...], 
                 and item.maximum_sensitivity_error_by_cell[local] <= 1.0
             )
     embedded_controls_passed = all(
-        final_bucket_checks.get((0, direction), False)
-        for direction in ("forward", "backward")
+        final_bucket_checks.get((0, direction), False) for direction in ("forward", "backward")
     )
     return {
         "maximum_direction_delta_arcsec": max(angular_errors, default=0.0),
@@ -1409,14 +1585,18 @@ def _dense_direction_parity(state: PhysicalState, epochs_tai: tuple[Time, ...], 
                 "cell_indices": list(item.cell_indices),
                 "failed_indices": list(item.failed_indices),
                 "state_error_norm_peak": max(item.maximum_state_error_by_cell, default=0.0),
-                "sensitivity_error_norm_peak": max(item.maximum_sensitivity_error_by_cell, default=0.0),
+                "sensitivity_error_norm_peak": max(
+                    item.maximum_sensitivity_error_by_cell, default=0.0
+                ),
             }
             for item in batched.bucket_history
         ],
     }
 
 
-def _cell_payload(regime: str, ri: int, rri: int, range_au: float, rate: float, record, assets) -> dict:
+def _cell_payload(
+    regime: str, ri: int, rri: int, range_au: float, rate: float, record, assets
+) -> dict:
     result = {
         "regime": regime,
         "range_index": ri,
@@ -1478,7 +1658,9 @@ def _summary_cost(rows: list[dict]) -> dict:
             "p50": float(np.quantile(costs, 0.50)) if len(costs) else None,
             "p95": float(np.quantile(costs, 0.95)) if len(costs) else None,
             "p99": float(np.quantile(costs, 0.99)) if len(costs) else None,
-            "p95_at_measured_p95_attempt_count": float(np.quantile(same, 0.95)) if len(same) else None,
+            "p95_at_measured_p95_attempt_count": float(np.quantile(same, 0.95))
+            if len(same)
+            else None,
             "p95_attempt_count_cells": len(same),
         },
         "attempted_steps": {
@@ -1495,9 +1677,43 @@ def _summary_cost(rows: list[dict]) -> dict:
     }
 
 
+def _verify_benchmark_outputs(output: Path, paths: tuple[Path, ...]) -> dict:
+    """Hash and count ordered benchmark outputs for a bounded replay check."""
+    started = time.process_time()
+    artifacts = []
+    for path in paths:
+        if not path.is_file():
+            raise RuntimeError(f"required benchmark artifact is missing: {path.name}")
+        digest = hashlib.sha256()
+        size = 0
+        lines = 0
+        with path.open("rb") as stream:
+            while block := stream.read(1024 * 1024):
+                digest.update(block)
+                size += len(block)
+                lines += block.count(b"\n")
+        artifacts.append(
+            {
+                "path": path.name,
+                "sha256": digest.hexdigest(),
+                "size_bytes": size,
+                "line_count": lines,
+            }
+        )
+    return {
+        "status": "verified",
+        "artifacts": artifacts,
+        "process_cpu_seconds": time.process_time() - started,
+        "semantics": "byte-hash and line-count verification of the ordered frozen microbenchmark ledgers",
+    }
+
+
 def run_benchmark(output: Path) -> dict:
     """Run only the frozen 6,144-cell, 768-seed and envelope checkpoint."""
+    global _APPEND_JSONL_CPU_SECONDS
     _freeze_socket_api()
+    campaign_cpu_start = time.process_time()
+    _APPEND_JSONL_CPU_SECONDS = 0.0
     config = json.loads(CONFIG_PATH.read_text())
     _validate_frozen_configuration(config)
     identity = _code_identity()
@@ -1547,6 +1763,7 @@ def run_benchmark(output: Path) -> dict:
     }
     _atomic_json(output / "benchmark-checkpoint.json", summary)
     all_initial_rows: dict[str, list[dict]] = defaultdict(list)
+    stage1_scalar_parity_rows: list[dict] = []
     range_row_indices = [int(value) for value in grid["range_row_indices"]]
     for regime in config["synthetic_regimes"]:
         _, original, _full = scenarios[regime]
@@ -1573,7 +1790,10 @@ def run_benchmark(output: Path) -> dict:
                 old = historical.get(key)
                 parity = next(
                     (
-                        item for item in preflight_record["residual_error_bound"]["initial_scalar_batch_parity"]
+                        item
+                        for item in preflight_record["residual_error_bound"][
+                            "initial_scalar_batch_parity"
+                        ]
                         if item["regime"] == regime
                         and item["range_index"] == range_index
                         and item["range_rate_index"] == rate_index
@@ -1594,7 +1814,9 @@ def run_benchmark(output: Path) -> dict:
                 cell["historical_cpu_seconds"] = None if old is None else old["cpu_seconds"]
                 cell["historical_status_is_oracle"] = False
                 cell["fresh_scalar_status"] = None if parity is None else parity["reference_status"]
-                cell["fresh_scalar_status_match"] = None if parity is None else parity["status_match"]
+                cell["fresh_scalar_status_match"] = (
+                    None if parity is None else parity["status_match"]
+                )
                 cell["scalar_fallback"] = rate_index in work.fallback_cell_indices
                 row_cells.append(cell)
                 _append_jsonl(cell_output, cell)
@@ -1611,12 +1833,19 @@ def run_benchmark(output: Path) -> dict:
                 "accounting": accounting,
                 "rhs_calls_sum": int(sum(record.rhs_calls for record in work.records)),
                 "integrations_sum": int(sum(record.integrations for record in work.records)),
-                "light_time_iterations_sum": int(sum(record.light_time_iterations for record in work.records)),
+                "light_time_iterations_sum": int(
+                    sum(record.light_time_iterations for record in work.records)
+                ),
                 "refinement_fallback_indices": list(work.fallback_cell_indices),
             }
             if wall > config["resource_contract"]["per_grid_row_wall_cap_seconds"]:
-                _atomic_json(output / "benchmark-checkpoint.json", summary | {"status": "HOLD", "failure": "per_grid_row_wall_cap"})
-                raise RuntimeError(f"selected range row exceeded 20-minute cap: {regime}:{range_index}")
+                _atomic_json(
+                    output / "benchmark-checkpoint.json",
+                    summary | {"status": "HOLD", "failure": "per_grid_row_wall_cap"},
+                )
+                raise RuntimeError(
+                    f"selected range row exceeded 20-minute cap: {regime}:{range_index}"
+                )
             _append_jsonl(row_output, row_entry)
             regime_rows.extend(row_cells)
             all_initial_rows[regime].extend(row_cells)
@@ -1640,9 +1869,7 @@ def run_benchmark(output: Path) -> dict:
             for ri, rri in pairs
         )
         cpu_start = time.process_time()
-        work = fit_stage1_batch(
-            full, attributable, seeds, assets, relative_rank_cutoff=rank_cutoff
-        )
+        work = fit_stage1_batch(full, attributable, seeds, assets, relative_rank_cutoff=rank_cutoff)
         stage_cpu = time.process_time() - cpu_start
         attributed, accounting = _attributed_batch_cost(work, len(pairs))
         stage_rows = []
@@ -1665,9 +1892,7 @@ def run_benchmark(output: Path) -> dict:
             **_summary_cost(stage_rows),
             "population_cpu_seconds": stage_cpu,
             "accounting": accounting,
-            "seed_index_sha256": _sha256_bytes(
-                json.dumps(pairs, separators=(",", ":")).encode()
-            ),
+            "seed_index_sha256": _sha256_bytes(json.dumps(pairs, separators=(",", ":")).encode()),
         }
         _atomic_json(output / "benchmark-checkpoint.json", summary)
 
@@ -1688,9 +1913,11 @@ def run_benchmark(output: Path) -> dict:
                 }
             )
             _append_jsonl(stage_parity_output, parity)
+            stage1_scalar_parity_rows.append(parity)
 
-    # Measure eight supported mode envelopes, retaining the close/high-curvature
-    # synthetic stratum when supported. The scalar path is the validated oracle.
+    # Measure the required representative modes and the larger frozen scaling
+    # population. The central mode retains the scalar sensitivity path; the
+    # twelve noncentral trajectories use the production batched state-only path.
     hourly_epochs = tuple(
         Time(config["t0_tai"], scale="tai") + TimeDelta(float(hour) * 3600.0, format="sec")
         for hour in range(-48, 49)
@@ -1715,13 +1942,19 @@ def run_benchmark(output: Path) -> dict:
         first = next((mode for mode in mode_candidates if mode[0] == regime), None)
         if first is not None:
             selected_modes.append(first)
+    target_mode_count = int(config["prediction_envelopes"]["alternate_batch_population"])
     for mode in mode_candidates:
-        if len(selected_modes) >= 8:
+        if len(selected_modes) >= target_mode_count:
             break
-        if not any(existing[0] == mode[0] and existing[1] == mode[1] for existing in selected_modes):
+        if not any(
+            existing[0] == mode[0] and existing[1] == mode[1] for existing in selected_modes
+        ):
             selected_modes.append(mode)
     envelope_rows = []
-    for ordinal, (regime, seed_index, state, covariance_state) in enumerate(selected_modes[:8]):
+    _atomic_json(output / "prediction-envelopes.json", envelope_rows)
+    for ordinal, (regime, seed_index, state, covariance_state) in enumerate(
+        selected_modes[:target_mode_count]
+    ):
         cpu_start = time.process_time()
         envelope = propagate_sigma_point_envelope(state, covariance_state, hourly_epochs, assets)
         cpu = time.process_time() - cpu_start
@@ -1741,25 +1974,65 @@ def run_benchmark(output: Path) -> dict:
                     (sample.maximum_sigma_point_mahalanobis_radius for sample in envelope.samples),
                     default=0.0,
                 ),
-                "outward_scale_max": max((sample.outward_scale for sample in envelope.samples), default=1.0),
+                "outward_scale_max": max(
+                    (sample.outward_scale for sample in envelope.samples), default=1.0
+                ),
             }
         )
         _atomic_json(output / "prediction-envelopes.json", envelope_rows)
+        _atomic_json(
+            output / "benchmark-checkpoint.json",
+            summary
+            | {
+                "prediction_envelope_modes_completed": len(envelope_rows),
+                "last_prediction_envelope": envelope_rows[-1],
+            },
+        )
     summary["prediction_envelopes"] = {
         "measured_mode_count": len(envelope_rows),
         "required_mode_count": 8,
+        "target_scaling_population": target_mode_count,
+        "scaling_population_complete": len(envelope_rows) >= target_mode_count,
+        "complete_approved_path": False,
+        "unimplemented_semantics": [
+            "certified between-sample angular-rate/curvature bounds",
+            "grid-discreteness contribution and coarse/fine union",
+            "cross-mode outward union and original-versus-Stage-II envelope comparison",
+        ],
         "includes_close_high_curvature": any(
             row["regime"] == "near_0p0102_au_extreme_rate" for row in envelope_rows
         ),
         "rows": envelope_rows,
-        "measured_mode_cpu_p50": float(np.median([row["mode_cpu_seconds"] for row in envelope_rows])) if envelope_rows else None,
-        "measured_mode_cpu_p95": float(np.quantile([row["mode_cpu_seconds"] for row in envelope_rows], 0.95)) if envelope_rows else None,
-        "implementation": "corrected scalar full-STM envelope oracle; conservative cost reference; batched state-only sigma path not timed",
+        "measured_mode_cpu_p50": float(
+            np.median([row["mode_cpu_seconds"] for row in envelope_rows])
+        )
+        if envelope_rows
+        else None,
+        "measured_mode_cpu_p95": float(
+            np.quantile([row["mode_cpu_seconds"] for row in envelope_rows], 0.95)
+        )
+        if envelope_rows
+        else None,
+        "measured_mode_cpu_sum": float(sum(row["mode_cpu_seconds"] for row in envelope_rows)),
+        "implementation": "scalar central sensitivity plus production batched state-only sigma trajectories",
     }
     summary["initial_total_cost"] = {
         regime: _summary_cost(rows) for regime, rows in all_initial_rows.items()
     }
-    summary["projection"] = _project_full_workload(config, summary)
+    summary["stage1_scalar_parity"] = stage1_scalar_parity_rows
+    summary["replay_manifest_verification"] = _verify_benchmark_outputs(
+        output,
+        (
+            cell_output,
+            row_output,
+            stage_output,
+            stage_parity_output,
+            output / "prediction-envelopes.json",
+        ),
+    )
+    summary["campaign_cpu_seconds"] = time.process_time() - campaign_cpu_start
+    summary["append_jsonl_cpu_seconds"] = _APPEND_JSONL_CPU_SECONDS
+    summary["projection"] = _project_full_workload(config, summary, preflight_record)
     summary["status"] = summary["projection"]["gate"]
     summary["completion_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     _atomic_json(output / "benchmark-summary.json", summary)
@@ -1767,43 +2040,187 @@ def run_benchmark(output: Path) -> dict:
     return summary
 
 
-def _project_full_workload(config: dict, summary: dict) -> dict:
+def _project_full_workload(config: dict, summary: dict, preflight_record: dict) -> dict:
     initial_p95 = max(
-        (float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
-         for value in summary["initial_by_regime"].values()),
+        (
+            float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
+            for value in summary["initial_by_regime"].values()
+        ),
         default=0.0,
     )
     stage1_p95 = max(
-        (float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
-         for value in summary["stage1_by_regime"].values()),
+        (
+            float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
+            for value in summary["stage1_by_regime"].values()
+        ),
         default=0.0,
     )
     counts = config["full_workload_projection"]
     initial_seconds = initial_p95 * int(counts["initial_fits"])
     stage1_seconds = stage1_p95 * int(counts["stage1_fits_upper_bound"])
     envelope_p95 = summary["prediction_envelopes"].get("measured_mode_cpu_p95") or 0.0
-    envelope_seconds = float(envelope_p95) * 8.0 * 2.0
-    fit_seconds = initial_seconds + stage1_seconds
-    subtotal = fit_seconds + envelope_seconds
+    envelope_worst = max(
+        (float(row["mode_cpu_seconds"]) for row in summary["prediction_envelopes"].get("rows", [])),
+        default=0.0,
+    )
+    envelope_population = int(config["prediction_envelopes"]["alternate_batch_population"])
+    envelope_seconds = envelope_worst * envelope_population * 2.0
+    # Hold one additional full envelope pass as a conservative CPU allowance
+    # for between-sample bounds and outward-union bookkeeping until those
+    # prospective operations have their own measured implementation.
+    envelope_bound_union_seconds = envelope_seconds
+    # The 3x500 covariance-validation allowance is bounded by charging every
+    # realization for a complete worst-stratum initial fit, Stage-I fit and
+    # full nonlinear envelope. That is deliberately larger than a single
+    # state-only Monte Carlo propagation.
+    monte_carlo_realizations = int(counts["covariance_monte_carlo_geometries"]) * int(
+        counts["covariance_monte_carlo_realizations_per_geometry"]
+    )
+    monte_carlo_per_realization_upper = initial_p95 + stage1_p95 + envelope_worst
+    monte_carlo_seconds = monte_carlo_realizations * monte_carlo_per_realization_upper
+    known_control_seconds = int(counts["known_object_controls"]) * stage1_p95
+    preflight_seconds = sum(
+        float(stage.get("stage_process_cpu_seconds", 0.0))
+        for stage in preflight_record.get("progressive_stage_accounting", [])
+    )
+    initial_measured = sum(
+        float(value["cpu_seconds"]["sum"] or 0.0) for value in summary["initial_by_regime"].values()
+    )
+    stage1_measured = sum(
+        float(value["population_cpu_seconds"] or 0.0)
+        for value in summary["stage1_by_regime"].values()
+    )
+    envelope_measured = float(summary["prediction_envelopes"].get("measured_mode_cpu_sum", 0.0))
+    append_measured = float(summary.get("append_jsonl_cpu_seconds", 0.0))
+    other_measured = max(
+        0.0,
+        float(summary.get("campaign_cpu_seconds", 0.0))
+        - initial_measured
+        - stage1_measured
+        - envelope_measured
+        - append_measured,
+    )
+    measured_fit_records = max(
+        1,
+        int(summary.get("initial_cells_completed", 0))
+        + int(summary.get("stage1_seeds_completed", 0)),
+    )
+    authorized_fit_records = int(counts["initial_fits"]) + int(counts["stage1_fits_upper_bound"])
+    append_seconds = append_measured / measured_fit_records * authorized_fit_records
+    replay_measured = float(
+        summary.get("replay_manifest_verification", {}).get("process_cpu_seconds", 0.0)
+    )
+    replay_seconds = replay_measured * authorized_fit_records / measured_fit_records
+    validation_seconds = other_measured + preflight_seconds
+    # Reserve one additional full initial-fit projection for the 256-grid
+    # grid-discreteness/convergence check.
+    grid_discreteness_upper_seconds = initial_seconds
+    subtotal = (
+        initial_seconds
+        + grid_discreteness_upper_seconds
+        + stage1_seconds
+        + envelope_seconds
+        + envelope_bound_union_seconds
+        + monte_carlo_seconds
+        + known_control_seconds
+        + validation_seconds
+        + append_seconds
+        + replay_seconds
+    )
+    complete_inputs = (
+        int(summary.get("initial_cells_completed", 0)) == 6144
+        and int(summary.get("stage1_seeds_completed", 0)) >= 768
+        and int(summary["prediction_envelopes"].get("measured_mode_count", 0)) >= 8
+        and bool(summary["prediction_envelopes"].get("includes_close_high_curvature"))
+        and bool(summary["prediction_envelopes"].get("scaling_population_complete"))
+        and bool(summary["prediction_envelopes"].get("complete_approved_path"))
+    )
+    stage1_parity = all(
+        bool(row.get("status_match"))
+        and bool(row.get("convergence_match"))
+        and bool(row.get("rank_match"))
+        and bool(row.get("covariance_presence_match"))
+        and row.get("whitened_residual_l2") is not None
+        and row.get("state_direction_delta_arcsec") is not None
+        and row["state_direction_delta_arcsec"] <= 0.01
+        and row.get("along_track_time_equivalent_seconds") is not None
+        and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
+        for row in summary.get("stage1_scalar_parity", [])
+    )
+    parity_pass = bool(
+        preflight_record.get("status") == "preflight_passed"
+        and stage1_parity
+        and len(summary.get("stage1_scalar_parity", [])) >= 9
+    )
+    p95_attempts_initial = max(
+        (int(value["attempted_steps"]["p95"]) for value in summary["initial_by_regime"].values()),
+        default=1,
+    )
+    p95_attempts_stage1 = max(
+        (int(value["attempted_steps"]["p95"]) for value in summary["stage1_by_regime"].values()),
+        default=1,
+    )
+    ceiling_seconds = (
+        initial_p95 * int(counts["initial_fits"]) * 25 / max(p95_attempts_initial, 1)
+        + stage1_p95 * int(counts["stage1_fits_upper_bound"]) * 25 / max(p95_attempts_stage1, 1)
+        + envelope_seconds
+        + envelope_bound_union_seconds
+        + grid_discreteness_upper_seconds
+        + monte_carlo_seconds
+        + known_control_seconds
+        + validation_seconds
+        + append_seconds
+        + replay_seconds
+    )
+    if not complete_inputs or not parity_pass or not math.isfinite(subtotal):
+        gate = "HOLD"
+        reason = (
+            "required benchmark population or numerical/scientific parity evidence is incomplete"
+        )
+    elif subtotal <= 1.5 * 3600:
+        gate = "GO"
+        reason = (
+            "complete projected physical workload is at or below the architecture-checkpoint margin"
+        )
+    elif subtotal <= 3.0 * 3600:
+        gate = "REVIEW"
+        reason = "complete projected physical workload meets the approved 3-hour feasibility bound"
+    else:
+        gate = "HOLD"
+        reason = (
+            "complete projected physical workload exceeds the approved 3-hour feasibility bound"
+        )
     return {
-        "method": "worst measured synthetic stratum p95 cost at its measured p95 attempt count, multiplied by the authorized fit counts; envelopes use measured p95 per mode for eight modes across two ensembles",
+        "method": "worst-stratum attributed p95 cost at measured p95 attempts; full authorized fit counts; 64-mode envelopes across original and Stage-II ensembles; conservative per-realization validation allowance; measured setup, preflight, serialization and replay costs",
         "initial_fit_p95_seconds": initial_p95,
         "initial_fit_cpu_seconds": initial_seconds,
         "stage1_fit_p95_seconds": stage1_p95,
         "stage1_fit_cpu_seconds": stage1_seconds,
         "prediction_envelope_measured_p95_mode_seconds": envelope_p95,
+        "prediction_envelope_worst_measured_mode_seconds": envelope_worst,
+        "prediction_envelope_population": envelope_population,
         "prediction_envelope_projection_seconds": envelope_seconds,
-        "known_subtotal_cpu_seconds": subtotal,
-        "known_subtotal_cpu_hours": subtotal / 3600.0,
-        "unmeasured_or_conservatively_missing": [
-            "three-by-500 covariance Monte Carlo",
-            "future offline control comparison",
-            "grid-discreteness and Stage-II envelope recomputation",
-            "independent offline replay and serialization overhead",
-            "64-mode scaling and state-only batched sigma propagation",
-        ],
-        "gate": "HOLD",
-        "gate_reason": "HOLD until all required parity, envelope scaling and full-workload cost terms are evidenced; this microbenchmark never authorizes the full grid",
+        "between_sample_and_mode_union_upper_seconds": envelope_bound_union_seconds,
+        "grid_discreteness_upper_seconds": grid_discreteness_upper_seconds,
+        "covariance_monte_carlo_realizations": monte_carlo_realizations,
+        "covariance_monte_carlo_per_realization_upper_seconds": monte_carlo_per_realization_upper,
+        "covariance_monte_carlo_upper_seconds": monte_carlo_seconds,
+        "known_control_comparison_upper_seconds": known_control_seconds,
+        "preflight_validation_cpu_seconds": preflight_seconds,
+        "other_measured_validation_cpu_seconds": other_measured,
+        "serialization_projected_cpu_seconds": append_seconds,
+        "replay_manifest_verification_projected_cpu_seconds": replay_seconds,
+        "complete_projected_cpu_seconds": subtotal,
+        "complete_projected_cpu_hours": subtotal / 3600.0,
+        "projected_25_attempt_sensitivity_cpu_seconds": ceiling_seconds,
+        "projected_25_attempt_sensitivity_cpu_hours": ceiling_seconds / 3600.0,
+        "complete_inputs_passed": complete_inputs,
+        "complete_approved_envelope_path": bool(
+            summary["prediction_envelopes"].get("complete_approved_path")
+        ),
+        "numerical_scientific_parity_passed": parity_pass,
+        "gate": gate,
+        "gate_reason": reason,
     }
 
 
@@ -1827,7 +2244,12 @@ def main() -> int:
             sort_keys=True,
         )
     )
-    return 0 if result.get("status") == "preflight_passed" or result.get("status") in ("GO", "REVIEW", "HOLD") else 1
+    return (
+        0
+        if result.get("status") == "preflight_passed"
+        or result.get("status") in ("GO", "REVIEW", "HOLD")
+        else 1
+    )
 
 
 if __name__ == "__main__":

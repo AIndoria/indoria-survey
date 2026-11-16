@@ -69,12 +69,23 @@ def _predict_batch(
 ) -> tuple[np.ndarray, np.ndarray, int, int, int, tuple[int, ...]]:
     """Return measured-frame residuals and q-Jacobians for an active batch."""
     count = len(states)
-    parameter_count = (
-        0 if sensitivities_scaled is None else int(sensitivities_scaled.shape[2])
-    )
+    parameter_count = 0 if sensitivities_scaled is None else int(sensitivities_scaled.shape[2])
     offsets = _time_offsets(epochs, states, assets)
-    low = offsets.min(axis=1) - (50.0 * AU_KM / C_KM_S) - 1e-3
-    high = offsets.max(axis=1) + 1e-3
+    # Match the scalar oracle's certified, trajectory-specific emission
+    # interval. The global SPK cache still spans the authorized 50-au domain;
+    # an individual fit integrates only a conservative bound for its own
+    # barycentric state and observation span.
+    spans = np.max(np.abs(offsets), axis=1)
+    positions_km = np.asarray([state.position_barycentric_km for state in states])
+    velocities_km_s = np.asarray([state.velocity_barycentric_km_s for state in states])
+    range_bound_km = (
+        np.linalg.norm(positions_km, axis=1)
+        + np.linalg.norm(velocities_km_s, axis=1) * spans
+        + 2.0 * AU_KM
+    )
+    light_margin_seconds = range_bound_km / C_KM_S + 120.0
+    low = offsets.min(axis=1) - light_margin_seconds
+    high = offsets.max(axis=1) + 1.0
     origins = [state.epoch_tdb for state in states]
     propagation = integrate_batched(
         np.asarray([state.position_barycentric_km for state in states]),
@@ -100,11 +111,17 @@ def _predict_batch(
     for observation_index, epoch in enumerate(sorted_epochs):
         observer_pos, _, _ = assets.observer_state(epoch)
         reception_offset = offsets[:, observation_index]
-        initial_range = np.asarray(
-            [np.linalg.norm(state.position_barycentric_km - observer_pos) for state in states],
-            dtype=np.float64,
+        reception_sample_times = np.where(
+            np.isin(np.arange(count), successful), reception_offset, 0.0
         )
-        emission = reception_offset - initial_range / C_KM_S
+        reception_states, _ = propagation.sample(reception_sample_times, allow_fallback=True)
+        reception_positions = reception_states[:, :3] * AU_KM
+        initial_range = np.linalg.norm(reception_positions - observer_pos[None, :], axis=1)
+        emission = np.where(
+            np.isin(np.arange(count), successful),
+            reception_offset - initial_range / C_KM_S,
+            reception_offset,
+        )
         converged = np.zeros(count, dtype=bool)
         iterations = np.zeros(count, dtype=np.int64)
         for iteration in range(1, 13):
@@ -197,6 +214,7 @@ def _predict_batch(
             # The caller supplies the exact parameter vector below via a private
             # temporary attribute on the batch evaluator's closure.
             parameters = getattr(batch, "_phase06_fallback_parameters", {}).get(index, parameters)
+            scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
             scalar = _evaluate_initial_parameters(
                 batch,
                 batch._phase06_attributable,
@@ -204,7 +222,7 @@ def _predict_batch(
                 float(batch._phase06_ranges[index]),
                 float(batch._phase06_rates[index]),
                 assets,
-                observed,
+                scalar_observed,
             )
             scalar_rhs_calls += int(scalar[4])
             scalar_integrations += int(scalar[5])
@@ -217,8 +235,13 @@ def _predict_batch(
             raw_residual[index] = scalar[3]
         else:
             parameters = getattr(batch, "_phase06_fallback_parameters", {})[index]
+            scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
             scalar = _evaluate_stage1_parameters(
-                batch, batch._phase06_attributable, parameters, assets, observed
+                batch,
+                batch._phase06_attributable,
+                parameters,
+                assets,
+                scalar_observed,
             )
             scalar_rhs_calls += int(scalar[4])
             scalar_integrations += int(scalar[5])
@@ -385,9 +408,7 @@ def _fit_batched(
     failed = np.zeros(n, dtype=bool)
     converged = np.zeros(n, dtype=bool)
     convergence = np.full(n, "ordinary", dtype=object)
-    current_r, current_j, current_states = evaluate(
-        np.arange(n, dtype=int), q, with_jacobian=True
-    )
+    current_r, current_j, current_states = evaluate(np.arange(n, dtype=int), q, with_jacobian=True)
     objective = np.einsum("ni,ni->n", current_r, current_r)
     gradient = np.einsum("nip,ni->np", current_j, current_r)
     converged = np.linalg.norm(gradient, ord=np.inf, axis=1) <= 1e-6
@@ -411,9 +432,7 @@ def _fit_batched(
             step_norms[local] = np.linalg.norm(step)
             attempted[index] += 1
         try:
-            trial_r, _unused_trial_j, trial_states = evaluate(
-                active, trial_q, with_jacobian=False
-            )
+            trial_r, _unused_trial_j, trial_states = evaluate(active, trial_q, with_jacobian=False)
             trial_objective = np.einsum("ni,ni->n", trial_r, trial_r)
         except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError):
             trial_r = np.full((len(active), current_r.shape[1]), np.nan)

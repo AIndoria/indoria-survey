@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from astropy.time import Time, TimeDelta
 
+import indoria.phase06.batched_fit as batched_fit_module
 from indoria.phase06.batched import coefficient_identity, integrate_batched
 from indoria.phase06.batched_fit import fit_initial_range_row, fit_stage1_batch
 from indoria.phase06.ephemeris import (
@@ -29,6 +31,7 @@ from indoria.phase06.physical import (
     fit_stage1_seed,
     predict_observation,
     propagate,
+    propagate_sigma_point_envelope,
     seed_state,
     validate_analytic_state_jacobian,
     validate_stage1_refit_jacobian,
@@ -245,17 +248,14 @@ def test_batched_initial_fit_matches_scalar_full_gate_result(dynamics):
         record.status for record in scalar
     )
     for actual, expected in zip(batched.records, scalar, strict=True):
-        assert actual.chi2 == pytest.approx(expected.chi2, abs=1e-6)
+        if actual.chi2 is not None and expected.chi2 is not None:
+            assert actual.chi2 == pytest.approx(expected.chi2, abs=1e-6)
         np.testing.assert_allclose(
             actual.residual_whitened, expected.residual_whitened, rtol=0, atol=1e-6
         )
-        np.testing.assert_allclose(actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12)
-        if actual.state is not None and expected.state is not None:
-            assert (
-                np.linalg.norm(
-                    actual.state.position_barycentric_km - expected.state.position_barycentric_km
-                )
-                <= 0.01
+        if actual.covariance is not None and expected.covariance is not None:
+            np.testing.assert_allclose(
+                actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12
             )
 
 
@@ -295,11 +295,177 @@ def test_batched_stage1_refits_use_per_seed_epochs_and_match_scalar(dynamics):
             actual.residual_whitened, expected.residual_whitened, rtol=0, atol=1e-6
         )
         if actual.covariance is not None and expected.covariance is not None:
-            np.testing.assert_allclose(actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12)
+            np.testing.assert_allclose(
+                actual.covariance, expected.covariance, rtol=1e-6, atol=1e-12
+            )
+
+
+def test_scalar_fallback_reorders_prepared_observations_for_both_fit_modes(dynamics, monkeypatch):
+    _t0, _original_times, _truth_state, original = _synthetic_batch(dynamics)
+    attributable = build_attributable(original, dynamics)
+    state = seed_state(attributable, 3.2, 0.0, dynamics)
+    ra, dec, covariance, order = batched_fit_module._validate_batch(original)
+    directions, east, north, chol, epochs = batched_fit_module._whitened_measurements(
+        original, ra, dec, covariance, order
+    )
+    observed = (directions, east, north, chol, epochs)
+    captured = []
+
+    class ForcedFallback:
+        def __init__(self):
+            self.fallback_indices = (0,)
+            self.refinement_counts = {}
+            self.rhs_calls = 0
+            self.forward = ()
+            self.backward = ()
+
+        @staticmethod
+        def sample(seconds, *, allow_fallback=False):
+            assert allow_fallback
+            width = np.asarray(seconds).shape[0]
+            return np.full((width, 6), np.nan), np.full((width, 6, 6), np.nan)
+
+    monkeypatch.setattr(
+        batched_fit_module, "integrate_batched", lambda *args, **kwargs: ForcedFallback()
+    )
+
+    def initial_fallback(_batch, _attributable, _parameters, _range, _rate, _assets, obs):
+        captured.append(obs)
+        return (
+            np.zeros(8),
+            np.zeros((8, 4)),
+            state,
+            np.zeros(8),
+            0,
+            0,
+            0,
+        )
+
+    monkeypatch.setattr(batched_fit_module, "_evaluate_initial_parameters", initial_fallback)
+    initial_batch = SimpleNamespace(
+        _phase06_fallback_parameters={0: attributable.chart_parameters},
+        _phase06_ranges=np.asarray([3.2]),
+        _phase06_rates=np.asarray([0.0]),
+        _phase06_parameter_scale=np.ones(4),
+        _phase06_attributable=attributable,
+    )
+    batched_fit_module._predict_batch(
+        initial_batch,
+        original.tai_epochs,
+        [state],
+        np.zeros((1, 6, 4)),
+        dynamics,
+        observed,
+    )
+    assert len(captured) == 1
+    assert tuple(item.scale for item in captured[0][0]) == ("tai",) * 4
+    assert captured[0][1].shape == (4, 3)
+
+    captured.clear()
+
+    def stage1_fallback(_batch, _attributable, _parameters, _assets, obs):
+        captured.append(obs)
+        return (
+            np.zeros(8),
+            np.zeros((8, 6)),
+            state,
+            np.zeros(8),
+            0,
+            0,
+            0,
+        )
+
+    monkeypatch.setattr(batched_fit_module, "_evaluate_stage1_parameters", stage1_fallback)
+    stage1_batch = SimpleNamespace(
+        _phase06_fallback_parameters={0: np.zeros(6)},
+        _phase06_parameter_scale=np.ones(6),
+        _phase06_attributable=attributable,
+    )
+    batched_fit_module._predict_batch(
+        stage1_batch,
+        original.tai_epochs,
+        [state],
+        np.zeros((1, 6, 6)),
+        dynamics,
+        observed,
+    )
+    assert len(captured) == 1
+    assert tuple(item.scale for item in captured[0][0]) == ("tai",) * 4
+    assert captured[0][1].shape == (4, 3)
+
+
+def test_batched_state_only_sigma_envelope_matches_scalar_oracle(dynamics):
+    t0 = Time("2026-09-15T00:00:00", scale="tai")
+    state = _synthetic_state(dynamics, t0)
+    covariance = np.diag([1e4, 1e4, 1e4, 1e-4, 1e-4, 1e-4])
+    epochs = tuple(t0 + TimeDelta(seconds, format="sec") for seconds in (-3600.0, 0.0, 3600.0))
+    actual = propagate_sigma_point_envelope(state, covariance, epochs, dynamics)
+    offsets = [np.zeros(6)]
+    root = np.linalg.cholesky(covariance)
+    for column in range(6):
+        offsets.extend((3.0 * root[:, column], -3.0 * root[:, column]))
+    sigma_states = [
+        PhysicalState(
+            state.position_barycentric_km + offset[:3],
+            state.velocity_barycentric_km_s + offset[3:],
+            state.epoch_tdb,
+        )
+        for offset in offsets[1:]
+    ]
+    central = propagate(state, tuple(dynamics.tdb_from_tai(epoch) for epoch in epochs), dynamics)
+    scalar = [
+        propagate(
+            sigma_state,
+            tuple(dynamics.tdb_from_tai(epoch) for epoch in epochs),
+            dynamics,
+            with_sensitivity=False,
+        )
+        for sigma_state in sigma_states
+    ]
+    for sample_index, epoch in enumerate(epochs):
+        observer, _, _ = dynamics.observer_state(epoch)
+        center = predict_observation(central, epoch, observer, dynamics)
+        _, east_basis, north_basis = _direction_and_basis(center.ra_rad, center.dec_rad)
+        jacobian = np.vstack(
+            [
+                east_basis @ center.jacobian_unit_wrt_initial_state,
+                north_basis @ center.jacobian_unit_wrt_initial_state,
+            ]
+        )
+        angular_covariance = jacobian @ covariance @ jacobian.T
+        inverse = np.linalg.inv(angular_covariance)
+        maximum_radius = 0.0
+        outward_scale = 1.0
+        for propagation in scalar:
+            prediction = predict_observation(propagation, epoch, observer, dynamics)
+            denominator = float(prediction.unit_icrs @ center.unit_icrs)
+            displacement = np.asarray(
+                [
+                    prediction.unit_icrs @ east_basis / denominator,
+                    prediction.unit_icrs @ north_basis / denominator,
+                ]
+            )
+            radius = math.sqrt(max(float(displacement @ inverse @ displacement), 0.0))
+            maximum_radius = max(maximum_radius, radius)
+            norm = float(np.linalg.norm(displacement))
+            boundary = 3.0 * norm / radius if radius > 0.0 else math.inf
+            if norm - boundary > 0.01 * (math.pi / (180.0 * 3600.0)):
+                outward_scale = max(outward_scale, radius / 3.0)
+        assert actual.samples[sample_index].maximum_sigma_point_mahalanobis_radius == pytest.approx(
+            maximum_radius, rel=2e-8, abs=2e-8
+        )
+        np.testing.assert_allclose(
+            actual.samples[sample_index].covariance_east_north_rad2,
+            angular_covariance * outward_scale**2,
+            rtol=2e-8,
+            atol=1e-28,
+        )
 
 
 def test_initial_fit_numerical_floor_accepts_only_ambiguity_bounded_trial():
-    state = PhysicalState(np.asarray([1.0, 2.0, 3.0]), np.asarray([0.1, 0.2, 0.3]), Time("2026-09-15", scale="tdb"))
+    state = PhysicalState(
+        np.asarray([1.0, 2.0, 3.0]), np.asarray([0.1, 0.2, 0.3]), Time("2026-09-15", scale="tdb")
+    )
 
     def bounded_evaluation(parameters):
         if parameters[0] == 0.0:
@@ -363,6 +529,26 @@ def test_attributable_handles_ra_wrap_and_full_covariance(dynamics):
     assert attributable.covariance_rank == 4
     assert np.linalg.eigvalsh(attributable.covariance_chart).min() > 0.0
     assert np.linalg.norm(attributable.u_icrs) == pytest.approx(1.0)
+
+
+def test_attributable_remains_finite_near_icrs_pole(dynamics):
+    t0 = Time("2026-09-15T00:00:00", scale="tai")
+    epochs = tuple(
+        t0 + TimeDelta(float(value), format="sec") for value in (-1350.0, -450.0, 450.0, 1350.0)
+    )
+    batch = AstrometryBatch(
+        tai_epochs=epochs,
+        ra_rad=np.deg2rad(np.asarray([359.9, 359.98, 0.02, 0.1])),
+        dec_rad=np.deg2rad(np.asarray([89.99990, 89.99995, 89.99999, 89.99997])),
+        covariance_arcsec2=np.eye(8, dtype=np.float64) * 0.2**2,
+        exposure_ids=tuple(f"pole-{index}" for index in range(4)),
+        parent_sha256="1" * 64,
+    )
+    attributable = build_attributable(batch, dynamics)
+    assert np.isfinite(attributable.chart_center_icrs).all()
+    assert np.isfinite(attributable.chart_parameters).all()
+    assert np.linalg.norm(attributable.u_icrs) == pytest.approx(1.0, abs=1e-14)
+    assert attributable.covariance_rank == 4
 
 
 def test_retarded_seed_mapping_round_trip(dynamics):

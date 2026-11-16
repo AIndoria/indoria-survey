@@ -494,7 +494,9 @@ def propagate(
     if with_sensitivity:
         initial_parts.append(np.eye(6).ravel())
     initial = np.concatenate(initial_parts)
-    absolute = np.array([1e-3 / AU_KM] * 3 + [1e-8 / 30.0] * 3 + ([1e-12] * 36 if with_sensitivity else []))
+    absolute = np.array(
+        [1e-3 / AU_KM] * 3 + [1e-8 / 30.0] * 3 + ([1e-12] * 36 if with_sensitivity else [])
+    )
     rtol = 1e-11 / tolerance_factor
     atol = absolute / tolerance_factor
     kwargs = {
@@ -1522,7 +1524,7 @@ def propagate_sigma_point_envelope(
         central_predictions.append(
             predict_observation(central_propagation, epoch, observer, assets)
         )
-    predictions = [[prediction.unit_icrs for prediction in central_predictions]]
+    sigma_directions_by_epoch: list[list[np.ndarray]] = []
     rhs_calls = central_propagation.rhs_calls
     integrations = central_propagation.integration_count
     light_iterations = sum(item.light_time_iterations for item in central_predictions)
@@ -1537,12 +1539,16 @@ def propagate_sigma_point_envelope(
     reception_offsets = np.asarray(
         [(epoch - state.epoch_tdb).to_value(u.s) for epoch in sigma_epochs], dtype=np.float64
     )
-    maximum_range = max(
-        float(np.linalg.norm(position - assets.observer_state(epochs_tai[0])[0]))
-        for position in sigma_positions
+    sigma_span = float(np.max(np.abs(reception_offsets), initial=0.0))
+    # Each sigma trajectory receives its own certified light-time margin; the
+    # global SPK cache remains separately validated over the complete domain.
+    range_bound = (
+        np.linalg.norm(sigma_positions, axis=1)
+        + np.linalg.norm(sigma_velocities, axis=1) * sigma_span
+        + 2.0 * AU_KM
     )
-    light_guard = maximum_range / C_KM_S + 120.0
-    lower = np.full(12, float(reception_offsets.min() - light_guard))
+    light_guard = range_bound / C_KM_S + 120.0
+    lower = reception_offsets.min() - light_guard
     upper = np.full(12, float(reception_offsets.max() + 1.0))
     origins = np.full(12, float(state.epoch_tdb.jd1))
     origin_fractions = np.full(12, float(state.epoch_tdb.jd2))
@@ -1558,8 +1564,7 @@ def propagate_sigma_point_envelope(
     )
     rhs_calls += batched_sigma.rhs_calls
     integrations += sum(
-        len(bucket.indices)
-        for bucket in (*batched_sigma.forward, *batched_sigma.backward)
+        len(bucket.indices) for bucket in (*batched_sigma.forward, *batched_sigma.backward)
     )
     # Cells which fail the bounded fixed-step schedule use the scalar adaptive
     # state-only reference, preserving every sigma point.
@@ -1574,20 +1579,29 @@ def propagate_sigma_point_envelope(
         )
         rhs_calls += fallback_props[sigma_index].rhs_calls
         integrations += fallback_props[sigma_index].integration_count
-    for epoch_index, (epoch, observer) in enumerate(zip(epochs_tai, observer_positions, strict=True)):
+    for epoch_index, (epoch, observer) in enumerate(
+        zip(epochs_tai, observer_positions, strict=True)
+    ):
         reception = reception_offsets[epoch_index]
-        emissions = np.full(12, reception)
+        fallback_mask = np.asarray([index in fallback_set for index in range(12)], dtype=bool)
+
+        def sigma_positions_at(
+            seconds: np.ndarray, _fallback_mask: np.ndarray = fallback_mask
+        ) -> np.ndarray:
+            safe_seconds = np.where(_fallback_mask, 0.0, seconds)
+            scaled, _ = batched_sigma.sample(safe_seconds, allow_fallback=True)
+            positions = scaled[:, :3] * AU_KM
+            for sigma_index in sorted(fallback_set):
+                positions[sigma_index] = fallback_props[sigma_index].sample(
+                    float(seconds[sigma_index])
+                )[0]
+            return positions
+
+        reception_states = sigma_positions_at(np.full(12, reception))
+        initial_ranges = np.linalg.norm(reception_states - observer[None, :], axis=1)
+        emissions = reception - initial_ranges / C_KM_S
         for iteration in range(1, 13):
-            positions = np.empty((12, 3), dtype=np.float64)
-            for sigma_index in range(12):
-                if sigma_index in fallback_set:
-                    positions[sigma_index] = fallback_props[sigma_index].sample(
-                        float(emissions[sigma_index])
-                    )[0]
-                else:
-                    positions[sigma_index] = batched_sigma.sample(
-                        np.where(np.arange(12) == sigma_index, emissions[sigma_index], 0.0)
-                    )[0][sigma_index]
+            positions = sigma_positions_at(emissions)
             relative = positions - observer[None, :]
             distances = np.linalg.norm(relative, axis=1)
             updated = reception - distances / C_KM_S
@@ -1598,19 +1612,10 @@ def propagate_sigma_point_envelope(
                 break
         else:
             raise SchemaError("sigma_light_time_failed_to_converge")
-        final_positions = np.empty((12, 3), dtype=np.float64)
-        for sigma_index in range(12):
-            if sigma_index in fallback_set:
-                final_positions[sigma_index] = fallback_props[sigma_index].sample(
-                    float(emissions[sigma_index])
-                )[0]
-            else:
-                sample_times = np.zeros(12, dtype=np.float64)
-                sample_times[sigma_index] = emissions[sigma_index]
-                final_positions[sigma_index] = batched_sigma.sample(sample_times)[0][sigma_index]
+        final_positions = sigma_positions_at(emissions)
         directions = final_positions - observer[None, :]
         directions /= np.linalg.norm(directions, axis=1)[:, None]
-        predictions.append([item for item in directions])
+        sigma_directions_by_epoch.append([item for item in directions])
 
     samples: list[PredictionEnvelopeSample] = []
     any_outside = False
@@ -1631,8 +1636,7 @@ def propagate_sigma_point_envelope(
             raise SchemaError("prediction_angular_covariance_singular") from error
         maximum_radius = 0.0
         outward_scale = 1.0
-        for units in predictions[1:]:
-            direction = units[index]
+        for direction in sigma_directions_by_epoch[index]:
             denominator = float(direction @ center.unit_icrs)
             if denominator <= 0:
                 raise SchemaError("sigma_point_outside_local_angular_chart")
