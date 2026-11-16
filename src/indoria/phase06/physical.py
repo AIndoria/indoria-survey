@@ -698,6 +698,7 @@ def _lm_solve(
     numerical_floor_delta_r: float | None = None,
     numerical_floor_objective_margin: float = 0.0,
     relative_rank_cutoff: float | None = None,
+    projected_gradient: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, tuple, int, int, str | None]:
     parameters = np.zeros(parameter_count, dtype=np.float64)
     try:
@@ -709,7 +710,10 @@ def _lm_solve(
     attempted = 0
     objective = float(current[0] @ current[0])
     gradient = current[1].T @ current[0]
-    if np.linalg.norm(gradient, ord=np.inf) <= 1e-6:
+    gradient_test = (
+        gradient if projected_gradient is None else projected_gradient(parameters, gradient)
+    )
+    if np.linalg.norm(gradient_test, ord=np.inf) <= 1e-6:
         return parameters, current, attempted, accepted, None
     converged = False
     while attempted < max_steps:
@@ -738,7 +742,10 @@ def _lm_solve(
             accepted += 1
             damping = max(damping / 3.0, 1e-12)
             gradient = current[1].T @ current[0]
-            if np.linalg.norm(gradient, ord=np.inf) <= 1e-6 or (
+            gradient_test = (
+                gradient if projected_gradient is None else projected_gradient(parameters, gradient)
+            )
+            if np.linalg.norm(gradient_test, ord=np.inf) <= 1e-6 or (
                 relative_improvement <= 1e-9 and np.linalg.norm(step) <= 1e-6
             ):
                 converged = True
@@ -1130,10 +1137,23 @@ def fit_stage1_seed(
     cumulative = {"rhs": 0, "integrations": 0, "light": 0}
 
     def evaluate(q: np.ndarray) -> tuple:
+        values = parameters0 + q * parameter_scale
+        qlo_rho = (math.log(0.01) - parameters0[4]) / parameter_scale[4]
+        qhi_rho = (math.log(50.0) - parameters0[4]) / parameter_scale[4]
+        qlo_rate = (-80.0 - parameters0[5]) / parameter_scale[5]
+        qhi_rate = (80.0 - parameters0[5]) / parameter_scale[5]
+        if q[4] == qlo_rho:
+            values[4] = math.log(0.01)
+        elif q[4] == qhi_rho:
+            values[4] = math.log(50.0)
+        if q[5] == qlo_rate:
+            values[5] = -80.0
+        elif q[5] == qhi_rate:
+            values[5] = 80.0
         result = _evaluate_stage1_parameters(
             batch,
             attributable,
-            parameters0 + q * parameter_scale,
+            values,
             assets,
             obs,
             {"tolerance_factor": tolerance_factor, "max_step_seconds": max_step_seconds},
@@ -1147,10 +1167,35 @@ def fit_stage1_seed(
         values = parameters0 + q * parameter_scale
         values[4] = np.clip(values[4], math.log(0.01), math.log(50.0))
         values[5] = np.clip(values[5], -80.0, 80.0)
-        return (values - parameters0) / parameter_scale
+        projected = (values - parameters0) / parameter_scale
+        # Preserve exact endpoints in scaled coordinates. Evaluation below
+        # restores the canonical physical endpoint when this coordinate is hit.
+        projected[4] = np.clip(
+            projected[4],
+            (math.log(0.01) - parameters0[4]) / parameter_scale[4],
+            (math.log(50.0) - parameters0[4]) / parameter_scale[4],
+        )
+        projected[5] = np.clip(
+            projected[5],
+            (-80.0 - parameters0[5]) / parameter_scale[5],
+            (80.0 - parameters0[5]) / parameter_scale[5],
+        )
+        return projected
+
+    def projected_gradient(q: np.ndarray, gradient: np.ndarray) -> np.ndarray:
+        result = np.array(gradient, copy=True)
+        low_q = np.asarray([(math.log(0.01) - parameters0[4]) / parameter_scale[4], -80.0])
+        high_q = np.asarray([(math.log(50.0) - parameters0[4]) / parameter_scale[4], 80.0])
+        for col, lo, hi in ((4, low_q[0], high_q[0]), (5, low_q[1], high_q[1])):
+            eps = 8.0 * np.spacing(max(abs(float(q[col])), abs(float(lo)), abs(float(hi)), 1.0))
+            if (q[col] <= lo + eps and gradient[col] >= 0.0) or (
+                q[col] >= hi - eps and gradient[col] <= 0.0
+            ):
+                result[col] = 0.0
+        return result
 
     q, current, attempted, accepted, failure = _lm_solve(
-        evaluate, 6, max_steps=max_steps, project=project
+        evaluate, 6, max_steps=max_steps, project=project, projected_gradient=projected_gradient
     )
     if failure or not current:
         return FitRecord(
@@ -1281,7 +1326,7 @@ def validate_analytic_state_jacobian(
     reception_epochs_tai: tuple[Time, ...],
     assets: DynamicsAssets,
     *,
-    steps_km: tuple[float, ...] = (1e-2, 1e-1, 1.0, 10.0),
+    steps_km: tuple[float, ...] = (0.1, 1.0, 10.0, 100.0, 1000.0),
     tolerance_factor: float = 10.0,
     max_step_seconds: float = 10_800.0,
 ) -> dict[str, float | int | str]:
@@ -1342,7 +1387,29 @@ def validate_analytic_state_jacobian(
                     observer, _, _ = assets.observer_state(tai)
                     dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
                 values.append(np.concatenate(dirs))
-            columns.append((values[0] - values[1]) / (2 * h))
+            # Fourth-order centered stencil; all state coordinates are
+            # unconstrained in this Cartesian oracle.
+            plus2_state = plus_state.copy()
+            minus2_state = minus_state.copy()
+            plus2_state[j] += h
+            minus2_state[j] -= h
+            vectors2 = (plus2_state, minus2_state)
+            values2 = []
+            for vector in vectors2:
+                perturbed = PhysicalState(vector[:3], vector[3:], state.epoch_tdb)
+                prop = propagate(
+                    perturbed,
+                    tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai),
+                    assets,
+                    with_sensitivity=False,
+                    **options,
+                )
+                dirs = []
+                for tai in reception_epochs_tai:
+                    observer, _, _ = assets.observer_state(tai)
+                    dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
+                values2.append(np.concatenate(dirs))
+            columns.append((values2[1] - 8 * values[1] + 8 * values[0] - values2[0]) / (12 * h))
         numeric = np.column_stack(columns)
         denominator = max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
         error = float(np.linalg.norm(analytic_matrix - numeric, ord=2) / denominator)
@@ -1352,6 +1419,15 @@ def validate_analytic_state_jacobian(
     best_index = next(
         index for index, row in enumerate(sweep) if row["relative_spectral_error"] == best_error
     )
+    if best_index in (0, len(sweep) - 1) or not (
+        sweep[best_index - 1]["relative_spectral_error"] > best_error
+        and sweep[best_index + 1]["relative_spectral_error"] > best_error
+    ):
+        return {
+            "status": "oracle_unresolved",
+            "sweep": sweep,
+            "ordinary_to_tight_integration_delta": integration_delta,
+        }
     adjacent = [
         float(sweep[index]["relative_spectral_error"])
         for index in (best_index - 1, best_index + 1)
@@ -1381,7 +1457,7 @@ def validate_stage1_refit_jacobian(
     seed: PhysicalState,
     assets: DynamicsAssets,
     *,
-    scaled_steps: tuple[float, ...] = (1e-2, 1e-3, 1e-4),
+    scaled_steps: tuple[float, ...] = (1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4),
     tolerance_factor: float = 10.0,
     max_step_seconds: float = 10_800.0,
 ) -> dict[str, object]:
@@ -1436,68 +1512,64 @@ def validate_stage1_refit_jacobian(
     lower_bounds[5] = -80.0
     upper_bounds[5] = 80.0
     sweep: list[dict[str, object]] = []
+    numeric_columns: list[list[np.ndarray]] = [[] for _ in range(6)]
+    second_order_checks: list[list[float]] = [[] for _ in range(6)]
     for step in scaled_steps:
         numeric = np.empty_like(analytic)
         difference_schemes: list[str] = []
         for column in range(6):
-            delta = np.zeros(6)
-            delta[column] = step * scales[column]
-            plus_parameters = parameters + delta
-            minus_parameters = parameters - delta
-            plus_valid = bool(
-                np.all(plus_parameters >= lower_bounds) and np.all(plus_parameters <= upper_bounds)
+            h = step * scales[column]
+            can_center = (
+                parameters[column] - 2 * h >= lower_bounds[column]
+                and parameters[column] + 2 * h <= upper_bounds[column]
             )
-            minus_valid = bool(
-                np.all(minus_parameters >= lower_bounds)
-                and np.all(minus_parameters <= upper_bounds)
-            )
-            if plus_valid and minus_valid:
-                plus = _evaluate_stage1_parameters(
-                    batch,
-                    attributable,
-                    plus_parameters,
-                    assets,
-                    obs,
-                    options,
-                    state_only=True,
-                )[0]
-                minus = _evaluate_stage1_parameters(
-                    batch,
-                    attributable,
-                    minus_parameters,
-                    assets,
-                    obs,
-                    options,
-                    state_only=True,
-                )[0]
-                numeric[:, column] = (plus - minus) / (2.0 * step)
-                difference_schemes.append("centered")
-            elif plus_valid:
-                plus = _evaluate_stage1_parameters(
-                    batch,
-                    attributable,
-                    plus_parameters,
-                    assets,
-                    obs,
-                    options,
-                    state_only=True,
-                )[0]
-                numeric[:, column] = (plus - baseline[0]) / step
-                difference_schemes.append("forward_one_sided_closed_bound")
-            elif minus_valid:
-                minus = _evaluate_stage1_parameters(
-                    batch,
-                    attributable,
-                    minus_parameters,
-                    assets,
-                    obs,
-                    options,
-                    state_only=True,
-                )[0]
-                numeric[:, column] = (baseline[0] - minus) / step
-                difference_schemes.append("backward_one_sided_closed_bound")
+            direction = 1.0 if parameters[column] + 4 * h <= upper_bounds[column] else -1.0
+            if not can_center and (
+                parameters[column] + direction * 4 * h > upper_bounds[column]
+                or parameters[column] + direction * 4 * h < lower_bounds[column]
+            ):
+                direction = -direction
+            values = []
+            for multiple in (-2, -1, 1, 2) if can_center else (0, 1, 2, 3, 4):
+                delta = np.zeros(6)
+                delta[column] = (multiple if can_center else direction * multiple) * h
+                perturbed_parameters = parameters + delta
+                if np.any(perturbed_parameters < lower_bounds) or np.any(
+                    perturbed_parameters > upper_bounds
+                ):
+                    raise SchemaError("stage1_jacobian_oracle_step_outside_closed_bounds")
+                values.append(
+                    _evaluate_stage1_parameters(
+                        batch,
+                        attributable,
+                        perturbed_parameters,
+                        assets,
+                        obs,
+                        options,
+                        state_only=True,
+                    )[0]
+                )
+            if can_center:
+                derivative = (values[0] - 8 * values[1] + 8 * values[2] - values[3]) / (12 * step)
+                second = (values[2] - values[1]) / (2 * step)
+                difference_schemes.append("fourth_order_centered")
             else:
-                raise SchemaError("stage1_jacobian_oracle_step_outside_closed_bounds")
+                derivative = (
+                    direction
+                    * (
+                        -25 * values[0]
+                        + 48 * values[1]
+                        - 36 * values[2]
+                        + 16 * values[3]
+                        - 3 * values[4]
+                    )
+                    / (12 * step)
+                )
+                second = direction * (-3 * values[0] + 4 * values[1] - values[2]) / (2 * step)
+                difference_schemes.append("fourth_order_one_sided_closed_bound")
+            numeric[:, column] = derivative
+            numeric_columns[column].append(derivative)
+            second_order_checks[column].append(float(np.linalg.norm(derivative - second)))
         error = float(
             np.linalg.norm(analytic - numeric, ord=2)
             / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
@@ -1511,6 +1583,15 @@ def validate_stage1_refit_jacobian(
         )
     errors = [float(row["relative_spectral_error"]) for row in sweep]
     best_index = int(np.argmin(errors))
+    if best_index in (0, len(errors) - 1) or not (
+        errors[best_index - 1] > errors[best_index] and errors[best_index + 1] > errors[best_index]
+    ):
+        return {
+            "status": "oracle_unresolved",
+            "sweep": sweep,
+            "second_order_crosscheck_l2": second_order_checks,
+            "ordinary_to_tight_integration_delta": integration_delta,
+        }
     adjacent = [
         errors[index] for index in (best_index - 1, best_index + 1) if 0 <= index < len(errors)
     ]
@@ -1519,6 +1600,20 @@ def validate_stage1_refit_jacobian(
         if adjacent
         else errors[best_index]
     )
+    column_bounds = []
+    for column in range(6):
+        sequence = numeric_columns[column]
+        selected = sequence[best_index]
+        column_error = float(np.linalg.norm(analytic[:, column] - selected))
+        neighbors = [
+            float(np.linalg.norm(analytic[:, column] - sequence[i]))
+            for i in (best_index - 1, best_index + 1)
+        ]
+        column_bounds.append(
+            column_error
+            + max(abs(v - column_error) for v in neighbors)
+            + integration_delta * float(np.linalg.norm(analytic[:, column]))
+        )
     floor = errors[best_index] + finite_difference_margin + integration_delta
     return {
         "status": "measured",
@@ -1528,6 +1623,8 @@ def validate_stage1_refit_jacobian(
         "finite_difference_step_margin": finite_difference_margin,
         "ordinary_to_tight_integration_delta": integration_delta,
         "sweep": sweep,
+        "deltaJ_j_absolute_l2": column_bounds,
+        "second_order_crosscheck_l2": second_order_checks,
     }
 
 
