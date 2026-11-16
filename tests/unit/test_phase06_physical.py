@@ -10,7 +10,12 @@ from astropy.time import Time, TimeDelta
 
 import indoria.phase06.batched_fit as batched_fit_module
 from indoria.phase06.batched import coefficient_identity, integrate_batched
-from indoria.phase06.batched_fit import fit_initial_range_row, fit_stage1_batch
+from indoria.phase06.batched_fit import (
+    _normalize_sensitivity,
+    _predict_batch,
+    fit_initial_range_row,
+    fit_stage1_batch,
+)
 from indoria.phase06.ephemeris import (
     AU_KM,
     C_KM_S,
@@ -25,6 +30,10 @@ from indoria.phase06.physical import (
     _chart_seed_parameters,
     _direction_and_basis,
     _lm_solve,
+    _project_stage1_scaled,
+    _projected_stage1_gradient,
+    _stage1_physical_from_scaled,
+    _stage1_scaled_bounds,
     build_attributable,
     chart_state_and_jacobian,
     fit_initial_range_cell,
@@ -318,6 +327,7 @@ def test_scalar_fallback_reorders_prepared_observations_for_both_fit_modes(dynam
             self.rhs_calls = 0
             self.forward = ()
             self.backward = ()
+            self.selected_factors = np.ones(1, dtype=np.int64)
 
         @staticmethod
         def sample(seconds, *, allow_fallback=False):
@@ -329,7 +339,9 @@ def test_scalar_fallback_reorders_prepared_observations_for_both_fit_modes(dynam
         batched_fit_module, "integrate_batched", lambda *args, **kwargs: ForcedFallback()
     )
 
-    def initial_fallback(_batch, _attributable, _parameters, _range, _rate, _assets, obs):
+    def initial_fallback(
+        _batch, _attributable, _parameters, _range, _rate, _assets, obs, *, state_only=False
+    ):
         captured.append(obs)
         return (
             np.zeros(8),
@@ -363,7 +375,7 @@ def test_scalar_fallback_reorders_prepared_observations_for_both_fit_modes(dynam
 
     captured.clear()
 
-    def stage1_fallback(_batch, _attributable, _parameters, _assets, obs):
+    def stage1_fallback(_batch, _attributable, _parameters, _assets, obs, *, state_only=False):
         captured.append(obs)
         return (
             np.zeros(8),
@@ -380,6 +392,7 @@ def test_scalar_fallback_reorders_prepared_observations_for_both_fit_modes(dynam
         _phase06_fallback_parameters={0: np.zeros(6)},
         _phase06_parameter_scale=np.ones(6),
         _phase06_attributable=attributable,
+        _phase06_is_stage1=True,
     )
     batched_fit_module._predict_batch(
         stage1_batch,
@@ -770,6 +783,165 @@ def test_stage1_seed_round_trip_preserves_inclusive_range_and_rate_bounds(dynami
         assert parameters[5] == range_rate
 
 
+def test_stage1_scaled_projection_preserves_all_exact_closed_endpoints():
+    scale = np.asarray([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    parameters0 = np.asarray([0.0, 0.0, 0.0, 0.0, math.log(2.0), 0.0])
+    lower, upper = _stage1_scaled_bounds(parameters0, scale)
+    cases = (
+        (4, lower[4] - 10.0, lower[4], math.log(0.01)),
+        (4, upper[4] + 10.0, upper[4], math.log(50.0)),
+        (5, lower[5] - 10.0, lower[5], -80.0),
+        (5, upper[5] + 10.0, upper[5], 80.0),
+    )
+    for column, proposed, expected_scaled, expected_physical in cases:
+        q = np.zeros(6)
+        q[column] = proposed
+        projected = _project_stage1_scaled(q, lower, upper)
+        assert projected[column] == expected_scaled
+        physical = _stage1_physical_from_scaled(projected, parameters0, scale)
+        assert physical[column] == expected_physical
+
+
+def test_stage1_projected_gradient_uses_closed_bound_kkt_signs():
+    parameters0 = np.asarray([0.0, 0.0, 0.0, 0.0, math.log(2.0), 0.0])
+    scale = np.ones(6)
+    lower, upper = _stage1_scaled_bounds(parameters0, scale)
+    for column, bound, outward, inward in (
+        (4, lower[4], 1.0, -1.0),
+        (4, upper[4], -1.0, 1.0),
+        (5, lower[5], 1.0, -1.0),
+        (5, upper[5], -1.0, 1.0),
+    ):
+        q = np.zeros(6)
+        gradient = np.zeros(6)
+        q[column] = bound
+        gradient[column] = outward
+        assert _projected_stage1_gradient(q, gradient, parameters0, scale)[column] == 0.0
+        gradient[column] = inward
+        assert _projected_stage1_gradient(q, gradient, parameters0, scale)[column] == inward
+
+
+def test_batched_state_only_evaluation_uses_the_augmented_refinement_schedule(dynamics):
+    _, _, _, batch = _synthetic_batch(dynamics)
+    attributable = build_attributable(batch, dynamics)
+    state, state_jacobian = chart_state_and_jacobian(
+        attributable, attributable.chart_parameters, 2.0, -20.0, dynamics
+    )
+    parameter_scale = np.asarray(
+        [
+            math.pi / (180.0 * 3600.0),
+            math.pi / (180.0 * 3600.0),
+            math.pi / (180.0 * 3600.0) / 3600.0,
+            math.pi / (180.0 * 3600.0) / 3600.0,
+        ]
+    )
+    sensitivity = _normalize_sensitivity(state_jacobian[None, :, :], parameter_scale)
+    ra, dec, covariance, order = batched_fit_module._validate_batch(batch)
+    directions, east, north, cholesky, epochs = batched_fit_module._whitened_measurements(
+        batch, ra, dec, covariance, order
+    )
+    observed = (directions, east, north, cholesky, epochs)
+    augmented = _predict_batch(
+        batch,
+        epochs,
+        [state],
+        sensitivity,
+        dynamics,
+        observed,
+        minimum_factors=np.asarray([4]),
+    )[0][0]
+    state_only = _predict_batch(
+        batch,
+        epochs,
+        [state],
+        None,
+        dynamics,
+        observed,
+        minimum_factors=np.asarray([4]),
+    )[0][0]
+    assert np.array_equal(augmented, state_only)
+
+
+def test_stage1_numerical_floor_can_terminate_before_rank_gate(dynamics, monkeypatch):
+    _, _, planted_state, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    base_parameters = _chart_seed_parameters(planted_state, attributable, dynamics)
+    residual_at_current = np.zeros(12)
+    residual_at_current[0] = 0.1
+    residual_at_trial = residual_at_current.copy()
+    residual_at_trial[0] += 1e-7
+    raw_at_trial = np.eye(12) * 0.2 @ residual_at_trial
+    raw_at_current = np.eye(12) * 0.2 @ residual_at_current
+    current_jacobian = np.zeros((12, 6))
+    current_jacobian[0, 4] = 1.0
+    trial_jacobian = np.zeros((12, 6))
+
+    def controlled_evaluation(_batch, _attributable, parameters, _assets, _obs, *_args, **_kwargs):
+        if np.array_equal(np.asarray(parameters), base_parameters):
+            return (
+                residual_at_current.copy(),
+                current_jacobian.copy(),
+                planted_state,
+                raw_at_current.copy(),
+                0,
+                0,
+                0,
+            )
+        return (
+            residual_at_trial.copy(),
+            trial_jacobian.copy(),
+            planted_state,
+            raw_at_trial.copy(),
+            0,
+            0,
+            0,
+        )
+
+    monkeypatch.setattr(
+        "indoria.phase06.physical._evaluate_stage1_parameters", controlled_evaluation
+    )
+    record = fit_stage1_seed(
+        batch,
+        planted_state,
+        dynamics,
+        relative_rank_cutoff=1e-6,
+        numerical_floor_delta_r_stage1=1e-6,
+        numerical_floor_objective_margin_stage1=0.0,
+        numerical_floor_deltaJ_j_absolute_l2=np.zeros(6),
+    )
+    assert record.convergence == "converged_numerical_floor"
+    assert record.attempted_steps == 1
+    assert record.rank < 6
+    assert record.status == "insufficient"
+    assert record.failure == "unconstrained_stage1_direction"
+
+
+def test_scalar_lm_uses_projected_gradient_at_active_stage1_bound():
+    calls = []
+
+    def evaluate(parameters):
+        calls.append(parameters.copy())
+        return np.asarray([1.0]), np.asarray([[1.0]])
+
+    solution = _lm_solve(
+        evaluate,
+        1,
+        stage1_numerical_floor=True,
+        projected_gradient=lambda _parameters, _gradient: np.zeros(1),
+    )
+    assert solution[2:] == (0, 0, None)
+    assert len(calls) == 1
+
+
 def test_stage1_batch_preserves_typed_seed_failure_without_losing_other_seed(dynamics):
     _, _, planted_state, batch = _synthetic_batch(dynamics, with_stage1=True)
     original = AstrometryBatch(
@@ -803,6 +975,9 @@ def test_stage1_batch_preserves_typed_seed_failure_without_losing_other_seed(dyn
     assert valid.status == "supported"
     assert valid.rank == 6
     assert work.fallback_cell_indices == (0,)
+    scalar_valid = fit_stage1_seed(batch, planted_state, dynamics, relative_rank_cutoff=1e-6)
+    assert valid.attempted_steps == scalar_valid.attempted_steps
+    assert valid.accepted_steps == scalar_valid.accepted_steps
 
 
 def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):

@@ -8,6 +8,7 @@ helper; the fitter uses an integrated state-transition matrix.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -639,6 +640,83 @@ def _state_range_and_rate(
     return distance / AU_KM, range_rate
 
 
+def _stage1_scaled_bounds(
+    parameters0: np.ndarray, parameter_scale: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return exact closed Stage-I bounds in the solver's scaled coordinates."""
+    base = np.asarray(parameters0, dtype=np.float64)
+    scale = np.asarray(parameter_scale, dtype=np.float64)
+    if base.shape != (6,) or scale.shape != (6,) or np.any(scale <= 0.0):
+        raise SchemaError("stage1_scaled_bounds_inputs_invalid")
+    lower = np.full(6, -np.inf, dtype=np.float64)
+    upper = np.full(6, np.inf, dtype=np.float64)
+    lower[4] = (math.log(0.01) - base[4]) / scale[4]
+    upper[4] = (math.log(50.0) - base[4]) / scale[4]
+    lower[5] = (-80.0 - base[5]) / scale[5]
+    upper[5] = (80.0 - base[5]) / scale[5]
+    return lower, upper
+
+
+def _project_stage1_scaled(q: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> np.ndarray:
+    """Project directly in scaled coordinates, preserving exact endpoints."""
+    value = np.asarray(q, dtype=np.float64)
+    lo = np.asarray(lower, dtype=np.float64)
+    hi = np.asarray(upper, dtype=np.float64)
+    if value.shape != (6,) or lo.shape != (6,) or hi.shape != (6,):
+        raise SchemaError("stage1_scaled_projection_shape_invalid")
+    projected = np.array(value, copy=True)
+    projected[4:6] = np.minimum(np.maximum(projected[4:6], lo[4:6]), hi[4:6])
+    return projected
+
+
+def _stage1_physical_from_scaled(
+    q: np.ndarray, parameters0: np.ndarray, parameter_scale: np.ndarray
+) -> np.ndarray:
+    """Map scaled parameters while restoring canonical exact bound values."""
+    value = np.asarray(q, dtype=np.float64)
+    base = np.asarray(parameters0, dtype=np.float64)
+    scale = np.asarray(parameter_scale, dtype=np.float64)
+    lower, upper = _stage1_scaled_bounds(base, scale)
+    if value.shape != (6,):
+        raise SchemaError("stage1_scaled_parameters_shape_invalid")
+    physical = base + value * scale
+    if value[4] == lower[4]:
+        physical[4] = math.log(0.01)
+    elif value[4] == upper[4]:
+        physical[4] = math.log(50.0)
+    if value[5] == lower[5]:
+        physical[5] = -80.0
+    elif value[5] == upper[5]:
+        physical[5] = 80.0
+    return physical
+
+
+def _projected_stage1_gradient(
+    q: np.ndarray,
+    gradient: np.ndarray,
+    parameters0: np.ndarray,
+    parameter_scale: np.ndarray,
+) -> np.ndarray:
+    """Apply the frozen bound-active KKT projection to scaled Stage-I gradients."""
+    value = np.asarray(q, dtype=np.float64)
+    raw = np.asarray(gradient, dtype=np.float64)
+    lower, upper = _stage1_scaled_bounds(parameters0, parameter_scale)
+    if value.shape != (6,) or raw.shape != (6,):
+        raise SchemaError("stage1_projected_gradient_shape_invalid")
+    result = np.array(raw, copy=True)
+    for column in (4, 5):
+        epsilon = 8.0 * np.spacing(
+            max(
+                abs(float(value[column])), abs(float(lower[column])), abs(float(upper[column])), 1.0
+            )
+        )
+        at_lower = value[column] <= lower[column] + epsilon
+        at_upper = value[column] >= upper[column] - epsilon
+        if (at_lower and result[column] >= 0.0) or (at_upper and result[column] <= 0.0):
+            result[column] = 0.0
+    return result
+
+
 def _evaluate_initial_parameters(
     batch: AstrometryBatch,
     attributable: Attributable,
@@ -697,6 +775,8 @@ def _lm_solve(
     project: Callable[[np.ndarray], np.ndarray] | None = None,
     numerical_floor_delta_r: float | None = None,
     numerical_floor_objective_margin: float = 0.0,
+    numerical_floor_delta_j: np.ndarray | None = None,
+    stage1_numerical_floor: bool = False,
     relative_rank_cutoff: float | None = None,
     projected_gradient: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, tuple, int, int, str | None]:
@@ -746,7 +826,9 @@ def _lm_solve(
                 gradient if projected_gradient is None else projected_gradient(parameters, gradient)
             )
             if np.linalg.norm(gradient_test, ord=np.inf) <= 1e-6 or (
-                relative_improvement <= 1e-9 and np.linalg.norm(step) <= 1e-6
+                not stage1_numerical_floor
+                and relative_improvement <= 1e-9
+                and np.linalg.norm(step) <= 1e-6
             ):
                 converged = True
                 break
@@ -765,22 +847,57 @@ def _lm_solve(
                 ambiguity = 2.0 * np.linalg.norm(current[0]) * delta + delta * delta
                 objective_increase = trial_objective - objective
                 state = trial[2]
+                trial_gradient = trial[1].T @ trial[0]
                 singular = np.linalg.svd(trial[1], compute_uv=False)
                 rank = (
                     int(np.sum(singular / singular[0] >= relative_rank_cutoff))
                     if len(singular) and singular[0] > 0.0
                     else 0
                 )
-                trial_gradient = trial[1].T @ trial[0]
                 finite_state = (
                     isinstance(state, PhysicalState)
                     and np.isfinite(state.position_barycentric_km).all()
                     and np.isfinite(state.velocity_barycentric_km_s).all()
                 )
-                if (
+                if stage1_numerical_floor:
+                    delta_j = np.asarray(
+                        [] if numerical_floor_delta_j is None else numerical_floor_delta_j,
+                        dtype=np.float64,
+                    )
+                    valid_delta_j = (
+                        delta_j.shape == (parameter_count,)
+                        and np.isfinite(delta_j).all()
+                        and np.all(delta_j >= 0.0)
+                    )
+                    projected_trial_gradient = (
+                        trial_gradient
+                        if projected_gradient is None
+                        else projected_gradient(trial_parameters, trial_gradient)
+                    )
+                    gradient_error = (
+                        np.linalg.norm(trial[1], axis=0) * delta
+                        + delta_j * (np.linalg.norm(trial[0]) + delta)
+                        if valid_delta_j
+                        else np.full(parameter_count, math.inf)
+                    )
+                    gradient_compatible = valid_delta_j and np.all(
+                        np.abs(projected_trial_gradient) <= np.maximum(1e-6, gradient_error)
+                    )
+                    if (
+                        0.0 <= objective_increase <= ambiguity + numerical_floor_objective_margin
+                        and finite_state
+                        and np.isfinite(trial[0]).all()
+                        and np.isfinite(trial[1]).all()
+                        and np.isfinite(projected_trial_gradient).all()
+                        and gradient_compatible
+                    ):
+                        parameters, current, objective = trial_parameters, trial, trial_objective
+                        accepted += 1
+                        return parameters, current, attempted, accepted, "converged_numerical_floor"
+                elif (
                     0.0 <= objective_increase <= ambiguity + numerical_floor_objective_margin
                     and finite_state
-                    and rank == parameter_count
+                    and (stage1_numerical_floor or rank == parameter_count)
                     and np.isfinite(trial_gradient).all()
                     and np.linalg.norm(trial_gradient, ord=np.inf) <= 1e-6
                 ):
@@ -815,6 +932,75 @@ def _original_joint_chi2(raw_residual: np.ndarray, covariance: np.ndarray, count
     r = raw_residual[: 2 * count]
     c = covariance[: 2 * count, : 2 * count]
     return float(r @ np.linalg.solve(c, r))
+
+
+def _stage1_residual_gate_ambiguities(
+    residual_whitened: np.ndarray,
+    cholesky: np.ndarray,
+    original_positions: np.ndarray,
+    stage1_positions: np.ndarray,
+    delta_r: float | None,
+    objective_margin: float,
+) -> list[dict[str, float | str]]:
+    """Conservatively identify Stage-I residual gates within numerical error."""
+    if delta_r is None:
+        return []
+    delta = float(delta_r)
+    if not math.isfinite(delta) or delta < 0.0 or not math.isfinite(objective_margin):
+        raise SchemaError("stage1_residual_error_bound_invalid")
+    residual = np.asarray(residual_whitened, dtype=np.float64)
+    lower = np.asarray(cholesky, dtype=np.float64)
+    if residual.shape != (lower.shape[0],) or lower.shape != (len(residual), len(residual)):
+        raise SchemaError("stage1_residual_gate_inputs_invalid")
+    raw = lower @ residual
+    original_coordinates = np.ravel(
+        np.column_stack(
+            (2 * np.asarray(original_positions), 2 * np.asarray(original_positions) + 1)
+        )
+    )
+    original_covariance = lower @ lower.T
+    original_covariance = original_covariance[np.ix_(original_coordinates, original_coordinates)]
+    original_chol = np.linalg.cholesky(original_covariance)
+    original_residual = np.linalg.solve(original_chol, raw[original_coordinates])
+    original_map = np.linalg.solve(original_chol, lower[original_coordinates, :])
+    original_error = float(np.linalg.norm(original_map, ord=2) * delta)
+    original_chi2 = float(original_residual @ original_residual)
+    original_epsilon = (
+        2.0 * float(np.linalg.norm(original_residual)) * original_error
+        + original_error**2
+        + objective_margin
+    )
+    ambiguities: list[dict[str, float | str]] = []
+    if abs(18.47 - original_chi2) <= original_epsilon:
+        ambiguities.append(
+            {
+                "gate": "stage1_original_joint_chi2",
+                "distance_to_threshold": abs(18.47 - original_chi2),
+                "uncertainty_bound": original_epsilon,
+            }
+        )
+    covariance = lower @ lower.T
+    for label, positions, threshold in (
+        ("original_member", np.asarray(original_positions), 9.0),
+        ("stage1_exposure", np.asarray(stage1_positions), 9.21034),
+    ):
+        for position in positions:
+            coords = np.asarray([2 * int(position), 2 * int(position) + 1])
+            marginal_chol = np.linalg.cholesky(covariance[np.ix_(coords, coords)])
+            whitened = np.linalg.solve(marginal_chol, raw[coords])
+            transform = np.linalg.solve(marginal_chol, lower[coords, :])
+            error = float(np.linalg.norm(transform, ord=2) * delta)
+            chi2 = float(whitened @ whitened)
+            epsilon = 2.0 * float(np.linalg.norm(whitened)) * error + error**2 + objective_margin
+            if abs(threshold - chi2) <= epsilon:
+                ambiguities.append(
+                    {
+                        "gate": f"{label}_{int(position)}_chi2",
+                        "distance_to_threshold": abs(threshold - chi2),
+                        "uncertainty_bound": epsilon,
+                    }
+                )
+    return ambiguities
 
 
 def _chart_seed_parameters(
@@ -1093,6 +1279,9 @@ def fit_stage1_seed(
     max_steps: int = 25,
     tolerance_factor: float = 1.0,
     max_step_seconds: float = 21600.0,
+    numerical_floor_delta_r_stage1: float | None = None,
+    numerical_floor_objective_margin_stage1: float = 0.0,
+    numerical_floor_deltaJ_j_absolute_l2: np.ndarray | None = None,
 ) -> FitRecord:
     """Refit angular state, log range, and range rate for a measured Stage-I link."""
     ra, dec, covariance, order = _validate_batch(batch)
@@ -1134,22 +1323,21 @@ def fit_stage1_seed(
     parameter_scale = np.asarray(
         [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
     )
+    if numerical_floor_deltaJ_j_absolute_l2 is not None:
+        numerical_floor_deltaJ_j_absolute_l2 = np.asarray(
+            numerical_floor_deltaJ_j_absolute_l2, dtype=np.float64
+        )
+        if (
+            numerical_floor_deltaJ_j_absolute_l2.shape != (6,)
+            or not np.isfinite(numerical_floor_deltaJ_j_absolute_l2).all()
+            or np.any(numerical_floor_deltaJ_j_absolute_l2 < 0.0)
+        ):
+            raise SchemaError("stage1_numerical_jacobian_error_bounds_invalid")
     cumulative = {"rhs": 0, "integrations": 0, "light": 0}
+    q_lower, q_upper = _stage1_scaled_bounds(parameters0, parameter_scale)
 
     def evaluate(q: np.ndarray) -> tuple:
-        values = parameters0 + q * parameter_scale
-        qlo_rho = (math.log(0.01) - parameters0[4]) / parameter_scale[4]
-        qhi_rho = (math.log(50.0) - parameters0[4]) / parameter_scale[4]
-        qlo_rate = (-80.0 - parameters0[5]) / parameter_scale[5]
-        qhi_rate = (80.0 - parameters0[5]) / parameter_scale[5]
-        if q[4] == qlo_rho:
-            values[4] = math.log(0.01)
-        elif q[4] == qhi_rho:
-            values[4] = math.log(50.0)
-        if q[5] == qlo_rate:
-            values[5] = -80.0
-        elif q[5] == qhi_rate:
-            values[5] = 80.0
+        values = _stage1_physical_from_scaled(q, parameters0, parameter_scale)
         result = _evaluate_stage1_parameters(
             batch,
             attributable,
@@ -1164,39 +1352,31 @@ def fit_stage1_seed(
         return result[0], result[1] * parameter_scale[None, :], result[2], result[3]
 
     def project(q: np.ndarray) -> np.ndarray:
-        values = parameters0 + q * parameter_scale
-        values[4] = np.clip(values[4], math.log(0.01), math.log(50.0))
-        values[5] = np.clip(values[5], -80.0, 80.0)
-        projected = (values - parameters0) / parameter_scale
-        # Preserve exact endpoints in scaled coordinates. Evaluation below
-        # restores the canonical physical endpoint when this coordinate is hit.
-        projected[4] = np.clip(
-            projected[4],
-            (math.log(0.01) - parameters0[4]) / parameter_scale[4],
-            (math.log(50.0) - parameters0[4]) / parameter_scale[4],
-        )
-        projected[5] = np.clip(
-            projected[5],
-            (-80.0 - parameters0[5]) / parameter_scale[5],
-            (80.0 - parameters0[5]) / parameter_scale[5],
-        )
-        return projected
+        # Project in the solver's scaled coordinate directly. Evaluation below
+        # maps exact bound coordinates to canonical physical endpoints.
+        return _project_stage1_scaled(q, q_lower, q_upper)
 
     def projected_gradient(q: np.ndarray, gradient: np.ndarray) -> np.ndarray:
-        result = np.array(gradient, copy=True)
-        low_q = np.asarray([(math.log(0.01) - parameters0[4]) / parameter_scale[4], -80.0])
-        high_q = np.asarray([(math.log(50.0) - parameters0[4]) / parameter_scale[4], 80.0])
-        for col, lo, hi in ((4, low_q[0], high_q[0]), (5, low_q[1], high_q[1])):
-            eps = 8.0 * np.spacing(max(abs(float(q[col])), abs(float(lo)), abs(float(hi)), 1.0))
-            if (q[col] <= lo + eps and gradient[col] >= 0.0) or (
-                q[col] >= hi - eps and gradient[col] <= 0.0
-            ):
-                result[col] = 0.0
-        return result
+        return _projected_stage1_gradient(q, gradient, parameters0, parameter_scale)
 
-    q, current, attempted, accepted, failure = _lm_solve(
-        evaluate, 6, max_steps=max_steps, project=project, projected_gradient=projected_gradient
+    q, current, attempted, accepted, convergence_result = _lm_solve(
+        evaluate,
+        6,
+        max_steps=max_steps,
+        project=project,
+        projected_gradient=projected_gradient,
+        numerical_floor_delta_r=numerical_floor_delta_r_stage1,
+        numerical_floor_objective_margin=numerical_floor_objective_margin_stage1,
+        numerical_floor_delta_j=numerical_floor_deltaJ_j_absolute_l2,
+        stage1_numerical_floor=True,
+        relative_rank_cutoff=relative_rank_cutoff,
     )
+    convergence = (
+        "converged_numerical_floor"
+        if convergence_result == "converged_numerical_floor"
+        else "ordinary"
+    )
+    failure = None if convergence_result == "converged_numerical_floor" else convergence_result
     if failure or not current:
         return FitRecord(
             "rejected",
@@ -1243,6 +1423,14 @@ def fit_stage1_seed(
         ]
     )
     rho, rate = _state_range_and_rate(state, attributable.t0_tai, assets)
+    gate_ambiguities = _stage1_residual_gate_ambiguities(
+        residual,
+        chol,
+        original_positions,
+        stage1_positions,
+        numerical_floor_delta_r_stage1,
+        numerical_floor_objective_margin_stage1,
+    )
     if rank != 6:
         status, failure = "insufficient", "unconstrained_stage1_direction"
     elif not (0.01 <= rho <= 50.0 and -80.0 <= rate <= 80.0):
@@ -1251,6 +1439,8 @@ def fit_stage1_seed(
         status, failure = "excluded", "inside_earth_hill_radius_at_e0"
     elif energy >= 0:
         status, failure = "excluded", "unbound_heliocentric_energy_at_e0"
+    elif gate_ambiguities:
+        status, failure = "insufficient", "numerically_ambiguous_scientific_threshold"
     elif _original_joint_chi2(original_residual, original_covariance, 4) > 18.47:
         status, failure = "rejected", "stage1_original_joint_chi2_gate"
     elif np.any(original_member_chi2 > 9.0):
@@ -1274,7 +1464,7 @@ def fit_stage1_seed(
         cumulative["integrations"],
         cumulative["light"],
         failure,
-        "ordinary",
+        convergence,
         jacobian.copy(),
     )
 
@@ -1329,7 +1519,7 @@ def validate_analytic_state_jacobian(
     steps_km: tuple[float, ...] = (0.1, 1.0, 10.0, 100.0, 1000.0),
     tolerance_factor: float = 10.0,
     max_step_seconds: float = 10_800.0,
-) -> dict[str, float | int | str]:
+) -> dict[str, object]:
     """Finite-difference parity oracle for the STM/light-time Jacobian only."""
     options = {
         "tolerance_factor": tolerance_factor,
@@ -1364,6 +1554,7 @@ def validate_analytic_state_jacobian(
     sweep: list[dict[str, float]] = []
     for step in steps_km:
         columns = []
+        second_order_columns = []
         for j in range(6):
             plus_state = np.concatenate(
                 [state.position_barycentric_km, state.velocity_barycentric_km_s]
@@ -1409,11 +1600,44 @@ def validate_analytic_state_jacobian(
                     observer, _, _ = assets.observer_state(tai)
                     dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
                 values2.append(np.concatenate(dirs))
-            columns.append((values2[1] - 8 * values[1] + 8 * values[0] - values2[0]) / (12 * h))
+            columns.append((values2[1] - 8 * values[0] + 8 * values[1] - values2[0]) / (12 * h))
+            second_order_columns.append((values[1] - values[0]) / (2.0 * h))
         numeric = np.column_stack(columns)
+        second_order_numeric = np.column_stack(second_order_columns)
         denominator = max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
         error = float(np.linalg.norm(analytic_matrix - numeric, ord=2) / denominator)
-        sweep.append({"position_step_km": float(step), "relative_spectral_error": error})
+        second_order_error = float(
+            np.linalg.norm(analytic_matrix - second_order_numeric, ord=2) / denominator
+        )
+        sweep.append(
+            {
+                "position_step_km": float(step),
+                "relative_spectral_error": error,
+                "second_order_relative_spectral_error": second_order_error,
+            }
+        )
+    ordered = sorted(sweep, key=lambda row: float(row["position_step_km"]))
+
+    def order_slopes(key: str, step_key: str) -> list[float]:
+        result = []
+        for left, right in itertools.pairwise(ordered):
+            h_left, h_right = float(left[step_key]), float(right[step_key])
+            e_left, e_right = float(left[key]), float(right[key])
+            if h_right > h_left and e_left > 0.0 and e_right > 0.0:
+                result.append(math.log(e_right / e_left) / math.log(h_right / h_left))
+        return result
+
+    fourth_order_slopes = order_slopes("relative_spectral_error", "position_step_km")
+    second_order_slopes = order_slopes("second_order_relative_spectral_error", "position_step_km")
+    expected_fourth_order = any(2.5 <= slope <= 5.5 for slope in fourth_order_slopes)
+    expected_second_order = any(1.0 <= slope <= 3.5 for slope in second_order_slopes)
+    for row in sweep:
+        row["fourth_order_truncation_slope_to_next"] = None
+        row["second_order_truncation_slope_to_next"] = None
+    for index, slope in enumerate(fourth_order_slopes):
+        ordered[index]["fourth_order_truncation_slope_to_next"] = slope
+    for index, slope in enumerate(second_order_slopes):
+        ordered[index]["second_order_truncation_slope_to_next"] = slope
         if error < best_error:
             best_error, best_step = error, step
     best_index = next(
@@ -1426,6 +1650,10 @@ def validate_analytic_state_jacobian(
         return {
             "status": "oracle_unresolved",
             "sweep": sweep,
+            "fourth_order_truncation_slopes": fourth_order_slopes,
+            "second_order_truncation_slopes": second_order_slopes,
+            "expected_fourth_order_observed": expected_fourth_order,
+            "expected_second_order_observed": expected_second_order,
             "ordinary_to_tight_integration_delta": integration_delta,
         }
     adjacent = [
@@ -1438,7 +1666,9 @@ def validate_analytic_state_jacobian(
     )
     conservative_floor = best_error + finite_difference_margin + integration_delta
     return {
-        "status": "measured",
+        "status": (
+            "measured" if expected_fourth_order and expected_second_order else "oracle_unresolved"
+        ),
         "relative_spectral_error_floor": conservative_floor,
         "minimum_fd_discrepancy": best_error,
         "finite_difference_step_margin": finite_difference_margin,
@@ -1446,6 +1676,14 @@ def validate_analytic_state_jacobian(
         "best_position_step_km": best_step,
         "rank_cutoff_minimum_factor": 1000.0,
         "rank_cutoff_minimum": conservative_floor * 1000.0,
+        "fourth_order_truncation_slopes": fourth_order_slopes,
+        "second_order_truncation_slopes": second_order_slopes,
+        "expected_fourth_order_observed": expected_fourth_order,
+        "expected_second_order_observed": expected_second_order,
+        "interior_minimum_index": best_index,
+        "interior_plateau_width_within_2x_minimum": sum(
+            float(row["relative_spectral_error"]) <= 2.0 * best_error for row in sweep
+        ),
         "tolerance_factor": tolerance_factor,
         "max_step_seconds": max_step_seconds,
         "sweep": sweep,
@@ -1514,8 +1752,10 @@ def validate_stage1_refit_jacobian(
     sweep: list[dict[str, object]] = []
     numeric_columns: list[list[np.ndarray]] = [[] for _ in range(6)]
     second_order_checks: list[list[float]] = [[] for _ in range(6)]
+    second_order_errors: list[float] = []
     for step in scaled_steps:
         numeric = np.empty_like(analytic)
+        second_numeric = np.empty_like(analytic)
         difference_schemes: list[str] = []
         for column in range(6):
             h = step * scales[column]
@@ -1568,27 +1808,53 @@ def validate_stage1_refit_jacobian(
                 second = direction * (-3 * values[0] + 4 * values[1] - values[2]) / (2 * step)
                 difference_schemes.append("fourth_order_one_sided_closed_bound")
             numeric[:, column] = derivative
+            second_numeric[:, column] = second
             numeric_columns[column].append(derivative)
             second_order_checks[column].append(float(np.linalg.norm(derivative - second)))
         error = float(
             np.linalg.norm(analytic - numeric, ord=2)
             / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
         )
+        second_error = float(
+            np.linalg.norm(analytic - second_numeric, ord=2)
+            / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
+        )
+        second_order_errors.append(second_error)
         sweep.append(
             {
                 "scaled_step": step,
                 "relative_spectral_error": error,
+                "second_order_relative_spectral_error": second_error,
                 "difference_schemes": difference_schemes,
             }
         )
     errors = [float(row["relative_spectral_error"]) for row in sweep]
     best_index = int(np.argmin(errors))
+    ascending = sorted(sweep, key=lambda row: float(row["scaled_step"]))
+
+    def sweep_slopes(key: str) -> list[float]:
+        slopes = []
+        for left, right in itertools.pairwise(ascending):
+            h_left, h_right = float(left["scaled_step"]), float(right["scaled_step"])
+            e_left, e_right = float(left[key]), float(right[key])
+            if e_left > 0.0 and e_right > 0.0 and h_right > h_left:
+                slopes.append(math.log(e_right / e_left) / math.log(h_right / h_left))
+        return slopes
+
+    fourth_order_slopes = sweep_slopes("relative_spectral_error")
+    second_order_slopes = sweep_slopes("second_order_relative_spectral_error")
+    expected_fourth_order = any(2.5 <= slope <= 5.5 for slope in fourth_order_slopes)
+    expected_second_order = any(1.0 <= slope <= 3.5 for slope in second_order_slopes)
     if best_index in (0, len(errors) - 1) or not (
         errors[best_index - 1] > errors[best_index] and errors[best_index + 1] > errors[best_index]
     ):
         return {
             "status": "oracle_unresolved",
             "sweep": sweep,
+            "fourth_order_truncation_slopes": fourth_order_slopes,
+            "second_order_truncation_slopes": second_order_slopes,
+            "expected_fourth_order_observed": expected_fourth_order,
+            "expected_second_order_observed": expected_second_order,
             "second_order_crosscheck_l2": second_order_checks,
             "ordinary_to_tight_integration_delta": integration_delta,
         }
@@ -1616,11 +1882,21 @@ def validate_stage1_refit_jacobian(
         )
     floor = errors[best_index] + finite_difference_margin + integration_delta
     return {
-        "status": "measured",
+        "status": (
+            "measured" if expected_fourth_order and expected_second_order else "oracle_unresolved"
+        ),
         "relative_spectral_error_floor": floor,
         "rank_cutoff_minimum": 1000.0 * floor,
         "minimum_fd_discrepancy": errors[best_index],
         "finite_difference_step_margin": finite_difference_margin,
+        "fourth_order_truncation_slopes": fourth_order_slopes,
+        "second_order_truncation_slopes": second_order_slopes,
+        "expected_fourth_order_observed": expected_fourth_order,
+        "expected_second_order_observed": expected_second_order,
+        "interior_minimum_index": best_index,
+        "interior_plateau_width_within_2x_minimum": sum(
+            value <= 2.0 * errors[best_index] for value in errors
+        ),
         "ordinary_to_tight_integration_delta": integration_delta,
         "sweep": sweep,
         "deltaJ_j_absolute_l2": column_bounds,

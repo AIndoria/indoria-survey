@@ -171,6 +171,7 @@ class BatchedPropagation:
     rhs_calls: int
     refinement_counts: dict[int, int]
     fallback_indices: tuple[int, ...]
+    selected_factors: np.ndarray
     base_step_seconds: float
     bucket_history: tuple[BatchedBucketEvidence, ...]
 
@@ -301,6 +302,7 @@ def integrate_batched(
     assets: DynamicsAssets,
     *,
     base_step_seconds: float = 21600.0,
+    minimum_factors: np.ndarray | None = None,
 ) -> BatchedPropagation:
     """Integrate ordered trajectories and their optional 6×P sensitivities.
 
@@ -347,6 +349,15 @@ def integrate_batched(
             raise SchemaError("batched_sensitivity_shape_invalid")
     else:
         sensitivities = np.empty((count, 6, 0), dtype=np.float64)
+    required_factors = (
+        np.ones(count, dtype=np.int64)
+        if minimum_factors is None
+        else np.asarray(minimum_factors, dtype=np.int64)
+    )
+    if required_factors.shape != (count,) or np.any(
+        ~np.isin(required_factors, np.asarray([1, 2, 4, 8, 16]))
+    ):
+        raise SchemaError("batched_minimum_refinement_factors_invalid")
     y0 = np.concatenate(
         (position / AU_KM, velocity / 30.0, sensitivities.reshape(count, -1)), axis=1
     )
@@ -355,14 +366,16 @@ def integrate_batched(
     refinement_counts = {factor: 0 for factor in (1, 2, 4, 8, 16)}
     rhs_calls = 0
     fallback: set[int] = set()
+    selected_factors = np.ones(count, dtype=np.int64)
     bucket_history: list[BatchedBucketEvidence] = []
     for direction, spans, buckets in ((1, high, forward_buckets), (-1, low, backward_buckets)):
-        active = np.flatnonzero(spans > 1e-12 if direction > 0 else spans < -1e-12)
-        if not len(active):
+        pending = np.flatnonzero(spans > 1e-12 if direction > 0 else spans < -1e-12)
+        if not len(pending):
             continue
         for factor in (1, 2, 4, 8, 16):
+            active = pending[required_factors[pending] <= factor]
             if not len(active):
-                break
+                continue
             bucket, failed, calls, state_error, sensitivity_error = _integrate_bucket(
                 y0,
                 active,
@@ -398,8 +411,12 @@ def integrate_batched(
                         bucket.dense_rows[keep],
                     )
                 )
-            active = active[failed]
-        fallback.update(int(index) for index in active)
+                selected_factors[active[passed]] = np.maximum(
+                    selected_factors[active[passed]], factor
+                )
+            pending = np.setdiff1d(pending, active[passed], assume_unique=True)
+        fallback.update(int(index) for index in pending)
+        selected_factors[list(pending)] = 16
     return BatchedPropagation(
         count,
         parameter_count,
@@ -409,6 +426,7 @@ def integrate_batched(
         rhs_calls,
         refinement_counts,
         tuple(sorted(fallback)),
+        selected_factors,
         float(base_step_seconds),
         tuple(bucket_history),
     )
