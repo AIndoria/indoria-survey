@@ -242,12 +242,21 @@ def _fit_difference(
     result: dict[str, float | int | bool | str | None] = {
         "status_match": actual.status == reference.status,
         "convergence_match": actual.convergence == reference.convergence,
+        "failure_match": actual.failure == reference.failure,
         "rank_match": actual.rank == reference.rank,
         "covariance_presence_match": (actual.covariance is None) == (reference.covariance is None),
+        "jacobian_presence_match": (actual.jacobian is None) == (reference.jacobian is None),
+        "state_presence_match": (actual.state is None) == (reference.state is None),
+        "actual_state_present": actual.state is not None,
+        "reference_state_present": reference.state is not None,
+        "residual_presence_match": (actual.residual_whitened.size > 0)
+        == (reference.residual_whitened.size > 0),
         "actual_status": actual.status,
         "reference_status": reference.status,
         "actual_convergence": actual.convergence,
         "reference_convergence": reference.convergence,
+        "actual_failure": actual.failure,
+        "reference_failure": reference.failure,
     }
     if (
         actual.residual_whitened.shape == reference.residual_whitened.shape
@@ -1218,19 +1227,45 @@ def preflight(output: Path) -> dict:
                     }
                 )
                 stage1_rows.append(difference)
-                stage1_parity_passed &= bool(difference["status_match"])
-                stage1_convergence_parity_passed &= bool(difference["convergence_match"])
-                stage1_residual_complete &= difference["whitened_residual_l2"] is not None
-                stage1_direction_parity_passed &= (
-                    difference["state_direction_delta_arcsec"] is not None
-                    and difference["state_direction_delta_arcsec"] <= 0.01
-                    and difference["along_track_time_equivalent_seconds"] is not None
-                    and abs(difference["along_track_time_equivalent_seconds"]) <= 0.1
+                identical_failed_outcome = bool(
+                    difference["state_presence_match"] is True
+                    and difference["actual_state_present"] is False
+                    and difference["reference_state_present"] is False
+                    and difference["failure_match"] is True
+                    and difference["covariance_presence_match"] is True
+                    and difference["jacobian_presence_match"] is True
+                    and difference["residual_presence_match"] is True
+                    and difference["rank_match"] is True
+                    and difference["actual_failure"] is not None
+                    and difference["actual_status"] == difference["reference_status"]
+                    and difference["actual_status"] == "rejected"
                 )
-                stage1_output_parity_complete &= (
-                    bool(difference["rank_match"])
-                    and bool(difference["covariance_presence_match"])
-                    and difference["jacobian_relative_spectral_delta"] is not None
+                stage1_parity_passed &= bool(
+                    difference["status_match"] and difference["failure_match"]
+                )
+                stage1_convergence_parity_passed &= bool(difference["convergence_match"])
+                stage1_residual_complete &= bool(
+                    difference["whitened_residual_l2"] is not None or identical_failed_outcome
+                )
+                stage1_direction_parity_passed &= bool(
+                    identical_failed_outcome
+                    or (
+                        difference["state_direction_delta_arcsec"] is not None
+                        and difference["state_direction_delta_arcsec"] <= 0.01
+                        and difference["along_track_time_equivalent_seconds"] is not None
+                        and abs(difference["along_track_time_equivalent_seconds"]) <= 0.1
+                    )
+                )
+                stage1_output_parity_complete &= bool(
+                    (
+                        difference["rank_match"]
+                        and difference["covariance_presence_match"]
+                        and difference["jacobian_presence_match"]
+                        and difference["state_presence_match"]
+                        and difference["residual_presence_match"]
+                        and difference["jacobian_relative_spectral_delta"] is not None
+                    )
+                    or identical_failed_outcome
                 )
                 if difference["jacobian_relative_spectral_delta"] is not None:
                     stage1_jacobian_deltas.append(

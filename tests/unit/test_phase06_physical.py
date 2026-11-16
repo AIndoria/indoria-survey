@@ -768,6 +768,41 @@ def test_stage1_seed_round_trip_preserves_inclusive_range_and_rate_bounds(dynami
         assert parameters[5] == range_rate
 
 
+def test_stage1_batch_preserves_typed_seed_failure_without_losing_other_seed(dynamics):
+    _, _, planted_state, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    invalid_seed = seed_state(attributable, 0.01, -80.0, dynamics)
+    scalar_invalid = fit_stage1_seed(batch, invalid_seed, dynamics, relative_rank_cutoff=1e-6)
+
+    work = fit_stage1_batch(
+        batch,
+        attributable,
+        (invalid_seed, planted_state),
+        dynamics,
+        relative_rank_cutoff=1e-6,
+    )
+
+    invalid, valid = work.records
+    assert invalid.status == scalar_invalid.status == "rejected"
+    assert invalid.failure == scalar_invalid.failure
+    assert (
+        invalid.failure
+        == "initial_evaluation:SchemaError:predicted_direction_outside_observation_chart"
+    )
+    assert valid.status == "supported"
+    assert valid.rank == 6
+    assert work.fallback_cell_indices == (0,)
+
+
 def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
     t0, epochs, state, _ = _synthetic_batch(dynamics)
     result = validate_analytic_state_jacobian(state, epochs, dynamics)

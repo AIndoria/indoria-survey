@@ -66,7 +66,7 @@ def _predict_batch(
     assets: DynamicsAssets,
     observed: tuple[np.ndarray, ...],
     base_step_seconds: float = 21600.0,
-) -> tuple[np.ndarray, np.ndarray, int, int, int, tuple[int, ...]]:
+) -> tuple[np.ndarray, np.ndarray, int, int, int, tuple[int, ...], dict[int, str]]:
     """Return measured-frame residuals and q-Jacobians for an active batch."""
     count = len(states)
     parameter_count = 0 if sensitivities_scaled is None else int(sensitivities_scaled.shape[2])
@@ -208,50 +208,48 @@ def _predict_batch(
     scalar_rhs_calls = 0
     scalar_integrations = 0
     scalar_light_iterations = 0
+    fallback_failures: dict[int, str] = {}
     for index in fallback:
-        if parameter_count == 4:
-            parameters = _initial_parameters_for_state(states[index], batch, assets)
-            # The caller supplies the exact parameter vector below via a private
-            # temporary attribute on the batch evaluator's closure.
-            parameters = getattr(batch, "_phase06_fallback_parameters", {}).get(index, parameters)
-            scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
-            scalar = _evaluate_initial_parameters(
-                batch,
-                batch._phase06_attributable,
-                parameters,
-                float(batch._phase06_ranges[index]),
-                float(batch._phase06_rates[index]),
-                assets,
-                scalar_observed,
-            )
-            scalar_rhs_calls += int(scalar[4])
-            scalar_integrations += int(scalar[5])
-            scalar_light_iterations += int(scalar[6])
-            whitened[index] = scalar[0]
-            if parameter_count:
-                whitened_jacobian[index] = (
-                    scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
+        try:
+            if parameter_count == 4:
+                parameters = _initial_parameters_for_state(states[index], batch, assets)
+                # The caller supplies the exact parameter vector below via a private
+                # temporary attribute on the batch evaluator's closure.
+                parameters = getattr(batch, "_phase06_fallback_parameters", {}).get(
+                    index, parameters
                 )
-            raw_residual[index] = scalar[3]
-        else:
-            parameters = getattr(batch, "_phase06_fallback_parameters", {})[index]
-            scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
-            scalar = _evaluate_stage1_parameters(
-                batch,
-                batch._phase06_attributable,
-                parameters,
-                assets,
-                scalar_observed,
-            )
-            scalar_rhs_calls += int(scalar[4])
-            scalar_integrations += int(scalar[5])
-            scalar_light_iterations += int(scalar[6])
-            whitened[index] = scalar[0]
-            if parameter_count:
-                whitened_jacobian[index] = (
-                    scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
+                scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
+                scalar = _evaluate_initial_parameters(
+                    batch,
+                    batch._phase06_attributable,
+                    parameters,
+                    float(batch._phase06_ranges[index]),
+                    float(batch._phase06_rates[index]),
+                    assets,
+                    scalar_observed,
                 )
-            raw_residual[index] = scalar[3]
+            else:
+                parameters = getattr(batch, "_phase06_fallback_parameters", {})[index]
+                scalar_observed = (observed[4], observed[0], observed[1], observed[2], observed[3])
+                scalar = _evaluate_stage1_parameters(
+                    batch,
+                    batch._phase06_attributable,
+                    parameters,
+                    assets,
+                    scalar_observed,
+                )
+        except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError) as error:
+            fallback_failures[index] = f"initial_evaluation:{type(error).__name__}:{error}"
+            continue
+        scalar_rhs_calls += int(scalar[4])
+        scalar_integrations += int(scalar[5])
+        scalar_light_iterations += int(scalar[6])
+        whitened[index] = scalar[0]
+        if parameter_count:
+            whitened_jacobian[index] = (
+                scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
+            )
+        raw_residual[index] = scalar[3]
     return (
         whitened,
         whitened_jacobian,
@@ -259,6 +257,7 @@ def _predict_batch(
         sum(propagation.refinement_counts.values()) + scalar_integrations,
         light_iterations + scalar_light_iterations,
         fallback,
+        fallback_failures,
     )
 
 
@@ -337,10 +336,13 @@ def _fit_batched(
     counters = np.zeros((n, 4), dtype=np.float64)  # CPU, RHS, integrations, light time
     shared_operations: list[dict[str, float | int | str]] = []
     fallback_cells: set[int] = set()
+    initial_evaluation_failures: dict[int, str] = {}
+    first_evaluation = True
 
     def evaluate(
         indices: np.ndarray, q: np.ndarray, *, with_jacobian: bool
     ) -> tuple[np.ndarray, np.ndarray, list[PhysicalState]]:
+        nonlocal first_evaluation
         states: list[PhysicalState] = []
         jacobians: list[np.ndarray] = []
         actual_parameters: list[np.ndarray] = []
@@ -369,9 +371,20 @@ def _fit_batched(
         fit_batch._phase06_ranges = ranges[indices]
         fit_batch._phase06_rates = rates[indices]
         start = time.process_time()
-        residual, jacobian, rhs_calls, integrations, light, fallback = _predict_batch(
-            fit_batch, epochs, states, sens, assets, observed, base_step_seconds
-        )
+        (
+            residual,
+            jacobian,
+            rhs_calls,
+            integrations,
+            light,
+            fallback,
+            fallback_failures,
+        ) = _predict_batch(fit_batch, epochs, states, sens, assets, observed, base_step_seconds)
+        if first_evaluation:
+            initial_evaluation_failures.update(
+                {int(indices[local]): reason for local, reason in fallback_failures.items()}
+            )
+            first_evaluation = False
         cpu = time.process_time() - start
         fallback_cells.update(int(indices[index]) for index in fallback)
         shared_operations.append(
@@ -397,8 +410,6 @@ def _fit_batched(
             counters[indices, 1] += rhs_calls / len(indices)
             counters[indices, 2] += integrations / len(indices)
             counters[indices, 3] += light / len(indices)
-        if not np.isfinite(residual).all() or not np.isfinite(jacobian).all():
-            raise SchemaError("batched_fit_nonfinite_evaluation")
         return residual, jacobian, states
 
     q = np.zeros((n, p), dtype=np.float64)
@@ -409,9 +420,21 @@ def _fit_batched(
     converged = np.zeros(n, dtype=bool)
     convergence = np.full(n, "ordinary", dtype=object)
     current_r, current_j, current_states = evaluate(np.arange(n, dtype=int), q, with_jacobian=True)
-    objective = np.einsum("ni,ni->n", current_r, current_r)
-    gradient = np.einsum("nip,ni->np", current_j, current_r)
-    converged = np.linalg.norm(gradient, ord=np.inf, axis=1) <= 1e-6
+    initial_valid = np.isfinite(current_r).all(axis=1) & np.isfinite(current_j).all(axis=(1, 2))
+    failed = ~initial_valid
+    for index in np.flatnonzero(failed):
+        initial_evaluation_failures.setdefault(
+            int(index), "initial_evaluation:nonfinite_or_unprojectable_batch_result"
+        )
+    objective = np.full(n, math.inf, dtype=np.float64)
+    objective[initial_valid] = np.einsum(
+        "ni,ni->n", current_r[initial_valid], current_r[initial_valid]
+    )
+    gradient = np.zeros((n, p), dtype=np.float64)
+    gradient[initial_valid] = np.einsum(
+        "nip,ni->np", current_j[initial_valid], current_r[initial_valid]
+    )
+    converged = initial_valid & (np.linalg.norm(gradient, ord=np.inf, axis=1) <= 1e-6)
 
     while np.any(~(converged | failed) & (attempted < max_steps)):
         active = np.flatnonzero(~(converged | failed) & (attempted < max_steps))
@@ -532,7 +555,7 @@ def _fit_batched(
                     convergence[index] = "converged_numerical_floor"
                 else:
                     damping[index] = min(damping[index] * 10.0, 1e12)
-    failed = ~converged
+    failed |= ~converged
     # Final independent residual/Jacobian evaluation for every converged cell.
     final_indices = np.flatnonzero(converged)
     final_r = current_r.copy()
@@ -546,6 +569,28 @@ def _fit_batched(
     records: list[FitRecord] = []
     for index in range(n):
         if failed[index]:
+            initial_failure = initial_evaluation_failures.get(index)
+            if initial_failure is not None:
+                records.append(
+                    FitRecord(
+                        "rejected",
+                        None,
+                        q[index],
+                        np.empty(0),
+                        None,
+                        None,
+                        0,
+                        np.empty(0),
+                        0,
+                        0,
+                        round(counters[index, 1]),
+                        round(counters[index, 2]),
+                        round(counters[index, 3]),
+                        initial_failure,
+                        convergence[index],
+                    )
+                )
+                continue
             failure_name = "iteration_limit" if accepted[index] else "no_accepted_step"
             records.append(
                 FitRecord(
