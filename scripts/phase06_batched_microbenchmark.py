@@ -1358,14 +1358,14 @@ def preflight(output: Path) -> dict:
             attributable = build_attributable(scenarios[regime][1], assets)
             calibration_pair = stage1_rank_seed[regime]
             withheld_pair = config["scalar_parity"]["stage1_seed_pairs_per_regime"][0]
-            for pair, destination in (
-                (calibration_pair, stage1_calibration),
-                (withheld_pair, stage1_withheld),
+            for pair, destination, range_grid, rate_grid in (
+                (calibration_pair, stage1_calibration, ranges, rates),
+                (withheld_pair, stage1_withheld, fine_ranges_for_noise, fine_rates_for_noise),
             ):
                 seed = seed_state(
                     attributable,
-                    float(fine_ranges_for_noise[pair[0]]),
-                    float(fine_rates_for_noise[pair[1]]),
+                    float(range_grid[pair[0]]),
+                    float(rate_grid[pair[1]]),
                     assets,
                 )
                 vectors = _identical_stage1_residual_paths(full, seed, assets)
@@ -1379,6 +1379,9 @@ def preflight(output: Path) -> dict:
                         "regime": regime,
                         "range_index": pair[0],
                         "range_rate_index": pair[1],
+                        "range_grid_size": len(range_grid),
+                        "range_au": float(range_grid[pair[0]]),
+                        "range_rate_km_s": float(rate_grid[pair[1]]),
                         "paths": {key: value.tolist() for key, value in vectors.items()},
                         "maximum_pairwise_residual_l2": max(pairwise, default=0.0),
                         "objective_differences": [
