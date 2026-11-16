@@ -751,6 +751,23 @@ def test_stage1_jacobian_oracle_uses_one_sided_steps_near_closed_bounds(dynamics
     assert schemes[5] == "backward_one_sided_closed_bound"
 
 
+def test_stage1_seed_round_trip_preserves_inclusive_range_and_rate_bounds(dynamics):
+    _, _, _, batch = _synthetic_batch(dynamics)
+    attributable = build_attributable(batch, dynamics)
+
+    for range_au, range_rate in (
+        (0.01, -80.0),
+        (0.01, 80.0),
+        (50.0, -80.0),
+        (50.0, 80.0),
+    ):
+        parameters = _chart_seed_parameters(
+            seed_state(attributable, range_au, range_rate, dynamics), attributable, dynamics
+        )
+        assert parameters[4] == pytest.approx(math.log(range_au), abs=0.0)
+        assert parameters[5] == range_rate
+
+
 def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
     t0, epochs, state, _ = _synthetic_batch(dynamics)
     result = validate_analytic_state_jacobian(state, epochs, dynamics)

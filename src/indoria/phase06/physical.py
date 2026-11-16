@@ -842,7 +842,28 @@ def _chart_seed_parameters(
         - float(direction @ attributable.north_icrs) * float(direction_rate @ center)
     ) / denominator**2
     range_au = rho / AU_KM
-    if not (0.01 <= range_au <= 50.0 and -80.0 <= range_rate <= 80.0):
+    # Inverting a state created at an inclusive range/range-rate endpoint can
+    # miss that endpoint by a few floating-point ULPs. Snap only that
+    # round-trip noise back to the exact closed boundary; larger excursions
+    # remain an out-of-domain seed.
+    range_lower, range_upper = 0.01, 50.0
+    range_rate_lower, range_rate_upper = -80.0, 80.0
+    if range_au < range_lower and range_lower - range_au <= 64 * math.ulp(range_lower):
+        range_au = range_lower
+    elif range_au > range_upper and range_au - range_upper <= 64 * math.ulp(range_upper):
+        range_au = range_upper
+    if range_rate < range_rate_lower and range_rate_lower - range_rate <= 64 * math.ulp(
+        range_rate_lower
+    ):
+        range_rate = range_rate_lower
+    elif range_rate > range_rate_upper and range_rate - range_rate_upper <= 64 * math.ulp(
+        range_rate_upper
+    ):
+        range_rate = range_rate_upper
+    if not (
+        range_lower <= range_au <= range_upper
+        and range_rate_lower <= range_rate <= range_rate_upper
+    ):
         raise SchemaError("stage1_seed_outside_closed_range_bounds")
     return np.asarray([x, y, rate_east, rate_north, math.log(range_au), range_rate])
 
