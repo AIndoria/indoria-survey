@@ -1353,15 +1353,65 @@ def preflight(output: Path) -> dict:
         stage1_withheld = []
         fine_ranges_for_noise = np.geomspace(0.01, 50.0, 256)
         fine_rates_for_noise = np.linspace(-80.0, 80.0, 256)
-        for regime_index, regime in enumerate(regimes):
+        stage1_noise_excluded = []
+        stage1_withheld_pair_indices = (1, 2)
+        stage1_noise_progress_path = output / "preflight-stage-06a-stage1-residual-noise-bound.json"
+        _atomic_json(
+            stage1_noise_progress_path,
+            {
+                "schema_name": "phase06_batched_preflight_stage",
+                "schema_version": 1,
+                "stage": "6a",
+                "name": "stage1-identical-parameter-residual-noise",
+                "status": "running",
+                "selection_rule": (
+                    "one frozen Stage-I Jacobian-oracle seed per regime for calibration; "
+                    "the second and third existing Stage-I fixture seeds per regime for "
+                    "withheld checks; the first fixture seed is retained for failure/extreme "
+                    "parity and is not used as a residual vector if it leaves the chart"
+                ),
+                "calibration": [],
+                "withheld": [],
+                "excluded_from_residual_vector_calibration": [],
+            },
+        )
+        for regime in regimes:
             _, _original, full = scenarios[regime]
             attributable = build_attributable(scenarios[regime][1], assets)
             calibration_pair = stage1_rank_seed[regime]
-            withheld_pair = config["scalar_parity"]["stage1_seed_pairs_per_regime"][0]
-            for pair, destination, range_grid, rate_grid in (
-                (calibration_pair, stage1_calibration, ranges, rates),
-                (withheld_pair, stage1_withheld, fine_ranges_for_noise, fine_rates_for_noise),
-            ):
+            fixture_pairs = config["scalar_parity"]["stage1_seed_pairs_per_regime"]
+            first_extreme = fixture_pairs[0]
+            stage1_noise_excluded.append(
+                {
+                    "regime": regime,
+                    "fixture_pair_index": 0,
+                    "range_index": first_extreme[0],
+                    "range_rate_index": first_extreme[1],
+                    "range_grid_size": len(fine_ranges_for_noise),
+                    "range_au": float(fine_ranges_for_noise[first_extreme[0]]),
+                    "range_rate_km_s": float(fine_rates_for_noise[first_extreme[1]]),
+                    "disposition": "failure_extreme_parity_only",
+                    "reason": (
+                        "predeclared low-range, negative-extreme-rate fixture may leave the "
+                        "observation chart; it remains in full Stage-I failure/extreme parity"
+                    ),
+                }
+            )
+            selected_pairs = [
+                ("calibration", None, calibration_pair, ranges, rates),
+                *[
+                    (
+                        "withheld",
+                        index,
+                        fixture_pairs[index],
+                        fine_ranges_for_noise,
+                        fine_rates_for_noise,
+                    )
+                    for index in stage1_withheld_pair_indices
+                ],
+            ]
+            for role, fixture_index, pair, range_grid, rate_grid in selected_pairs:
+                destination = stage1_calibration if role == "calibration" else stage1_withheld
                 seed = seed_state(
                     attributable,
                     float(range_grid[pair[0]]),
@@ -1377,6 +1427,8 @@ def preflight(output: Path) -> dict:
                 destination.append(
                     {
                         "regime": regime,
+                        "role": role,
+                        "fixture_pair_index": fixture_index,
                         "range_index": pair[0],
                         "range_rate_index": pair[1],
                         "range_grid_size": len(range_grid),
@@ -1396,6 +1448,26 @@ def preflight(output: Path) -> dict:
                             for name_b, b in list(vectors.items())[i + 1 :]
                         ],
                     }
+                )
+                _atomic_json(
+                    stage1_noise_progress_path,
+                    {
+                        "schema_name": "phase06_batched_preflight_stage",
+                        "schema_version": 1,
+                        "stage": "6a",
+                        "name": "stage1-identical-parameter-residual-noise",
+                        "status": "running",
+                        "selection_rule": (
+                            "one frozen Stage-I Jacobian-oracle seed per regime for calibration; "
+                            "the second and third existing Stage-I fixture seeds per regime for "
+                            "withheld checks; the first fixture seed is retained for "
+                            "failure/extreme parity and is not used as a residual vector if it "
+                            "leaves the chart"
+                        ),
+                        "calibration": stage1_calibration,
+                        "withheld": stage1_withheld,
+                        "excluded_from_residual_vector_calibration": stage1_noise_excluded,
+                    },
                 )
         delta_r_stage1 = max(
             10.0 * max(row["maximum_pairwise_residual_l2"] for row in stage1_calibration),
@@ -1417,9 +1489,9 @@ def preflight(output: Path) -> dict:
             ),
             default=0.0,
         )
-        stage1_withheld_passed = all(
-            row["maximum_pairwise_residual_l2"] <= delta_r_stage1 for row in stage1_withheld
-        )
+        stage1_withheld_passed = len(stage1_withheld) == len(regimes) * len(
+            stage1_withheld_pair_indices
+        ) and all(row["maximum_pairwise_residual_l2"] <= delta_r_stage1 for row in stage1_withheld)
         stage1_withheld_objective_differences = [
             (
                 float(item["absolute_delta_chi2"]),
@@ -1433,16 +1505,24 @@ def preflight(output: Path) -> dict:
             for discrepancy, residual_norm in stage1_withheld_objective_differences
         )
         _atomic_json(
-            output / "preflight-stage-06a-stage1-residual-noise-bound.json",
+            stage1_noise_progress_path,
             {
                 "schema_name": "phase06_batched_preflight_stage",
                 "schema_version": 1,
                 "stage": "6a",
                 "name": "stage1-identical-parameter-residual-noise",
+                "status": "complete",
+                "selection_rule": (
+                    "one frozen Stage-I Jacobian-oracle seed per regime for calibration; "
+                    "the second and third existing Stage-I fixture seeds per regime for "
+                    "withheld checks; the first fixture seed is retained for failure/extreme "
+                    "parity and is not used as a residual vector if it leaves the chart"
+                ),
                 "delta_r_stage1": delta_r_stage1,
                 "m_chi_stage1": m_chi_stage1,
                 "calibration": stage1_calibration,
                 "withheld": stage1_withheld,
+                "excluded_from_residual_vector_calibration": stage1_noise_excluded,
                 "withheld_passed": stage1_withheld_passed,
                 "withheld_objective_differences": [
                     {"objective_delta": delta, "residual_norm": norm}
