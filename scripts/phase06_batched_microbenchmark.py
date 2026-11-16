@@ -509,6 +509,21 @@ def _write_preflight_failure(output: Path, identity: dict, error: BaseException)
     )
 
 
+def _checkpoint_preflight(output: Path, number: int, name: str, details: dict) -> None:
+    """Persist the last completed preflight stage independently of final status."""
+    _atomic_json(
+        output / f"preflight-stage-{number:02d}-{name}.json",
+        {
+            "schema_name": "phase06_batched_preflight_stage",
+            "schema_version": 1,
+            "stage": number,
+            "name": name,
+            "completed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "details": details,
+        },
+    )
+
+
 def preflight(output: Path) -> dict:
     """Complete and persist numerical preflight before any timed campaign."""
     _freeze_socket_api()
@@ -524,6 +539,7 @@ def preflight(output: Path) -> dict:
             "identity": identity,
         },
     )
+    _checkpoint_preflight(output, 1, "identity-assets-coefficients-start", {"identity": identity})
     try:
         _validate_frozen_configuration(config)
         if identity["asset_manifest_sha256"] != config["asset_manifest_sha256"]:
@@ -533,6 +549,10 @@ def preflight(output: Path) -> dict:
         coefficient_id = coefficient_identity()
         kernel_timing = _matched_kernel_timing_probe(config, scenarios, assets)
         regimes = tuple(config["synthetic_regimes"])
+        _checkpoint_preflight(output, 1, "identity-assets-coefficients", {
+            "identity": identity, "coefficient_identity": coefficient_id,
+            "asset_manifest_sha256": identity["asset_manifest_sha256"],
+        })
 
         # Packed/direct parity includes all force bodies, reception epochs and
         # deterministic segment-record boundaries from the pinned type-2 cache.
@@ -556,16 +576,46 @@ def preflight(output: Path) -> dict:
         testpo = validate_testpo(ROOT / "data/reference/phase06-dynamics/raw/testpo.440", assets)
         if max(packed_errors_m, default=0.0) > 1.0:
             raise RuntimeError("packed position/direct jplephem parity exceeded 1 m")
+        _checkpoint_preflight(output, 2, "packed-spk-parity", {
+            "maximum_position_error_m": max(packed_errors_m, default=0.0),
+            "epoch_count": len(packed_ordered), "testpo": testpo,
+        })
+
+        state_only_rows = []
+        for regime in regimes:
+            _t0, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            candidate_state = seed_state(attributable, 1.0, 0.0, assets)
+            tdb_epochs = tuple(assets.tdb_from_tai(epoch) for epoch in original.tai_epochs)
+            augmented = propagate(candidate_state, tdb_epochs, assets)
+            state_only = propagate(candidate_state, tdb_epochs, assets, with_sensitivity=False)
+            residual_delta = 0.0
+            for epoch in original.tai_epochs:
+                observer, _, _ = assets.observer_state(epoch)
+                a = predict_observation(augmented, epoch, observer, assets)
+                b = predict_observation(state_only, epoch, observer, assets)
+                residual_delta = max(residual_delta, float(np.linalg.norm(a.unit_icrs - b.unit_icrs)))
+            state_only_rows.append({"regime": regime, "maximum_direction_delta": residual_delta})
+        if max(row["maximum_direction_delta"] for row in state_only_rows) > 1e-12:
+            raise RuntimeError("state-only scalar residual parity failed")
+        _checkpoint_preflight(output, 3, "scalar-state-only-augmented-parity", {
+            "rows": state_only_rows, "maximum_direction_delta_limit": 1e-12,
+        })
 
         # Rank threshold comes from independently checked analytic Jacobians.
         rank_rows = []
         jacobian_floors = []
+        rank_selection = {
+            regimes[0]: ((64, 64),),
+            regimes[1]: ((0, 127),),
+            regimes[2]: ((0, 0), (127, 127)),
+        }
         for regime in regimes:
             _t0, original, full = scenarios[regime]
             attributable = build_attributable(original, assets)
             ranges = np.geomspace(0.01, 50.0, 128)
             rates = np.linspace(-80.0, 80.0, 128)
-            strata = ((0, 0), (64, 64), (127, 127))
+            strata = rank_selection[regime]
             for range_index, rate_index in strata:
                 seed = seed_state(
                     attributable,
@@ -596,6 +646,12 @@ def preflight(output: Path) -> dict:
         relative_rank_cutoff = 1000.0 * max(jacobian_floors)
         if not math.isfinite(relative_rank_cutoff) or relative_rank_cutoff <= 0.0:
             raise RuntimeError("Jacobian rank cutoff could not be frozen")
+        _checkpoint_preflight(output, 4, "jacobian-rank-oracle", {
+            "strata": rank_rows,
+            "relative_error_floor": max(jacobian_floors),
+            "relative_rank_cutoff": relative_rank_cutoff,
+            "rule": "1000x conservative measured relative Jacobian error floor",
+        })
 
         # Corrected scalar versus production batches on the predeclared
         # stratified subset. Indices 5, 10 and 17 are withheld per regime.
@@ -675,6 +731,14 @@ def preflight(output: Path) -> dict:
                         objective_differences_calibration.append(objective_pair)
                     else:
                         withheld_objective_differences.append(objective_pair)
+
+        _checkpoint_preflight(output, 5, "initial-scalar-batched-calibration", {
+            "pair_count": len(parity_rows),
+            "regimes": list(regimes),
+            "calibration_pair_indices": sorted(calibration_indices),
+            "withheld_pair_indices": sorted(withheld_indices),
+            "status_parity_so_far": all(bool(row["status_match"]) for row in parity_rows),
+        })
 
         # Tightened scalar cells, alternate batch composition, and a refined
         # two-times step subset are prospectively selected in the input file.
@@ -829,6 +893,14 @@ def preflight(output: Path) -> dict:
             ),
             1e-12,
         )
+        _checkpoint_preflight(output, 6, "residual-noise-bound", {
+            "delta_r": delta_r,
+            "maximum_calibration_pairwise_l2": maximum_pairwise_delta,
+            "floating_point_floor": floating_floor,
+            "m_chi": m_chi,
+            "hill_margin_bound_km": hill_margin_delta,
+            "energy_margin_bound_km2_s2": energy_margin_delta,
+        })
         withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
         withheld_margins_passed = (
             len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
@@ -840,6 +912,13 @@ def preflight(output: Path) -> dict:
                 for row in withheld_margin_rows
             )
         )
+        _checkpoint_preflight(output, 7, "withheld-parity-validation", {
+            "delta_r": delta_r, "m_chi": m_chi,
+            "withheld_residual_deltas": withheld_residual_deltas,
+            "withheld_residual_passed": withheld_ok,
+            "withheld_objective_passed": withheld_objective_ok,
+            "withheld_margin_passed": withheld_margins_passed,
+        })
         threshold_rows = (
             parity_rows + tightened_differences + refined_differences + alternate_shape_differences
         )
@@ -1055,6 +1134,12 @@ def preflight(output: Path) -> dict:
                 if difference["whitened_residual_l2"] is not None:
                     stage1_residual_deltas.append(float(difference["whitened_residual_l2"]))
 
+        _checkpoint_preflight(output, 8, "stage1-scalar-batched-parity", {
+            "rows": stage1_rows,
+            "status_parity": stage1_parity_passed,
+            "fallbacks": stage1_fallbacks,
+        })
+
         # Actual retarded-epoch dense direction parity on a measured batch.
         dense_case = None
         for regime in regimes:
@@ -1240,6 +1325,10 @@ def preflight(output: Path) -> dict:
             "benchmark_execution_started": False,
         }
         _atomic_json(output / "preflight.json", result)
+        _checkpoint_preflight(output, 10, "final-disposition", {
+            "status": result["status"], "issues": result["issues"],
+            "identity": identity,
+        })
         return result
     except BaseException as error:
         _write_preflight_failure(output, identity, error)

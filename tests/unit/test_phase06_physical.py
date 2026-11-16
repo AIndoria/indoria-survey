@@ -553,3 +553,16 @@ def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
         1000.0 * result["relative_spectral_error_floor"]
     )
     assert t0.scale == "tai"
+
+
+def test_scalar_state_only_observation_matches_augmented_path(dynamics):
+    _, epochs, state, _ = _synthetic_batch(dynamics)
+    tdb_epochs = tuple(dynamics.tdb_from_tai(epoch) for epoch in epochs)
+    augmented = propagate(state, tdb_epochs, dynamics)
+    state_only = propagate(state, tdb_epochs, dynamics, with_sensitivity=False)
+    for epoch in epochs:
+        observer, _, _ = dynamics.observer_state(epoch)
+        full_prediction = predict_observation(augmented, epoch, observer, dynamics)
+        state_prediction = predict_observation(state_only, epoch, observer, dynamics)
+        assert np.linalg.norm(full_prediction.unit_icrs - state_prediction.unit_icrs) < 1e-12
+        assert not np.any(state_prediction.jacobian_unit_wrt_initial_state)

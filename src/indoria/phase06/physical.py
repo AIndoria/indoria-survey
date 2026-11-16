@@ -69,6 +69,7 @@ class Propagation:
     backward: object | None
     rhs_calls: int
     integration_count: int
+    has_sensitivity: bool = True
 
     def sample(self, seconds_from_epoch: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if seconds_from_epoch == 0:
@@ -88,6 +89,8 @@ class Propagation:
         value = np.asarray(solution.sol(seconds_from_epoch), dtype=np.float64)
         position = value[:3] * AU_KM
         velocity = value[3:6] * 30.0
+        if not self.has_sensitivity:
+            return position, velocity, np.zeros((6, 6), dtype=np.float64)
         phi_scaled = value[6:].reshape(6, 6)
         scale = np.diag([1 / AU_KM] * 3 + [1 / 30.0] * 3)
         phi_physical = np.linalg.solve(scale, phi_scaled @ scale)
@@ -387,6 +390,7 @@ def _rhs_factory(
     *,
     perturbations: bool = True,
     fixed_sun_test_only: bool = False,
+    with_sensitivity: bool = True,
 ) -> tuple[Callable, dict[str, int]]:
     epoch = epoch.tdb
     jd1, jd2 = float(epoch.jd1), float(epoch.jd2)
@@ -421,6 +425,8 @@ def _rhs_factory(
         # Position scale belongs in the variational block below, where the
         # derivative is taken with respect to the scaled position coordinate.
         result[3:6] = acceleration / scale_vel
+        if not with_sensitivity:
+            return result
         a_scaled = np.zeros((6, 6), dtype=np.float64)
         a_scaled[:3, 3:] = np.eye(3) * (scale_vel / scale_pos)
         a_scaled[3:, :3] = tidal * scale_pos / scale_vel
@@ -453,6 +459,7 @@ def propagate(
     fixed_sun_test_only: bool = False,
     tolerance_factor: float = 1.0,
     max_step_seconds: float = 21600.0,
+    with_sensitivity: bool = True,
 ) -> Propagation:
     """DOP853 state+STM propagation with dense output in both directions."""
     if not epochs_tdb or any(
@@ -474,15 +481,13 @@ def propagate(
         state.epoch_tdb,
         perturbations=perturbations,
         fixed_sun_test_only=fixed_sun_test_only,
+        with_sensitivity=with_sensitivity,
     )
-    initial = np.concatenate(
-        [
-            state.position_barycentric_km / AU_KM,
-            state.velocity_barycentric_km_s / 30.0,
-            np.eye(6).ravel(),
-        ]
-    )
-    absolute = np.array([1e-3 / AU_KM] * 3 + [1e-8 / 30.0] * 3 + [1e-12] * 36)
+    initial_parts = [state.position_barycentric_km / AU_KM, state.velocity_barycentric_km_s / 30.0]
+    if with_sensitivity:
+        initial_parts.append(np.eye(6).ravel())
+    initial = np.concatenate(initial_parts)
+    absolute = np.array([1e-3 / AU_KM] * 3 + [1e-8 / 30.0] * 3 + ([1e-12] * 36 if with_sensitivity else []))
     rtol = 1e-11 / tolerance_factor
     atol = absolute / tolerance_factor
     kwargs = {
@@ -505,7 +510,7 @@ def propagate(
         integrations += 1
         if not backward.success:
             raise SchemaError(f"physical_propagation_failed:{backward.message}")
-    return Propagation(state, forward, backward, counters["rhs"], integrations)
+    return Propagation(state, forward, backward, counters["rhs"], integrations, with_sensitivity)
 
 
 def _gnomonic_residual_and_jacobian(
@@ -563,6 +568,10 @@ def predict_observation(
         emission = updated
     else:
         raise SchemaError("light_time_failed_to_converge")
+    if not getattr(propagation, "has_sensitivity", True):
+        ra = math.atan2(direction[1], direction[0]) % (2.0 * math.pi)
+        dec = math.asin(float(np.clip(direction[2], -1.0, 1.0)))
+        return ObservationPrediction(direction, ra, dec, np.zeros((3, 6)), emission, iterations)
     denominator = C_KM_S + float(direction @ vel)
     if denominator <= 0 or not math.isfinite(denominator):
         raise SchemaError("light_time_jacobian_denominator_invalid")
@@ -624,6 +633,8 @@ def _evaluate_initial_parameters(
     assets: DynamicsAssets,
     obs: tuple[np.ndarray, ...],
     propagation_options: dict[str, float] | None = None,
+    *,
+    state_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, PhysicalState, np.ndarray, int, int, int]:
     state, state_jac = chart_state_and_jacobian(
         attributable, parameters, range_au, range_rate_km_s, assets
@@ -633,6 +644,7 @@ def _evaluate_initial_parameters(
         state,
         tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
         assets,
+        with_sensitivity=not state_only,
         **(propagation_options or {}),
     )
     raw_residual = np.zeros(2 * len(epochs_tai), dtype=np.float64)
@@ -866,6 +878,8 @@ def _evaluate_stage1_parameters(
     assets: DynamicsAssets,
     obs: tuple[np.ndarray, ...],
     propagation_options: dict[str, float] | None = None,
+    *,
+    state_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, PhysicalState, np.ndarray, int, int, int]:
     state, initial_jacobian, epoch_derivative = _state_from_stage1_parameters(
         attributable, parameters, assets
@@ -876,6 +890,7 @@ def _evaluate_stage1_parameters(
         state,
         tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
         assets,
+        with_sensitivity=not state_only,
         **(propagation_options or {}),
     )
     raw_residual = np.zeros(2 * len(epochs_tai), dtype=np.float64)
@@ -1283,6 +1298,7 @@ def validate_analytic_state_jacobian(
                     perturbed,
                     tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai),
                     assets,
+                    with_sensitivity=False,
                     **options,
                 )
                 dirs = []
@@ -1384,10 +1400,10 @@ def validate_stage1_refit_jacobian(
             delta = np.zeros(6)
             delta[column] = step * scales[column]
             plus = _evaluate_stage1_parameters(
-                batch, attributable, parameters + delta, assets, obs, options
+                batch, attributable, parameters + delta, assets, obs, options, state_only=True
             )[0]
             minus = _evaluate_stage1_parameters(
-                batch, attributable, parameters - delta, assets, obs, options
+                batch, attributable, parameters - delta, assets, obs, options, state_only=True
             )[0]
             numeric[:, column] = (plus - minus) / (2.0 * step)
         error = float(
@@ -1497,25 +1513,91 @@ def propagate_sigma_point_envelope(
     rhs_calls = central_propagation.rhs_calls
     integrations = central_propagation.integration_count
     light_iterations = sum(item.light_time_iterations for item in central_predictions)
-    for offset in offsets_array[1:]:
-        sigma_state = PhysicalState(
-            state.position_barycentric_km + offset[:3],
-            state.velocity_barycentric_km_s + offset[3:],
-            state.epoch_tdb,
+    # The twelve nonlinear sigma trajectories need positions only. Integrate
+    # them together with the production fixed-step DOP853 kernel; keep the
+    # central mode on the scalar sensitivity path above for linear covariance.
+    from indoria.phase06.batched import integrate_batched
+
+    sigma_positions = state.position_barycentric_km[None, :] + offsets_array[1:, :3]
+    sigma_velocities = state.velocity_barycentric_km_s[None, :] + offsets_array[1:, 3:]
+    sigma_epochs = tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai)
+    reception_offsets = np.asarray(
+        [(epoch - state.epoch_tdb).to_value(u.s) for epoch in sigma_epochs], dtype=np.float64
+    )
+    maximum_range = max(
+        float(np.linalg.norm(position - assets.observer_state(epochs_tai[0])[0]))
+        for position in sigma_positions
+    )
+    light_guard = maximum_range / C_KM_S + 120.0
+    lower = np.full(12, float(reception_offsets.min() - light_guard))
+    upper = np.full(12, float(reception_offsets.max() + 1.0))
+    origins = np.full(12, float(state.epoch_tdb.jd1))
+    origin_fractions = np.full(12, float(state.epoch_tdb.jd2))
+    batched_sigma = integrate_batched(
+        sigma_positions,
+        sigma_velocities,
+        origins,
+        origin_fractions,
+        None,
+        lower,
+        upper,
+        assets,
+    )
+    rhs_calls += batched_sigma.rhs_calls
+    integrations += sum(
+        len(bucket.indices)
+        for bucket in (*batched_sigma.forward, *batched_sigma.backward)
+    )
+    # Cells which fail the bounded fixed-step schedule use the scalar adaptive
+    # state-only reference, preserving every sigma point.
+    fallback_set = set(batched_sigma.fallback_indices)
+    fallback_props = {}
+    for sigma_index in sorted(fallback_set):
+        fallback_state = PhysicalState(
+            sigma_positions[sigma_index], sigma_velocities[sigma_index], state.epoch_tdb
         )
-        sigma_propagation = propagate(
-            sigma_state,
-            tuple(assets.tdb_from_tai(epoch) for epoch in epochs_tai),
-            assets,
+        fallback_props[sigma_index] = propagate(
+            fallback_state, sigma_epochs, assets, with_sensitivity=False
         )
-        rhs_calls += sigma_propagation.rhs_calls
-        integrations += sigma_propagation.integration_count
-        current = []
-        for epoch, observer in zip(epochs_tai, observer_positions, strict=True):
-            prediction = predict_observation(sigma_propagation, epoch, observer, assets)
-            current.append(prediction.unit_icrs)
-            light_iterations += prediction.light_time_iterations
-        predictions.append(current)
+        rhs_calls += fallback_props[sigma_index].rhs_calls
+        integrations += fallback_props[sigma_index].integration_count
+    for epoch_index, (epoch, observer) in enumerate(zip(epochs_tai, observer_positions, strict=True)):
+        reception = reception_offsets[epoch_index]
+        emissions = np.full(12, reception)
+        for iteration in range(1, 13):
+            positions = np.empty((12, 3), dtype=np.float64)
+            for sigma_index in range(12):
+                if sigma_index in fallback_set:
+                    positions[sigma_index] = fallback_props[sigma_index].sample(
+                        float(emissions[sigma_index])
+                    )[0]
+                else:
+                    positions[sigma_index] = batched_sigma.sample(
+                        np.where(np.arange(12) == sigma_index, emissions[sigma_index], 0.0)
+                    )[0][sigma_index]
+            relative = positions - observer[None, :]
+            distances = np.linalg.norm(relative, axis=1)
+            updated = reception - distances / C_KM_S
+            done = np.abs(updated - emissions) <= 1e-6
+            light_iterations += iteration
+            emissions = updated
+            if done.all():
+                break
+        else:
+            raise SchemaError("sigma_light_time_failed_to_converge")
+        final_positions = np.empty((12, 3), dtype=np.float64)
+        for sigma_index in range(12):
+            if sigma_index in fallback_set:
+                final_positions[sigma_index] = fallback_props[sigma_index].sample(
+                    float(emissions[sigma_index])
+                )[0]
+            else:
+                sample_times = np.zeros(12, dtype=np.float64)
+                sample_times[sigma_index] = emissions[sigma_index]
+                final_positions[sigma_index] = batched_sigma.sample(sample_times)[0][sigma_index]
+        directions = final_positions - observer[None, :]
+        directions /= np.linalg.norm(directions, axis=1)[:, None]
+        predictions.append([item for item in directions])
 
     samples: list[PredictionEnvelopeSample] = []
     any_outside = False
