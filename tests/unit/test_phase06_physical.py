@@ -730,6 +730,27 @@ def test_synthetic_initial_and_stage1_physical_refits_share_production_path(dyna
     assert jacobian_check["relative_spectral_error_floor"] < 1e-5
 
 
+def test_stage1_jacobian_oracle_uses_one_sided_steps_near_closed_bounds(dynamics):
+    _, _, _, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    seed = seed_state(attributable, 0.0100001, 79.999, dynamics)
+
+    result = validate_stage1_refit_jacobian(batch, seed, dynamics, scaled_steps=(1e-2,))
+
+    schemes = result["sweep"][0]["difference_schemes"]
+    assert schemes[4] == "forward_one_sided_closed_bound"
+    assert schemes[5] == "backward_one_sided_closed_bound"
+
+
 def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
     t0, epochs, state, _ = _synthetic_batch(dynamics)
     result = validate_analytic_state_jacobian(state, epochs, dynamics)

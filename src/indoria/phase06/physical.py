@@ -1408,24 +1408,86 @@ def validate_stage1_refit_jacobian(
         np.linalg.norm(analytic - ordinary_jacobian, ord=2)
         / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
     )
+    lower_bounds = np.full(6, -math.inf, dtype=np.float64)
+    upper_bounds = np.full(6, math.inf, dtype=np.float64)
+    lower_bounds[4] = math.log(0.01)
+    upper_bounds[4] = math.log(50.0)
+    lower_bounds[5] = -80.0
+    upper_bounds[5] = 80.0
     sweep: list[dict[str, object]] = []
     for step in scaled_steps:
         numeric = np.empty_like(analytic)
+        difference_schemes: list[str] = []
         for column in range(6):
             delta = np.zeros(6)
             delta[column] = step * scales[column]
-            plus = _evaluate_stage1_parameters(
-                batch, attributable, parameters + delta, assets, obs, options, state_only=True
-            )[0]
-            minus = _evaluate_stage1_parameters(
-                batch, attributable, parameters - delta, assets, obs, options, state_only=True
-            )[0]
-            numeric[:, column] = (plus - minus) / (2.0 * step)
+            plus_parameters = parameters + delta
+            minus_parameters = parameters - delta
+            plus_valid = bool(
+                np.all(plus_parameters >= lower_bounds) and np.all(plus_parameters <= upper_bounds)
+            )
+            minus_valid = bool(
+                np.all(minus_parameters >= lower_bounds)
+                and np.all(minus_parameters <= upper_bounds)
+            )
+            if plus_valid and minus_valid:
+                plus = _evaluate_stage1_parameters(
+                    batch,
+                    attributable,
+                    plus_parameters,
+                    assets,
+                    obs,
+                    options,
+                    state_only=True,
+                )[0]
+                minus = _evaluate_stage1_parameters(
+                    batch,
+                    attributable,
+                    minus_parameters,
+                    assets,
+                    obs,
+                    options,
+                    state_only=True,
+                )[0]
+                numeric[:, column] = (plus - minus) / (2.0 * step)
+                difference_schemes.append("centered")
+            elif plus_valid:
+                plus = _evaluate_stage1_parameters(
+                    batch,
+                    attributable,
+                    plus_parameters,
+                    assets,
+                    obs,
+                    options,
+                    state_only=True,
+                )[0]
+                numeric[:, column] = (plus - baseline[0]) / step
+                difference_schemes.append("forward_one_sided_closed_bound")
+            elif minus_valid:
+                minus = _evaluate_stage1_parameters(
+                    batch,
+                    attributable,
+                    minus_parameters,
+                    assets,
+                    obs,
+                    options,
+                    state_only=True,
+                )[0]
+                numeric[:, column] = (baseline[0] - minus) / step
+                difference_schemes.append("backward_one_sided_closed_bound")
+            else:
+                raise SchemaError("stage1_jacobian_oracle_step_outside_closed_bounds")
         error = float(
             np.linalg.norm(analytic - numeric, ord=2)
             / max(np.linalg.norm(analytic, ord=2), np.finfo(float).tiny)
         )
-        sweep.append({"scaled_step": step, "relative_spectral_error": error})
+        sweep.append(
+            {
+                "scaled_step": step,
+                "relative_spectral_error": error,
+                "difference_schemes": difference_schemes,
+            }
+        )
     errors = [float(row["relative_spectral_error"]) for row in sweep]
     best_index = int(np.argmin(errors))
     adjacent = [
