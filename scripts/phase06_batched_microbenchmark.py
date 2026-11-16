@@ -928,7 +928,25 @@ def preflight(output: Path) -> dict:
             )
             stage1_check = validate_stage1_refit_jacobian(full, stage1_seed, assets)
             if stage1_check.get("status") != "measured":
-                raise RuntimeError("Stage-I Jacobian oracle unresolved; no deltaJ_j may be frozen")
+                _checkpoint_preflight(
+                    output,
+                    4,
+                    "jacobian-rank-oracle-unresolved",
+                    {
+                        "strata": rank_rows,
+                        "stage1_parameter_oracle": {
+                            "regime": regime,
+                            "range_index": stage1_range_index,
+                            "range_rate_index": stage1_rate_index,
+                            "result": stage1_check,
+                        },
+                        "reason": "Stage-I parameter finite-difference plateau/order unresolved",
+                        "no_rank_floor_or_deltaJ_j_frozen": True,
+                    },
+                )
+                raise RuntimeError(
+                    f"Stage-I Jacobian oracle unresolved for {regime}; no rank floor or deltaJ_j"
+                )
             stage1_delta_j_rows.append(
                 {
                     "regime": regime,
@@ -947,6 +965,33 @@ def preflight(output: Path) -> dict:
                 state_check = validate_analytic_state_jacobian(
                     seed, tuple(original.tai_epochs), assets
                 )
+                if state_check.get("status") != "measured":
+                    rank_rows.append(
+                        {
+                            "regime": regime,
+                            "stratum": stratum,
+                            "range_index": range_index,
+                            "range_rate_index": rate_index,
+                            "state_transition": state_check,
+                            "stage1_parameter": stage1_check,
+                            "status": "oracle_unresolved",
+                            "relative_error_floor": None,
+                        }
+                    )
+                    _checkpoint_preflight(
+                        output,
+                        4,
+                        "jacobian-rank-oracle-unresolved",
+                        {
+                            "strata": rank_rows,
+                            "stage1_deltaJ_j_absolute_l2": stage1_delta_j_rows,
+                            "reason": "state-transition finite-difference plateau/order unresolved",
+                            "no_rank_floor_frozen": True,
+                        },
+                    )
+                    raise RuntimeError(
+                        f"state Jacobian oracle unresolved for {regime}/{stratum}; no rank floor"
+                    )
                 floor = max(
                     float(state_check["relative_spectral_error_floor"]),
                     float(stage1_check["relative_spectral_error_floor"]),

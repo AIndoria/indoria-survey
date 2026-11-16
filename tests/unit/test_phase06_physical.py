@@ -984,8 +984,11 @@ def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
     t0, epochs, state, _ = _synthetic_batch(dynamics)
     result = validate_analytic_state_jacobian(state, epochs, dynamics)
     assert result["status"] in {"measured", "oracle_unresolved"}
+    assert min(row["relative_spectral_error"] for row in result["sweep"]) < 1e-5
     if result["status"] == "measured":
         assert result["relative_spectral_error_floor"] > 0.0
+        assert result["expected_fourth_order_observed"]
+        assert result["expected_second_order_observed"]
         assert result["rank_cutoff_minimum"] == pytest.approx(
             1000.0 * result["relative_spectral_error_floor"]
         )

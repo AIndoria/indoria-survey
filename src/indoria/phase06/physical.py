@@ -1516,7 +1516,7 @@ def validate_analytic_state_jacobian(
     reception_epochs_tai: tuple[Time, ...],
     assets: DynamicsAssets,
     *,
-    steps_km: tuple[float, ...] = (0.1, 1.0, 10.0, 100.0, 1000.0),
+    steps_km: tuple[float, ...] = (1e2, 1e3, 1e4, 1e5, 1e6, 1e7),
     tolerance_factor: float = 10.0,
     max_step_seconds: float = 10_800.0,
 ) -> dict[str, object]:
@@ -1560,7 +1560,7 @@ def validate_analytic_state_jacobian(
                 [state.position_barycentric_km, state.velocity_barycentric_km_s]
             )
             minus_state = plus_state.copy()
-            h = step if j < 3 else step / 1000.0
+            h = step if j < 3 else step / 1e7
             plus_state[j] += h
             minus_state[j] -= h
             values = []
@@ -1600,8 +1600,8 @@ def validate_analytic_state_jacobian(
                     observer, _, _ = assets.observer_state(tai)
                     dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
                 values2.append(np.concatenate(dirs))
-            columns.append((values2[1] - 8 * values[0] + 8 * values[1] - values2[0]) / (12 * h))
-            second_order_columns.append((values[1] - values[0]) / (2.0 * h))
+            columns.append((values2[1] - 8 * values[1] + 8 * values[0] - values2[0]) / (12 * h))
+            second_order_columns.append((values[0] - values[1]) / (2.0 * h))
         numeric = np.column_stack(columns)
         second_order_numeric = np.column_stack(second_order_columns)
         denominator = max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
@@ -1612,11 +1612,13 @@ def validate_analytic_state_jacobian(
         sweep.append(
             {
                 "position_step_km": float(step),
+                "velocity_step_km_s": float(step / 1e7),
                 "relative_spectral_error": error,
                 "second_order_relative_spectral_error": second_order_error,
             }
         )
-    ordered = sorted(sweep, key=lambda row: float(row["position_step_km"]))
+    sweep.sort(key=lambda row: float(row["position_step_km"]))
+    ordered = sweep
 
     def order_slopes(key: str, step_key: str) -> list[float]:
         result = []
@@ -1638,11 +1640,11 @@ def validate_analytic_state_jacobian(
         ordered[index]["fourth_order_truncation_slope_to_next"] = slope
     for index, slope in enumerate(second_order_slopes):
         ordered[index]["second_order_truncation_slope_to_next"] = slope
-        if error < best_error:
-            best_error, best_step = error, step
-    best_index = next(
-        index for index, row in enumerate(sweep) if row["relative_spectral_error"] == best_error
+    best_index = min(
+        range(len(ordered)), key=lambda index: float(ordered[index]["relative_spectral_error"])
     )
+    best_error = float(ordered[best_index]["relative_spectral_error"])
+    best_step = float(ordered[best_index]["position_step_km"])
     if best_index in (0, len(sweep) - 1) or not (
         sweep[best_index - 1]["relative_spectral_error"] > best_error
         and sweep[best_index + 1]["relative_spectral_error"] > best_error
@@ -1656,6 +1658,18 @@ def validate_analytic_state_jacobian(
             "expected_second_order_observed": expected_second_order,
             "ordinary_to_tight_integration_delta": integration_delta,
         }
+    if not (expected_fourth_order and expected_second_order):
+        return {
+            "status": "oracle_unresolved",
+            "sweep": sweep,
+            "fourth_order_truncation_slopes": fourth_order_slopes,
+            "second_order_truncation_slopes": second_order_slopes,
+            "expected_fourth_order_observed": expected_fourth_order,
+            "expected_second_order_observed": expected_second_order,
+            "best_position_step_km": best_step,
+            "interior_minimum_index": best_index,
+            "ordinary_to_tight_integration_delta": integration_delta,
+        }
     adjacent = [
         float(sweep[index]["relative_spectral_error"])
         for index in (best_index - 1, best_index + 1)
@@ -1666,9 +1680,7 @@ def validate_analytic_state_jacobian(
     )
     conservative_floor = best_error + finite_difference_margin + integration_delta
     return {
-        "status": (
-            "measured" if expected_fourth_order and expected_second_order else "oracle_unresolved"
-        ),
+        "status": "measured",
         "relative_spectral_error_floor": conservative_floor,
         "minimum_fd_discrepancy": best_error,
         "finite_difference_step_margin": finite_difference_margin,
