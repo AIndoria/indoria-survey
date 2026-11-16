@@ -1708,8 +1708,7 @@ def preflight(output: Path) -> dict:
             for ri, rri in initial_pairs:
                 record = scalar_initial_records[(regime, int(ri), int(rri))]
                 if (
-                    record.status in {"supported", "excluded"}
-                    and record.convergence in {"ordinary", "converged_numerical_floor"}
+                    record.status == "supported"
                     and record.state is not None
                     and record.residual_whitened.size > 0
                     and record.jacobian is not None
@@ -1737,15 +1736,10 @@ def preflight(output: Path) -> dict:
             "schema_name": "phase06_stage1_complete_fit_parity_seed_selection",
             "schema_version": 1,
             "input_fixture_sha256": config_sha,
-            "source": (
-                "retained corrected initial scalar parity fits only; completed optimizer records "
-                "may have supported or physically excluded initial disposition; no latent truth"
-            ),
+            "source": "retained corrected initial scalar parity fits only; no latent truth",
             "selection_rule": (
-                "first three predeclared initial parity cells per regime with a completed initial "
-                "optimizer, supported or physically excluded disposition, finite state/residual/"
-                "Jacobian and full covariance, frozen before Stage-I fitting; this selects only "
-                "numerical parity inputs and does not make an excluded state scientifically valid"
+                "first three predeclared initial parity cells per regime with supported status, "
+                "finite state/residual/Jacobian and full covariance, frozen before Stage-I fitting"
             ),
             "required_per_regime": 3,
             "rows": complete_selection_rows,
@@ -2148,6 +2142,12 @@ def preflight(output: Path) -> dict:
         stage_checkpoints = []
         for path in sorted(output.glob("preflight-stage-*.json")):
             checkpoint = json.loads(path.read_text())
+            if (
+                checkpoint.get("schema_name") != "phase06_batched_preflight_stage"
+                or "stage_wall_seconds" not in checkpoint
+                or "stage_process_cpu_seconds" not in checkpoint
+            ):
+                continue
             stage_checkpoints.append(
                 {
                     "path": path.name,
