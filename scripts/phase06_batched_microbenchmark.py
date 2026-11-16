@@ -1532,14 +1532,52 @@ def preflight(output: Path) -> dict:
             },
         )
         withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
-        withheld_margins_passed = len(withheld_margin_rows) == len(regimes) * len(
-            withheld_indices
-        ) and all(
-            row["earth_hill_margin_absolute_delta_km"] is not None
-            and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
-            and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
-            and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
-            for row in withheld_margin_rows
+        withheld_margin_applicable = []
+        withheld_margin_common_failures = []
+        withheld_margin_invalid = []
+        for row in withheld_margin_rows:
+            if row["actual_state_present"] and row["reference_state_present"]:
+                withheld_margin_applicable.append(row)
+            elif (
+                not row["actual_state_present"]
+                and not row["reference_state_present"]
+                and row["status_match"]
+                and row["failure_match"]
+                and row["actual_failure"] is not None
+            ):
+                withheld_margin_common_failures.append(
+                    {
+                        "regime": row["regime"],
+                        "range_index": row["range_index"],
+                        "range_rate_index": row["range_rate_index"],
+                        "status": row["actual_status"],
+                        "failure": row["actual_failure"],
+                        "margin_status": "not_applicable_no_state",
+                    }
+                )
+            else:
+                withheld_margin_invalid.append(
+                    {
+                        "regime": row["regime"],
+                        "range_index": row["range_index"],
+                        "range_rate_index": row["range_rate_index"],
+                        "status_match": row["status_match"],
+                        "failure_match": row["failure_match"],
+                        "actual_state_present": row["actual_state_present"],
+                        "reference_state_present": row["reference_state_present"],
+                    }
+                )
+        withheld_margins_passed = (
+            len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
+            and bool(withheld_margin_applicable)
+            and not withheld_margin_invalid
+            and all(
+                row["earth_hill_margin_absolute_delta_km"] is not None
+                and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
+                and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
+                and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+                for row in withheld_margin_applicable
+            )
         )
         _checkpoint_preflight(
             output,
@@ -1556,6 +1594,10 @@ def preflight(output: Path) -> dict:
                 "stage1_withheld_residual_passed": stage1_withheld_passed,
                 "stage1_withheld_objective_passed": stage1_withheld_objective_passed,
                 "withheld_margin_passed": withheld_margins_passed,
+                "withheld_margin_applicable_count": len(withheld_margin_applicable),
+                "withheld_margin_common_failure_count": len(withheld_margin_common_failures),
+                "withheld_margin_common_failures": withheld_margin_common_failures,
+                "withheld_margin_invalid_applicability": withheld_margin_invalid,
             },
         )
         threshold_rows = (
