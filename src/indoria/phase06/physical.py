@@ -18,7 +18,7 @@ import numpy as np
 from astropy.time import Time, TimeDelta
 from scipy.integrate import solve_ivp
 
-from indoria.phase06.contracts import SchemaError
+from indoria.phase06.contracts import IsolationError, SchemaError
 from indoria.phase06.ephemeris import AU_KM, C_KM_S, SECONDS_PER_DAY, DynamicsAssets
 
 ARCSEC_RAD = math.pi / (180.0 * 3600.0)
@@ -1516,189 +1516,300 @@ def validate_analytic_state_jacobian(
     reception_epochs_tai: tuple[Time, ...],
     assets: DynamicsAssets,
     *,
-    steps_km: tuple[float, ...] = (1e2, 1e3, 1e4, 1e5, 1e6, 1e7),
+    position_steps_km: tuple[float, ...] = (
+        1e2,
+        3e2,
+        1e3,
+        3e3,
+        1e4,
+        3e4,
+        1e5,
+        3e5,
+        1e6,
+        3e6,
+        1e7,
+        3e7,
+        1e8,
+        3e8,
+    ),
+    velocity_steps_km_s: tuple[float, ...] = (
+        1e-5,
+        3e-5,
+        1e-4,
+        3e-4,
+        1e-3,
+        3e-3,
+        1e-2,
+        3e-2,
+        1e-1,
+        3e-1,
+        1.0,
+        3.0,
+        10.0,
+        30.0,
+        100.0,
+        300.0,
+        1e3,
+        3e3,
+    ),
     tolerance_factor: float = 10.0,
     max_step_seconds: float = 10_800.0,
 ) -> dict[str, object]:
-    """Finite-difference parity oracle for the STM/light-time Jacobian only."""
-    options = {
-        "tolerance_factor": tolerance_factor,
-        "max_step_seconds": max_step_seconds,
-    }
+    """Validate Cartesian STM columns with independent physical step families.
+
+    Stencil states are validation probes of the smooth observation map. They
+    deliberately do not pass the production orbit admissibility gates.
+    """
+    options = {"tolerance_factor": tolerance_factor, "max_step_seconds": max_step_seconds}
     tdb_epochs = tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai)
 
-    def analytic_for(propagation_options: dict[str, float]) -> np.ndarray:
-        prop = propagate(state, tdb_epochs, assets, **propagation_options)
-        rows = []
-        for tai in reception_epochs_tai:
-            observer, _, _ = assets.observer_state(tai)
-            rows.append(
-                predict_observation(prop, tai, observer, assets).jacobian_unit_wrt_initial_state
-            )
-        return np.stack(rows).reshape(-1, 6)
+    def analytic_for(opts: dict[str, float]) -> np.ndarray:
+        prop = propagate(state, tdb_epochs, assets, **opts)
+        return np.stack(
+            [
+                predict_observation(
+                    prop, tai, assets.observer_state(tai)[0], assets
+                ).jacobian_unit_wrt_initial_state
+                for tai in reception_epochs_tai
+            ]
+        ).reshape(-1, 6)
 
-    base_prop = propagate(state, tdb_epochs, assets, **options)
-    analytical = []
-    for tai in reception_epochs_tai:
-        observer, _, _ = assets.observer_state(tai)
-        pred = predict_observation(base_prop, tai, observer, assets)
-        analytical.append(pred.jacobian_unit_wrt_initial_state)
-    analytic_matrix = np.stack(analytical).reshape(-1, 6)
-    ordinary_matrix = analytic_for({})
+    analytic = analytic_for(options)
+    ordinary = analytic_for({})
     integration_delta = float(
-        np.linalg.norm(analytic_matrix - ordinary_matrix, ord=2)
-        / max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
+        np.linalg.norm(analytic - ordinary, ord=2)
+        / max(float(np.linalg.norm(analytic, ord=2)), np.finfo(float).tiny)
     )
-    best_error = math.inf
-    best_step = math.nan
-    sweep: list[dict[str, float]] = []
-    for step in steps_km:
-        columns = []
-        second_order_columns = []
-        for j in range(6):
-            plus_state = np.concatenate(
-                [state.position_barycentric_km, state.velocity_barycentric_km_s]
-            )
-            minus_state = plus_state.copy()
-            h = step if j < 3 else step / 1e7
-            plus_state[j] += h
-            minus_state[j] -= h
+    base = np.concatenate((state.position_barycentric_km, state.velocity_barycentric_km_s))
+    base_prop = propagate(state, tdb_epochs, assets, with_sensitivity=False, **options)
+    base_dirs = [
+        predict_observation(base_prop, tai, assets.observer_state(tai)[0], assets).unit_icrs
+        for tai in reception_epochs_tai
+    ]
+
+    def evaluate(column: int, offset: float) -> tuple[np.ndarray | None, str | None]:
+        trial = base.copy()
+        trial[column] += offset
+        perturbed = PhysicalState(trial[:3], trial[3:], state.epoch_tdb)
+        try:
+            prop = propagate(perturbed, tdb_epochs, assets, with_sensitivity=False, **options)
             values = []
-            for vector in (plus_state, minus_state):
-                perturbed = PhysicalState(vector[:3], vector[3:], state.epoch_tdb)
-                prop = propagate(
-                    perturbed,
-                    tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai),
-                    assets,
-                    with_sensitivity=False,
-                    **options,
-                )
-                dirs = []
-                for tai in reception_epochs_tai:
-                    observer, _, _ = assets.observer_state(tai)
-                    dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
-                values.append(np.concatenate(dirs))
-            # Fourth-order centered stencil; all state coordinates are
-            # unconstrained in this Cartesian oracle.
-            plus2_state = plus_state.copy()
-            minus2_state = minus_state.copy()
-            plus2_state[j] += h
-            minus2_state[j] -= h
-            vectors2 = (plus2_state, minus2_state)
-            values2 = []
-            for vector in vectors2:
-                perturbed = PhysicalState(vector[:3], vector[3:], state.epoch_tdb)
-                prop = propagate(
-                    perturbed,
-                    tuple(assets.tdb_from_tai(t) for t in reception_epochs_tai),
-                    assets,
-                    with_sensitivity=False,
-                    **options,
-                )
-                dirs = []
-                for tai in reception_epochs_tai:
-                    observer, _, _ = assets.observer_state(tai)
-                    dirs.append(predict_observation(prop, tai, observer, assets).unit_icrs)
-                values2.append(np.concatenate(dirs))
-            columns.append((values2[1] - 8 * values[1] + 8 * values[0] - values2[0]) / (12 * h))
-            second_order_columns.append((values[0] - values[1]) / (2.0 * h))
-        numeric = np.column_stack(columns)
-        second_order_numeric = np.column_stack(second_order_columns)
-        denominator = max(np.linalg.norm(analytic_matrix, ord=2), np.finfo(float).tiny)
-        error = float(np.linalg.norm(analytic_matrix - numeric, ord=2) / denominator)
-        second_order_error = float(
-            np.linalg.norm(analytic_matrix - second_order_numeric, ord=2) / denominator
+            for tai, base_dir in zip(reception_epochs_tai, base_dirs, strict=True):
+                direction = predict_observation(
+                    prop, tai, assets.observer_state(tai)[0], assets
+                ).unit_icrs
+                if not np.isfinite(direction).all() or float(direction @ base_dir) <= 0.0:
+                    return None, "observation_chart_branch_exit"
+                values.append(direction)
+            result = np.concatenate(values)
+            if not np.isfinite(result).all():
+                return None, "nonfinite_observation"
+            return result, None
+        except (SchemaError, IsolationError, ValueError, FloatingPointError) as error:
+            return None, f"{type(error).__name__}:{error}"
+
+    column_records: list[dict[str, object]] = []
+    selected = np.empty_like(analytic)
+    floors: list[float] = []
+    all_measured = True
+    for column in range(6):
+        family = position_steps_km if column < 3 else velocity_steps_km_s
+        steps = tuple(float(step) for step in family)
+        if len(steps) < 5 or any(not math.isfinite(step) or step <= 0 for step in steps):
+            raise SchemaError("cartesian_jacobian_step_family_invalid")
+        if any(b <= a for a, b in itertools.pairwise(steps)):
+            raise SchemaError("cartesian_jacobian_steps_not_increasing")
+        d4: list[np.ndarray | None] = []
+        d2: list[np.ndarray | None] = []
+        rows: list[dict[str, object]] = [
+            {"step": h, "d4": None, "d2": None, "model_valid": False} for h in steps
+        ]
+        invalid: list[dict[str, object]] = []
+        for step_index, h in enumerate(steps):
+            sample: dict[float, np.ndarray] = {}
+            reason = None
+            for multiplier in (-2.0, -1.0, 1.0, 2.0):
+                value, failure = evaluate(column, multiplier * h)
+                if failure:
+                    reason = failure
+                    break
+                assert value is not None
+                sample[multiplier] = value
+            if reason is not None:
+                d4.append(None)
+                d2.append(None)
+                invalid.append({"step": h, "reason": reason})
+                rows[step_index]["invalid_reason"] = reason
+                continue
+            fourth = (sample[-2.0] - 8 * sample[-1.0] + 8 * sample[1.0] - sample[2.0]) / (12 * h)
+            second = (sample[1.0] - sample[-1.0]) / (2 * h)
+            if not np.isfinite(fourth).all() or not np.isfinite(second).all():
+                d4.append(None)
+                d2.append(None)
+                invalid.append({"step": h, "reason": "nonfinite_derivative"})
+                rows[step_index]["invalid_reason"] = "nonfinite_derivative"
+                continue
+            d4.append(fourth)
+            d2.append(second)
+            ac = analytic[:, column]
+            norm = float(np.linalg.norm(ac))
+            err4 = float(np.linalg.norm(ac - fourth))
+            err2 = float(np.linalg.norm(ac - second))
+            rows[step_index].update(
+                {
+                    "d4": fourth.tolist(),
+                    "d2": second.tolist(),
+                    "absolute_l2_error_d4": err4,
+                    "absolute_l2_error_d2": err2,
+                    "relative_column_error_d4": err4 / norm if norm > 1e-20 else None,
+                    "relative_column_error_d2": err2 / norm if norm > 1e-20 else None,
+                    "analytic_column_l2": norm,
+                    "model_valid": True,
+                }
+            )
+        d4_self = [
+            None if a is None or b is None else float(np.linalg.norm(a - b))
+            for a, b in itertools.pairwise(d4)
+        ]
+        d2_self = [
+            None if a is None or b is None else float(np.linalg.norm(a - b))
+            for a, b in itertools.pairwise(d2)
+        ]
+        for i, row in enumerate(rows):
+            row["adjacent_d4_self_difference_to_next"] = d4_self[i] if i < len(d4_self) else None
+            row["adjacent_d2_self_difference_to_next"] = d2_self[i] if i < len(d2_self) else None
+        valid = [i for i, v in enumerate(d4) if v is not None]
+        if len(valid) < 5:
+            all_measured = False
+            column_records.append(
+                {
+                    "column_index": column,
+                    "status": "oracle_unresolved",
+                    "sweep": rows,
+                    "invalid_points": invalid,
+                }
+            )
+            continue
+        errors = [float(np.linalg.norm(analytic[:, column] - d4[i])) for i in valid]
+        best_local = int(np.argmin(errors))
+        best = valid[best_local]
+        left_pairs = [
+            (valid[i], valid[i + 1]) for i in range(best_local) if valid[i + 1] == valid[i] + 1
+        ]
+        right_pairs = [
+            (valid[i], valid[i + 1])
+            for i in range(best_local, len(valid) - 1)
+            if valid[i + 1] == valid[i] + 1
+        ]
+
+        def pair_slope(
+            seq: list[np.ndarray | None],
+            pair: tuple[int, int],
+            step_values: tuple[float, ...],
+            column_index: int,
+        ) -> float | None:
+            i, j = pair
+            a, b = seq[i], seq[j]
+            if a is None or b is None:
+                return None
+            ea = float(np.linalg.norm(analytic[:, column_index] - a))
+            eb = float(np.linalg.norm(analytic[:, column_index] - b))
+            return (
+                math.log(eb / ea) / math.log(step_values[j] / step_values[i])
+                if min(ea, eb) > 0
+                else None
+            )
+
+        d4_left = [
+            v for pair in left_pairs if (v := pair_slope(d4, pair, steps, column)) is not None
+        ]
+        d4_right = [
+            v for pair in right_pairs if (v := pair_slope(d4, pair, steps, column)) is not None
+        ]
+        d2_right = [
+            v for pair in right_pairs if (v := pair_slope(d2, pair, steps, column)) is not None
+        ]
+        roundoff = any(v < -0.5 for v in d4_left)
+        d4_growth = any(2.5 <= v <= 5.5 for v in d4_right)
+        d2_growth = any(1.0 <= v <= 3.5 for v in d2_right)
+        self_min = min((v for v in d4_self if v is not None), default=math.inf)
+        self_small = any(v is not None and v > self_min for v in d4_self[:best])
+        self_large = any(v is not None and v > self_min for v in d4_self[best:])
+        resolved = (
+            best not in (valid[0], valid[-1])
+            and roundoff
+            and d4_growth
+            and d2_growth
+            and self_small
+            and self_large
         )
-        sweep.append(
+        all_measured &= resolved
+        ac = analytic[:, column]
+        anorm = float(np.linalg.norm(ac))
+        err = errors[best_local]
+        neighbor_errors = [
+            float(np.linalg.norm(ac - d4[i]))
+            for i in (best - 1, best + 1)
+            if 0 <= i < len(d4) and d4[i] is not None
+        ]
+        col_floor = (
+            err
+            + max((abs(v - err) for v in neighbor_errors), default=err)
+            + integration_delta * anorm
+        )
+        floors.append(col_floor)
+        selected[:, column] = d4[best]
+        column_records.append(
             {
-                "position_step_km": float(step),
-                "velocity_step_km_s": float(step / 1e7),
-                "relative_spectral_error": error,
-                "second_order_relative_spectral_error": second_order_error,
+                "column_index": column,
+                "coordinate": ("x", "y", "z", "vx", "vy", "vz")[column],
+                "step_unit": "km" if column < 3 else "km/s",
+                "status": "measured" if resolved else "oracle_unresolved",
+                "step_family": list(steps),
+                "best_step": steps[best],
+                "absolute_l2_error_at_minimum": err,
+                "relative_column_error_at_minimum": err / anorm if anorm > 1e-20 else None,
+                "analytic_column_l2": anorm,
+                "deltaJ_absolute_l2_diagnostic": col_floor,
+                "roundoff_branch_observed": roundoff,
+                "fourth_order_truncation_observed": d4_growth,
+                "second_order_truncation_observed": d2_growth,
+                "self_convergence_both_sides": self_small and self_large,
+                "d4_self_differences": d4_self,
+                "d2_self_differences": d2_self,
+                "d4_roundoff_slopes": d4_left,
+                "d4_truncation_slopes": d4_right,
+                "d2_truncation_slopes": d2_right,
+                "sweep": rows,
+                "invalid_points": invalid,
             }
         )
-    sweep.sort(key=lambda row: float(row["position_step_km"]))
-    ordered = sweep
-
-    def order_slopes(key: str, step_key: str) -> list[float]:
-        result = []
-        for left, right in itertools.pairwise(ordered):
-            h_left, h_right = float(left[step_key]), float(right[step_key])
-            e_left, e_right = float(left[key]), float(right[key])
-            if h_right > h_left and e_left > 0.0 and e_right > 0.0:
-                result.append(math.log(e_right / e_left) / math.log(h_right / h_left))
-        return result
-
-    fourth_order_slopes = order_slopes("relative_spectral_error", "position_step_km")
-    second_order_slopes = order_slopes("second_order_relative_spectral_error", "position_step_km")
-    expected_fourth_order = any(2.5 <= slope <= 5.5 for slope in fourth_order_slopes)
-    expected_second_order = any(1.0 <= slope <= 3.5 for slope in second_order_slopes)
-    for row in sweep:
-        row["fourth_order_truncation_slope_to_next"] = None
-        row["second_order_truncation_slope_to_next"] = None
-    for index, slope in enumerate(fourth_order_slopes):
-        ordered[index]["fourth_order_truncation_slope_to_next"] = slope
-    for index, slope in enumerate(second_order_slopes):
-        ordered[index]["second_order_truncation_slope_to_next"] = slope
-    best_index = min(
-        range(len(ordered)), key=lambda index: float(ordered[index]["relative_spectral_error"])
+    spectral = float(
+        np.linalg.norm(analytic - selected, ord=2)
+        / max(float(np.linalg.norm(analytic, ord=2)), np.finfo(float).tiny)
     )
-    best_error = float(ordered[best_index]["relative_spectral_error"])
-    best_step = float(ordered[best_index]["position_step_km"])
-    if best_index in (0, len(sweep) - 1) or not (
-        sweep[best_index - 1]["relative_spectral_error"] > best_error
-        and sweep[best_index + 1]["relative_spectral_error"] > best_error
-    ):
+    if not all_measured:
         return {
             "status": "oracle_unresolved",
-            "sweep": sweep,
-            "fourth_order_truncation_slopes": fourth_order_slopes,
-            "second_order_truncation_slopes": second_order_slopes,
-            "expected_fourth_order_observed": expected_fourth_order,
-            "expected_second_order_observed": expected_second_order,
+            "columns": column_records,
+            "assembled_column_matrix_relative_error_diagnostic": spectral,
             "ordinary_to_tight_integration_delta": integration_delta,
+            "rank_floor_frozen": False,
         }
-    if not (expected_fourth_order and expected_second_order):
-        return {
-            "status": "oracle_unresolved",
-            "sweep": sweep,
-            "fourth_order_truncation_slopes": fourth_order_slopes,
-            "second_order_truncation_slopes": second_order_slopes,
-            "expected_fourth_order_observed": expected_fourth_order,
-            "expected_second_order_observed": expected_second_order,
-            "best_position_step_km": best_step,
-            "interior_minimum_index": best_index,
-            "ordinary_to_tight_integration_delta": integration_delta,
-        }
-    adjacent = [
-        float(sweep[index]["relative_spectral_error"])
-        for index in (best_index - 1, best_index + 1)
-        if 0 <= index < len(sweep)
-    ]
-    finite_difference_margin = (
-        min(abs(value - best_error) for value in adjacent) if adjacent else best_error
-    )
-    conservative_floor = best_error + finite_difference_margin + integration_delta
+    floor = (
+        float(np.linalg.norm(analytic - selected, ord=2))
+        + float(np.linalg.norm(floors))
+        + integration_delta * float(np.linalg.norm(analytic, ord=2))
+    ) / max(float(np.linalg.norm(analytic, ord=2)), np.finfo(float).tiny)
     return {
         "status": "measured",
-        "relative_spectral_error_floor": conservative_floor,
-        "minimum_fd_discrepancy": best_error,
-        "finite_difference_step_margin": finite_difference_margin,
-        "ordinary_to_tight_integration_delta": integration_delta,
-        "best_position_step_km": best_step,
+        "columns": column_records,
+        "assembled_column_matrix_relative_error_diagnostic": spectral,
+        "relative_spectral_error_floor": floor,
         "rank_cutoff_minimum_factor": 1000.0,
-        "rank_cutoff_minimum": conservative_floor * 1000.0,
-        "fourth_order_truncation_slopes": fourth_order_slopes,
-        "second_order_truncation_slopes": second_order_slopes,
-        "expected_fourth_order_observed": expected_fourth_order,
-        "expected_second_order_observed": expected_second_order,
-        "interior_minimum_index": best_index,
-        "interior_plateau_width_within_2x_minimum": sum(
-            float(row["relative_spectral_error"]) <= 2.0 * best_error for row in sweep
-        ),
-        "tolerance_factor": tolerance_factor,
-        "max_step_seconds": max_step_seconds,
-        "sweep": sweep,
+        "rank_cutoff_minimum": 1000.0 * floor,
+        "ordinary_to_tight_integration_delta": integration_delta,
+        "rank_floor_frozen": True,
     }
 
 

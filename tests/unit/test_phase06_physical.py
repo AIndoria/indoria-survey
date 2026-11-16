@@ -9,6 +9,7 @@ import pytest
 from astropy.time import Time, TimeDelta
 
 import indoria.phase06.batched_fit as batched_fit_module
+import indoria.phase06.physical as physical_module
 from indoria.phase06.batched import coefficient_identity, integrate_batched
 from indoria.phase06.batched_fit import (
     _normalize_sensitivity,
@@ -984,17 +985,62 @@ def test_stm_observation_jacobian_matches_finite_difference_oracle(dynamics):
     t0, epochs, state, _ = _synthetic_batch(dynamics)
     result = validate_analytic_state_jacobian(state, epochs, dynamics)
     assert result["status"] in {"measured", "oracle_unresolved"}
-    assert min(row["relative_spectral_error"] for row in result["sweep"]) < 1e-5
+    assert len(result["columns"]) == 6
+    assert min(row["absolute_l2_error_at_minimum"] for row in result["columns"]) < 1e-5
     if result["status"] == "measured":
         assert result["relative_spectral_error_floor"] > 0.0
-        assert result["expected_fourth_order_observed"]
-        assert result["expected_second_order_observed"]
+        assert all(row["roundoff_branch_observed"] for row in result["columns"])
+        assert all(row["fourth_order_truncation_observed"] for row in result["columns"])
+        assert all(row["second_order_truncation_observed"] for row in result["columns"])
         assert result["rank_cutoff_minimum"] == pytest.approx(
             1000.0 * result["relative_spectral_error_floor"]
         )
     else:
         assert "relative_spectral_error_floor" not in result
     assert t0.scale == "tai"
+
+
+def test_cartesian_oracle_rejects_endpoint_only_column_sweep(dynamics):
+    _, epochs, state, _ = _synthetic_batch(dynamics)
+    result = validate_analytic_state_jacobian(
+        state,
+        epochs,
+        dynamics,
+        position_steps_km=(1e2, 2e2, 3e2, 4e2, 5e2),
+        velocity_steps_km_s=(1e-5, 2e-5, 3e-5, 4e-5, 5e-5),
+    )
+    assert result["status"] == "oracle_unresolved"
+    assert "relative_spectral_error_floor" not in result
+    assert not result["rank_floor_frozen"]
+
+
+def test_cartesian_oracle_records_model_invalid_stencil_points(dynamics, monkeypatch):
+    _, epochs, state, _ = _synthetic_batch(dynamics)
+    original_propagate = physical_module.propagate
+    invalid_offset_km = 1e2
+
+    def selectively_invalid(trial_state, requested_epochs, assets, **kwargs):
+        dx = trial_state.position_barycentric_km[0] - state.position_barycentric_km[0]
+        if math.isclose(float(dx), invalid_offset_km, rel_tol=0.0, abs_tol=1e-6):
+            raise physical_module.SchemaError("synthetic_stencil_outside_model")
+        return original_propagate(trial_state, requested_epochs, assets, **kwargs)
+
+    monkeypatch.setattr(physical_module, "propagate", selectively_invalid)
+    result = validate_analytic_state_jacobian(
+        state,
+        epochs,
+        dynamics,
+        position_steps_km=(1e2, 3e2, 1e3, 3e3, 1e4),
+        velocity_steps_km_s=(1e-5, 3e-5, 1e-4, 3e-4, 1e-3),
+    )
+    first_column = result["columns"][0]
+    invalid_row = next(row for row in first_column["sweep"] if row["step"] == 1e2)
+    assert invalid_row["model_valid"] is False
+    assert invalid_row["d4"] is None
+    assert invalid_row["invalid_reason"] == "SchemaError:synthetic_stencil_outside_model"
+    assert first_column["invalid_points"] == [
+        {"step": 1e2, "reason": "SchemaError:synthetic_stencil_outside_model"}
+    ]
 
 
 def test_scalar_state_only_observation_matches_augmented_path(dynamics):

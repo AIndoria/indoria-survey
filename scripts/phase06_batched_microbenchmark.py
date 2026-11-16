@@ -453,6 +453,7 @@ def _identical_stage1_residual_paths(batch, seed, assets) -> dict[str, np.ndarra
         batch, ra, dec, covariance, order
     )
     observed = (directions, east, north, chol, epochs)
+    scalar_observed = (epochs, directions, east, north, chol)
     original_ids = np.asarray(batch.exposure_ids, dtype=object)
     original_indices = np.asarray(
         [int(np.flatnonzero(original_ids == key)[0]) for key in batch.original_exposure_ids],
@@ -523,13 +524,15 @@ def _identical_stage1_residual_paths(batch, seed, assets) -> dict[str, np.ndarra
         assets,
         observed,
     )[0][0]
-    scalar = _evaluate_stage1_parameters(batch, attributable, parameters, assets, observed)[0]
+    scalar = _evaluate_stage1_parameters(batch, attributable, parameters, assets, scalar_observed)[
+        0
+    ]
     tightened = _evaluate_stage1_parameters(
         batch,
         attributable,
         parameters,
         assets,
-        observed,
+        scalar_observed,
         {"tolerance_factor": 10.0, "max_step_seconds": 10800.0},
         state_only=True,
     )[0]
