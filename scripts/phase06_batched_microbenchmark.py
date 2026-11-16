@@ -956,6 +956,8 @@ def preflight(output: Path) -> dict:
                     "range_index": stage1_range_index,
                     "range_rate_index": stage1_rate_index,
                     "columns": stage1_check["deltaJ_j_absolute_l2"],
+                    "jacobian_column_l2": stage1_check["analytic_jacobian_column_l2"],
+                    "baseline_residual_l2": stage1_check["baseline_residual_l2"],
                 }
             )
             for stratum, (range_index, rate_index) in strata.items():
@@ -1489,6 +1491,28 @@ def preflight(output: Path) -> dict:
             ),
             default=0.0,
         )
+        gradient_uncertainty_by_column = []
+        for column, delta_j in enumerate(delta_j_columns):
+            jacobian_norms = [
+                float(row["jacobian_column_l2"][column]) for row in stage1_delta_j_rows
+            ]
+            residual_norms = [float(row["baseline_residual_l2"]) for row in stage1_delta_j_rows]
+            epsilon_values = [
+                jacobian_norm * delta_r_stage1 + float(delta_j) * (residual_norm + delta_r_stage1)
+                for jacobian_norm, residual_norm in zip(jacobian_norms, residual_norms, strict=True)
+            ]
+            gradient_uncertainty_by_column.append(
+                {
+                    "column_index": column,
+                    "deltaJ_j_absolute_l2": float(delta_j),
+                    "jacobian_column_l2_min": min(jacobian_norms),
+                    "jacobian_column_l2_max": max(jacobian_norms),
+                    "baseline_residual_l2_min": min(residual_norms),
+                    "baseline_residual_l2_max": max(residual_norms),
+                    "epsilon_g_min": min(epsilon_values),
+                    "epsilon_g_max": max(epsilon_values),
+                }
+            )
         stage1_withheld_passed = len(stage1_withheld) == len(regimes) * len(
             stage1_withheld_pair_indices
         ) and all(row["maximum_pairwise_residual_l2"] <= delta_r_stage1 for row in stage1_withheld)
@@ -1520,6 +1544,7 @@ def preflight(output: Path) -> dict:
                 ),
                 "delta_r_stage1": delta_r_stage1,
                 "m_chi_stage1": m_chi_stage1,
+                "gradient_uncertainty_by_column": gradient_uncertainty_by_column,
                 "calibration": stage1_calibration,
                 "withheld": stage1_withheld,
                 "excluded_from_residual_vector_calibration": stage1_noise_excluded,
@@ -2287,6 +2312,7 @@ def preflight(output: Path) -> dict:
             "stage1_residual_error_bound": {
                 "delta_r_stage1": delta_r_stage1,
                 "m_chi_stage1": m_chi_stage1,
+                "gradient_uncertainty_by_column": gradient_uncertainty_by_column,
                 "calibration": stage1_calibration,
                 "withheld": stage1_withheld,
                 "withheld_residual_passed": stage1_withheld_passed,

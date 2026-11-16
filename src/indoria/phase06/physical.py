@@ -2021,6 +2021,8 @@ def validate_stage1_refit_jacobian(
             value <= 2.0 * errors[best_index] for value in errors
         ),
         "ordinary_to_tight_integration_delta": integration_delta,
+        "analytic_jacobian_column_l2": np.linalg.norm(analytic, axis=0).tolist(),
+        "baseline_residual_l2": float(np.linalg.norm(baseline[0])),
         "sweep": sweep,
         "deltaJ_j_absolute_l2": column_bounds,
         "second_order_crosscheck_l2": second_order_checks,

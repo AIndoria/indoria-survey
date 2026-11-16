@@ -742,6 +742,9 @@ def test_synthetic_initial_and_stage1_physical_refits_share_production_path(dyna
     jacobian_check = validate_stage1_refit_jacobian(batch, initial.state, dynamics)
     assert jacobian_check["status"] == "measured"
     assert jacobian_check["relative_spectral_error_floor"] < 1e-5
+    assert len(jacobian_check["analytic_jacobian_column_l2"]) == 6
+    assert all(value > 0.0 for value in jacobian_check["analytic_jacobian_column_l2"])
+    assert math.isfinite(jacobian_check["baseline_residual_l2"])
 
 
 def test_stage1_jacobian_oracle_uses_one_sided_steps_near_closed_bounds(dynamics):
