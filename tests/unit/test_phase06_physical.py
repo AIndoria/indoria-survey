@@ -1057,3 +1057,217 @@ def test_scalar_state_only_observation_matches_augmented_path(dynamics):
         state_prediction = predict_observation(state_only, epoch, observer, dynamics)
         assert np.linalg.norm(full_prediction.unit_icrs - state_prediction.unit_icrs) < 1e-12
         assert not np.any(state_prediction.jacobian_unit_wrt_initial_state)
+
+
+_FLOOR_STATE = PhysicalState(
+    np.asarray([1.0, 2.0, 3.0]), np.asarray([0.1, 0.2, 0.3]), Time("2026-09-15", scale="tdb")
+)
+
+
+def _controlled_one_parameter(trial_residual, trial_jacobian, *, current_jacobian=1.0, current=1.0):
+    def evaluate(parameters):
+        if parameters[0] == 0.0:
+            return (
+                np.asarray([current]),
+                np.asarray([[current_jacobian]]),
+                _FLOOR_STATE,
+                np.asarray([0.0]),
+            )
+        return (
+            np.asarray([trial_residual]),
+            np.asarray([[trial_jacobian]]),
+            _FLOOR_STATE,
+            np.asarray([0.0]),
+        )
+
+    return evaluate
+
+
+def _stage1_lm(evaluate, **kwargs):
+    return _lm_solve(
+        evaluate,
+        1,
+        stage1_numerical_floor=True,
+        numerical_floor_delta_r=1e-3,
+        numerical_floor_objective_margin=0.0,
+        numerical_floor_delta_j=np.zeros(1),
+        relative_rank_cutoff=1e-12,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_stage1_floor_applies_to_either_sign_of_tiny_objective_difference(sign):
+    evaluate = _controlled_one_parameter(1.0 + sign * 1e-9, 1e-8)
+    parameters, current, attempted, accepted, convergence = _stage1_lm(evaluate)
+    assert convergence == "converged_numerical_floor"
+    assert attempted == accepted == 1
+    assert parameters[0] != 0.0
+    assert current[0][0] == 1.0 + sign * 1e-9
+
+
+def test_stage1_floor_failure_keeps_strict_decrease_ordinary_accepted():
+    evaluate = _controlled_one_parameter(1.0 - 1e-9, 1.0)
+    _, _, attempted, accepted, convergence = _stage1_lm(evaluate, max_steps=1)
+    assert (attempted, accepted, convergence) == (1, 1, "iteration_limit")
+
+
+def test_stage1_floor_failure_rejects_and_damps_nondecrease():
+    evaluate = _controlled_one_parameter(1.0 + 1e-9, 1.0)
+    _, _, attempted, accepted, convergence = _stage1_lm(evaluate, max_steps=3)
+    assert (attempted, accepted, convergence) == (3, 0, "no_accepted_step")
+
+
+def test_stage1_floor_does_not_apply_beyond_ambiguity_band():
+    evaluate = _controlled_one_parameter(0.5, 1e-8)
+    _, _, attempted, accepted, convergence = _stage1_lm(evaluate, max_steps=1)
+    # A decrease beyond the ambiguity band is ordinary: accepted and converged by the
+    # ordinary gradient rule, never labelled as a numerical-floor outcome.
+    assert (attempted, accepted, convergence) == (1, 1, None)
+
+
+def test_stage1_floor_support_keeps_ordinary_small_step_convergence():
+    # Gradient (1e-4) exceeds both 1e-6 and the floor bound, the objective change is
+    # ambiguous but a strict decrease, and the accepted step is tiny: the ordinary
+    # relative-improvement/small-step rule must still terminate the fit.
+    evaluate = _controlled_one_parameter(0.9999e-7, 1e3, current_jacobian=1e3, current=1e-7)
+    result = _lm_solve(
+        evaluate,
+        1,
+        stage1_numerical_floor=True,
+        numerical_floor_delta_r=1e-12,
+        numerical_floor_objective_margin=0.0,
+        numerical_floor_delta_j=np.zeros(1),
+        relative_rank_cutoff=1e-12,
+    )
+    assert result[2:] == (1, 1, None)
+
+
+def test_batched_and_scalar_share_the_floor_helper():
+    from indoria.phase06.physical import _numerical_floor_converged
+
+    def call(trial_residual, trial_jacobian, stage1):
+        return _numerical_floor_converged(
+            (np.asarray([1.0]),),
+            (np.asarray([trial_residual]), np.asarray([[trial_jacobian]]), _FLOOR_STATE),
+            np.asarray([0.5]),
+            1.0,
+            trial_residual**2,
+            1,
+            1e-3,
+            0.0,
+            np.zeros(1),
+            stage1,
+            1e-12,
+            None,
+        )
+
+    assert call(1.0 + 1e-9, 1e-8, True)
+    assert call(1.0 - 1e-9, 1e-8, True)
+    assert not call(1.0 - 1e-9, 1.0, True)
+    assert not call(0.5, 1e-8, True)
+    assert call(1.0 + 1e-9, 1e-8, False)
+    assert not call(1.0 - 1e-9, 1e-8, False)
+    assert batched_fit_module._numerical_floor_converged is _numerical_floor_converged
+
+
+def _batched_stage1_controlled(dynamics, monkeypatch, *, current, trial, current_j, trial_j, **fit):
+    """Drive the batched Stage-I loop with controlled residual/Jacobian responses."""
+    _, _, planted_state, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    calls = {"count": 0}
+
+    def predict(_batch, _epochs, states, sensitivities, *_args, **_kwargs):
+        first = calls["count"] == 0
+        calls["count"] += 1
+        residual = np.zeros((len(states), 12))
+        residual[:, 0] = current if first else trial
+        jacobian = np.zeros((len(states), 12, 6))
+        jacobian[:, 0, 4] = (current_j if first else trial_j) if sensitivities is not None else 0.0
+        return (
+            residual,
+            jacobian,
+            0,
+            0,
+            0,
+            np.ones(len(states), dtype=np.int64),
+            (),
+            {},
+        )
+
+    monkeypatch.setattr(batched_fit_module, "_predict_batch", predict)
+    work = fit_stage1_batch(
+        batch,
+        attributable,
+        (planted_state,),
+        dynamics,
+        relative_rank_cutoff=1e-6,
+        numerical_floor_deltaJ_j_absolute_l2=np.zeros(6),
+        **fit,
+    )
+    return work.records[0]
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_batched_stage1_floor_applies_to_either_sign(dynamics, monkeypatch, sign):
+    record = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=0.1,
+        trial=0.1 + sign * 1e-7,
+        current_j=1.0,
+        trial_j=0.0,
+        numerical_floor_delta_r_stage1=1e-6,
+    )
+    assert record.convergence == "converged_numerical_floor"
+    assert record.attempted_steps == record.accepted_steps == 1
+
+
+def test_batched_stage1_floor_failure_decrease_accepted_nondecrease_damped(dynamics, monkeypatch):
+    decrease = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=0.1,
+        trial=0.1 - 1e-7,
+        current_j=1.0,
+        trial_j=1.0,
+        numerical_floor_delta_r_stage1=1e-6,
+        max_steps=1,
+    )
+    assert (decrease.attempted_steps, decrease.accepted_steps) == (1, 1)
+    assert decrease.failure == "iteration_limit"
+    increase = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=0.1,
+        trial=0.1 + 1e-7,
+        current_j=1.0,
+        trial_j=1.0,
+        numerical_floor_delta_r_stage1=1e-6,
+        max_steps=3,
+    )
+    assert (increase.attempted_steps, increase.accepted_steps) == (3, 0)
+    assert increase.failure == "no_accepted_step"
+
+
+def test_batched_stage1_floor_support_keeps_ordinary_small_step_convergence(dynamics, monkeypatch):
+    record = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=1e-7,
+        trial=0.9999e-7,
+        current_j=1e3,
+        trial_j=1e3,
+        numerical_floor_delta_r_stage1=1e-12,
+    )
+    assert record.convergence == "ordinary"
+    assert (record.attempted_steps, record.accepted_steps) == (1, 1)

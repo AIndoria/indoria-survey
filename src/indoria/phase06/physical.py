@@ -767,6 +767,74 @@ def _evaluate_initial_parameters(
     )
 
 
+def _numerical_floor_converged(
+    current: tuple,
+    trial: tuple,
+    trial_parameters: np.ndarray,
+    objective: float,
+    trial_objective: float,
+    parameter_count: int,
+    delta_r: float,
+    objective_margin: float,
+    delta_j: np.ndarray | None,
+    stage1: bool,
+    relative_rank_cutoff: float,
+    projected_gradient: Callable[[np.ndarray, np.ndarray], np.ndarray] | None,
+) -> bool:
+    """Frozen numerical-floor termination test for one trial point.
+
+    Stage I accepts either sign of the objective difference within the ambiguity band;
+    the initial family is only ever called for nondecreasing trials.
+    """
+    ambiguity = 2.0 * np.linalg.norm(current[0]) * delta_r + delta_r * delta_r
+    band = ambiguity + objective_margin
+    difference = trial_objective - objective
+    state = trial[2]
+    finite_state = (
+        isinstance(state, PhysicalState)
+        and np.isfinite(state.position_barycentric_km).all()
+        and np.isfinite(state.velocity_barycentric_km_s).all()
+    )
+    trial_gradient = trial[1].T @ trial[0]
+    singular = np.linalg.svd(trial[1], compute_uv=False)
+    rank = (
+        int(np.sum(singular / singular[0] >= relative_rank_cutoff))
+        if len(singular) and singular[0] > 0.0
+        else 0
+    )
+    if stage1:
+        if not abs(difference) <= band:
+            return False
+        errors = np.asarray([] if delta_j is None else delta_j, dtype=np.float64)
+        valid_delta_j = (
+            errors.shape == (parameter_count,) and np.isfinite(errors).all() and np.all(errors >= 0)
+        )
+        if not valid_delta_j:
+            return False
+        projected = (
+            trial_gradient
+            if projected_gradient is None
+            else projected_gradient(trial_parameters, trial_gradient)
+        )
+        gradient_error = np.linalg.norm(trial[1], axis=0) * delta_r + errors * (
+            np.linalg.norm(trial[0]) + delta_r
+        )
+        return bool(
+            finite_state
+            and np.isfinite(trial[0]).all()
+            and np.isfinite(trial[1]).all()
+            and np.isfinite(projected).all()
+            and np.all(np.abs(projected) <= np.maximum(1e-6, gradient_error))
+        )
+    return bool(
+        0.0 <= difference <= band
+        and finite_state
+        and rank == parameter_count
+        and np.isfinite(trial_gradient).all()
+        and np.linalg.norm(trial_gradient, ord=np.inf) <= 1e-6
+    )
+
+
 def _lm_solve(
     evaluate: Callable[[np.ndarray], tuple],
     parameter_count: int,
@@ -816,6 +884,39 @@ def _lm_solve(
         except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError):
             trial_objective = math.inf
             trial = ()
+        floor_candidate = (
+            numerical_floor_delta_r is not None
+            and relative_rank_cutoff is not None
+            and math.isfinite(numerical_floor_delta_r)
+            and numerical_floor_delta_r >= 0.0
+            and math.isfinite(numerical_floor_objective_margin)
+            and numerical_floor_objective_margin >= 0.0
+            and math.isfinite(trial_objective)
+            and bool(trial)
+        )
+        # Stage I evaluates the floor for either sign of the objective difference;
+        # the initial family evaluates it only for nondecreasing trials.
+        if (
+            floor_candidate
+            and (stage1_numerical_floor or trial_objective >= objective)
+            and _numerical_floor_converged(
+                current,
+                trial,
+                trial_parameters,
+                objective,
+                trial_objective,
+                parameter_count,
+                float(numerical_floor_delta_r),
+                numerical_floor_objective_margin,
+                numerical_floor_delta_j,
+                stage1_numerical_floor,
+                relative_rank_cutoff,
+                projected_gradient,
+            )
+        ):
+            parameters, current, objective = trial_parameters, trial, trial_objective
+            accepted += 1
+            return parameters, current, attempted, accepted, "converged_numerical_floor"
         if math.isfinite(trial_objective) and trial_objective < objective:
             relative_improvement = (objective - trial_objective) / max(objective, 1.0)
             parameters, current, objective = trial_parameters, trial, trial_objective
@@ -826,84 +927,11 @@ def _lm_solve(
                 gradient if projected_gradient is None else projected_gradient(parameters, gradient)
             )
             if np.linalg.norm(gradient_test, ord=np.inf) <= 1e-6 or (
-                not stage1_numerical_floor
-                and relative_improvement <= 1e-9
-                and np.linalg.norm(step) <= 1e-6
+                relative_improvement <= 1e-9 and np.linalg.norm(step) <= 1e-6
             ):
                 converged = True
                 break
         else:
-            if (
-                numerical_floor_delta_r is not None
-                and relative_rank_cutoff is not None
-                and math.isfinite(numerical_floor_delta_r)
-                and numerical_floor_delta_r >= 0.0
-                and math.isfinite(numerical_floor_objective_margin)
-                and numerical_floor_objective_margin >= 0.0
-                and math.isfinite(trial_objective)
-                and trial
-            ):
-                delta = float(numerical_floor_delta_r)
-                ambiguity = 2.0 * np.linalg.norm(current[0]) * delta + delta * delta
-                objective_increase = trial_objective - objective
-                state = trial[2]
-                trial_gradient = trial[1].T @ trial[0]
-                singular = np.linalg.svd(trial[1], compute_uv=False)
-                rank = (
-                    int(np.sum(singular / singular[0] >= relative_rank_cutoff))
-                    if len(singular) and singular[0] > 0.0
-                    else 0
-                )
-                finite_state = (
-                    isinstance(state, PhysicalState)
-                    and np.isfinite(state.position_barycentric_km).all()
-                    and np.isfinite(state.velocity_barycentric_km_s).all()
-                )
-                if stage1_numerical_floor:
-                    delta_j = np.asarray(
-                        [] if numerical_floor_delta_j is None else numerical_floor_delta_j,
-                        dtype=np.float64,
-                    )
-                    valid_delta_j = (
-                        delta_j.shape == (parameter_count,)
-                        and np.isfinite(delta_j).all()
-                        and np.all(delta_j >= 0.0)
-                    )
-                    projected_trial_gradient = (
-                        trial_gradient
-                        if projected_gradient is None
-                        else projected_gradient(trial_parameters, trial_gradient)
-                    )
-                    gradient_error = (
-                        np.linalg.norm(trial[1], axis=0) * delta
-                        + delta_j * (np.linalg.norm(trial[0]) + delta)
-                        if valid_delta_j
-                        else np.full(parameter_count, math.inf)
-                    )
-                    gradient_compatible = valid_delta_j and np.all(
-                        np.abs(projected_trial_gradient) <= np.maximum(1e-6, gradient_error)
-                    )
-                    if (
-                        0.0 <= objective_increase <= ambiguity + numerical_floor_objective_margin
-                        and finite_state
-                        and np.isfinite(trial[0]).all()
-                        and np.isfinite(trial[1]).all()
-                        and np.isfinite(projected_trial_gradient).all()
-                        and gradient_compatible
-                    ):
-                        parameters, current, objective = trial_parameters, trial, trial_objective
-                        accepted += 1
-                        return parameters, current, attempted, accepted, "converged_numerical_floor"
-                elif (
-                    0.0 <= objective_increase <= ambiguity + numerical_floor_objective_margin
-                    and finite_state
-                    and (stage1_numerical_floor or rank == parameter_count)
-                    and np.isfinite(trial_gradient).all()
-                    and np.linalg.norm(trial_gradient, ord=np.inf) <= 1e-6
-                ):
-                    parameters, current, objective = trial_parameters, trial, trial_objective
-                    accepted += 1
-                    return parameters, current, attempted, accepted, "converged_numerical_floor"
             damping = min(damping * 10.0, 1e12)
     if not converged:
         return (

@@ -24,6 +24,7 @@ from indoria.phase06.physical import (
     _gnomonic_residual_and_jacobian,
     _marginal_epoch_chi2,
     _mode_covariance,
+    _numerical_floor_converged,
     _original_joint_chi2,
     _physical_derivative,
     _project_stage1_scaled,
@@ -723,7 +724,41 @@ def _fit_batched(
                 actual_objective = float(candidate_r[candidate] @ candidate_r[candidate])
                 improvement = (objective[index] - actual_objective) / max(objective[index], 1.0)
                 state = candidate_states[candidate]
-                if actual_objective < objective[index]:
+                floor_enabled = (
+                    numerical_floor_delta_r is not None
+                    and math.isfinite(numerical_floor_delta_r)
+                    and numerical_floor_delta_r >= 0.0
+                    and math.isfinite(numerical_floor_objective_margin)
+                    and numerical_floor_objective_margin >= 0.0
+                    and (not stage1 or numerical_floor_deltaJ_j_absolute_l2 is not None)
+                    and isinstance(state, PhysicalState)
+                    # Stage I tests either sign; the initial family only nondecreasing trials.
+                    and (stage1 or actual_objective >= objective[index])
+                )
+                if floor_enabled and _numerical_floor_converged(
+                    (current_r[index],),
+                    (candidate_r[candidate], candidate_j[candidate], state),
+                    trial_q[local],
+                    float(objective[index]),
+                    actual_objective,
+                    p,
+                    float(numerical_floor_delta_r),
+                    numerical_floor_objective_margin,
+                    numerical_floor_deltaJ_j_absolute_l2,
+                    stage1,
+                    relative_rank_cutoff,
+                    lambda value, grad, _index=index: projected_gradient_row(_index, value, grad),
+                ):
+                    q[index] = trial_q[local]
+                    current_r[index] = candidate_r[candidate]
+                    current_j[index] = candidate_j[candidate]
+                    current_states[index] = state
+                    objective[index] = actual_objective
+                    cell_factors[index] = max(cell_factors[index], candidate_factors[candidate])
+                    accepted[index] += 1
+                    converged[index] = True
+                    convergence[index] = "converged_numerical_floor"
+                elif actual_objective < objective[index]:
                     q[index] = trial_q[local]
                     current_r[index] = candidate_r[candidate]
                     current_j[index] = candidate_j[candidate]
@@ -735,65 +770,9 @@ def _fit_batched(
                     grad = current_j[index].T @ current_r[index]
                     grad_projected = projected_gradient_row(index, q[index], grad)
                     if np.linalg.norm(grad_projected, ord=np.inf) <= 1e-6 or (
-                        not stage1 and improvement <= 1e-9 and step_norms[local] <= 1e-6
+                        improvement <= 1e-9 and step_norms[local] <= 1e-6
                     ):
                         converged[index] = True
-                    continue
-                delta = float(numerical_floor_delta_r or 0.0)
-                ambiguity = 2.0 * np.linalg.norm(current_r[index]) * delta + delta * delta
-                increase = actual_objective - objective[index]
-                state = candidate_states[candidate]
-                singular = np.linalg.svd(candidate_j[candidate], compute_uv=False)
-                rank = (
-                    int(np.sum(singular / singular[0] >= relative_rank_cutoff))
-                    if len(singular) and singular[0] > 0.0
-                    else 0
-                )
-                floor_gradient = candidate_j[candidate].T @ candidate_r[candidate]
-                stage1_floor_ok = False
-                if (
-                    stage1
-                    and numerical_floor_delta_r is not None
-                    and numerical_floor_deltaJ_j_absolute_l2 is not None
-                ):
-                    projected_floor_gradient = projected_gradient_row(
-                        index, trial_q[local], floor_gradient
-                    )
-                    gradient_error = np.linalg.norm(candidate_j[candidate], axis=0) * float(
-                        numerical_floor_delta_r
-                    ) + numerical_floor_deltaJ_j_absolute_l2 * (
-                        np.linalg.norm(candidate_r[candidate]) + float(numerical_floor_delta_r)
-                    )
-                    stage1_floor_ok = bool(
-                        np.isfinite(projected_floor_gradient).all()
-                        and np.all(
-                            np.abs(projected_floor_gradient) <= np.maximum(1e-6, gradient_error)
-                        )
-                    )
-                initial_floor_ok = (
-                    not stage1
-                    and rank == p
-                    and np.isfinite(floor_gradient).all()
-                    and np.linalg.norm(floor_gradient, ord=np.inf) <= 1e-6
-                )
-                if (
-                    numerical_floor_delta_r is not None
-                    and 0.0 <= increase <= ambiguity + numerical_floor_objective_margin
-                    and isinstance(state, PhysicalState)
-                    and np.isfinite(state.position_barycentric_km).all()
-                    and np.isfinite(state.velocity_barycentric_km_s).all()
-                    and np.isfinite(floor_gradient).all()
-                    and (stage1_floor_ok if stage1 else initial_floor_ok)
-                ):
-                    q[index] = trial_q[local]
-                    current_r[index] = candidate_r[candidate]
-                    current_j[index] = candidate_j[candidate]
-                    current_states[index] = state
-                    objective[index] = float(candidate_r[candidate] @ candidate_r[candidate])
-                    cell_factors[index] = max(cell_factors[index], candidate_factors[candidate])
-                    accepted[index] += 1
-                    converged[index] = True
-                    convergence[index] = "converged_numerical_floor"
                 else:
                     damping[index] = min(damping[index] * 10.0, 1e12)
     failed |= ~converged
