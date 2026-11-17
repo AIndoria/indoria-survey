@@ -126,6 +126,9 @@ class FitRecord:
     failure: str | None
     convergence: str = "ordinary"
     jacobian: np.ndarray | None = None
+    # Diagnostic history only: the last transient trial-evaluation exception that was
+    # rejected and damped. It never overrides the terminal solver disposition.
+    transient_trial_failure: str | None = None
 
 
 @dataclass(frozen=True)

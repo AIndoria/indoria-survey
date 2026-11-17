@@ -814,9 +814,9 @@ def _fit_batched(
                     )
                 )
                 continue
-            failure_name = trial_evaluation_failures.get(index) or (
-                "iteration_limit" if accepted[index] else "no_accepted_step"
-            )
+            # The terminal disposition is the solver's, exactly as in the scalar path; a
+            # transient trial exception that was rejected and damped stays diagnostic.
+            failure_name = "iteration_limit" if accepted[index] else "no_accepted_step"
             records.append(
                 FitRecord(
                     "rejected",
@@ -834,6 +834,8 @@ def _fit_batched(
                     round(counters[index, 3]),
                     failure_name,
                     convergence[index],
+                    None,
+                    trial_evaluation_failures.get(index),
                 )
             )
             continue

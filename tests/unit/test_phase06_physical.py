@@ -1271,3 +1271,55 @@ def test_batched_stage1_floor_support_keeps_ordinary_small_step_convergence(dyna
     )
     assert record.convergence == "ordinary"
     assert (record.attempted_steps, record.accepted_steps) == (1, 1)
+
+
+def test_batched_transient_trial_failure_does_not_override_terminal_iteration_limit(
+    dynamics, monkeypatch
+):
+    """A rejected, damped trial exception is diagnostic, not the terminal fit failure."""
+    name = "predicted_direction_outside_observation_chart"
+    _, _, planted_state, batch = _synthetic_batch(dynamics, with_stage1=True)
+    original = AstrometryBatch(
+        batch.tai_epochs[:4],
+        batch.ra_rad[:4],
+        batch.dec_rad[:4],
+        batch.covariance_arcsec2[:8, :8],
+        batch.exposure_ids[:4],
+        batch.parent_sha256,
+        original_exposure_ids=batch.exposure_ids[:4],
+    )
+    attributable = build_attributable(original, dynamics)
+    state = {"calls": 0, "mode": 0}
+
+    def predict(_batch, _epochs, states, sensitivities, *_args, **_kwargs):
+        count = len(states)
+        failures: dict = {}
+        if sensitivities is None:
+            call = state["calls"]
+            state["calls"] += 1
+            # The initial evaluation carries a Jacobian. State-only trials: 0 is an accepted
+            # decrease, 1 raises the typed failure, the rest are nondecreases.
+            level = 0.5
+            state["mode"] = 1 if call == 1 else 0
+            if call == 1:
+                failures = {0: name}
+        else:
+            level = 1.0 if state["calls"] == 0 else 0.5
+        residual = np.zeros((count, 12))
+        residual[:, 0] = np.nan if state["mode"] == 1 and sensitivities is None else level
+        jacobian = np.zeros((count, 12, 6))
+        jacobian[:, 0, 4] = 1.0 if sensitivities is not None else 0.0
+        return residual, jacobian, 0, 0, 0, np.ones(count, dtype=np.int64), (), failures
+
+    monkeypatch.setattr(batched_fit_module, "_predict_batch", predict)
+    record = fit_stage1_batch(
+        batch,
+        attributable,
+        (planted_state,),
+        dynamics,
+        relative_rank_cutoff=1e-6,
+        numerical_floor_deltaJ_j_absolute_l2=np.zeros(6),
+        max_steps=5,
+    ).records[0]
+    assert record.failure == "iteration_limit"
+    assert record.transient_trial_failure == name

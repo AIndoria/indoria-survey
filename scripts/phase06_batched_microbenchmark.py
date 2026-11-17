@@ -445,6 +445,53 @@ def _stage1_scalar_qualifies(record) -> bool:
     )
 
 
+def _identical_typed_failure(difference: dict) -> bool:
+    """Both paths return the same typed failure with no fitted output of any kind.
+
+    Output comparisons that need a fitted state are not applicable; any single-sided
+    failure, differing failure, or partially emitted scientific output is excluded.
+    """
+    return bool(
+        difference["status_match"] is True
+        and difference["failure_match"] is True
+        and difference["state_presence_match"] is True
+        and difference["actual_state_present"] is False
+        and difference["reference_state_present"] is False
+        and difference["covariance_presence_match"] is True
+        and difference["jacobian_presence_match"] is True
+        and difference["residual_presence_match"] is True
+        and difference["rank_match"] is True
+        and difference["actual_failure"] is not None
+        and difference["actual_status"] == "rejected"
+        and difference["reference_status"] == "rejected"
+    )
+
+
+def _direction_row_passed(row: dict) -> bool:
+    """State-direction and along-track parity, with identical typed failures not applicable."""
+    if _identical_typed_failure(row):
+        return True
+    return bool(
+        row.get("state_direction_delta_arcsec") is not None
+        and row["state_direction_delta_arcsec"] <= 0.01
+        and row.get("along_track_time_equivalent_seconds") is not None
+        and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
+    )
+
+
+def _margins_not_ambiguous(row: dict, hill_margin_delta: float, energy_margin_delta: float) -> bool:
+    if _identical_typed_failure(row):
+        return True
+    return bool(
+        row["actual_earth_hill_margin_km"] is not None
+        and row["reference_earth_hill_margin_km"] is not None
+        and abs(row["actual_earth_hill_margin_km"]) > hill_margin_delta
+        and abs(row["reference_earth_hill_margin_km"]) > hill_margin_delta
+        and abs(row["actual_heliocentric_energy_km2_s2"]) > energy_margin_delta
+        and abs(row["reference_heliocentric_energy_km2_s2"]) > energy_margin_delta
+    )
+
+
 def _armed_parity_evaluation(
     difference: dict,
     original,
@@ -472,6 +519,17 @@ def _armed_parity_evaluation(
         original, _serialize_record(scalar_record), delta_r, m_chi
     ) + _residual_threshold_ambiguities(original, _serialize_record(batched_record), delta_r, m_chi)
     convergence_ok = _convergence_parity(batched_record, scalar_record)
+    if _identical_typed_failure(difference):
+        # Same typed failure, no fitted output on either path: output comparisons that need
+        # a fitted state are not applicable. Failure parity and absence parity were checked.
+        return {
+            "objective_ambiguity_bound": objective_bound,
+            "objective_ambiguity_passed": True,
+            "residual_gate_threshold_ambiguities": [],
+            "convergence_parity_under_governed_rule": True,
+            "identical_typed_failure": True,
+            "passed": True,
+        }
     passed = bool(
         difference["status_match"]
         and difference["failure_match"]
@@ -1703,76 +1761,6 @@ def preflight(output: Path) -> dict:
                 "withheld_objective_passed": stage1_withheld_objective_passed,
             },
         )
-        withheld_margin_rows = [row for row in parity_rows if row["role"] == "withheld"]
-        withheld_margin_applicable = []
-        withheld_margin_common_failures = []
-        withheld_margin_invalid = []
-        for row in withheld_margin_rows:
-            if row["actual_state_present"] and row["reference_state_present"]:
-                withheld_margin_applicable.append(row)
-            elif (
-                not row["actual_state_present"]
-                and not row["reference_state_present"]
-                and row["status_match"]
-                and row["failure_match"]
-                and row["actual_failure"] is not None
-            ):
-                withheld_margin_common_failures.append(
-                    {
-                        "regime": row["regime"],
-                        "range_index": row["range_index"],
-                        "range_rate_index": row["range_rate_index"],
-                        "status": row["actual_status"],
-                        "failure": row["actual_failure"],
-                        "margin_status": "not_applicable_no_state",
-                    }
-                )
-            else:
-                withheld_margin_invalid.append(
-                    {
-                        "regime": row["regime"],
-                        "range_index": row["range_index"],
-                        "range_rate_index": row["range_rate_index"],
-                        "status_match": row["status_match"],
-                        "failure_match": row["failure_match"],
-                        "actual_state_present": row["actual_state_present"],
-                        "reference_state_present": row["reference_state_present"],
-                    }
-                )
-        withheld_margins_passed = (
-            len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
-            and bool(withheld_margin_applicable)
-            and not withheld_margin_invalid
-            and all(
-                row["earth_hill_margin_absolute_delta_km"] is not None
-                and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
-                and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
-                and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
-                for row in withheld_margin_applicable
-            )
-        )
-        _checkpoint_preflight(
-            output,
-            7,
-            "withheld-parity-validation",
-            {
-                "delta_r_initial": delta_r,
-                "m_chi_initial": m_chi,
-                "delta_r_stage1": delta_r_stage1,
-                "m_chi_stage1": m_chi_stage1,
-                "withheld_residual_deltas": withheld_residual_deltas,
-                "withheld_residual_passed": withheld_ok,
-                "withheld_objective_passed": withheld_objective_ok,
-                "stage1_withheld_residual_passed": stage1_withheld_passed,
-                "stage1_withheld_objective_passed": stage1_withheld_objective_passed,
-                "withheld_margin_passed": withheld_margins_passed,
-                "withheld_margin_applicable_count": len(withheld_margin_applicable),
-                "withheld_margin_common_failure_count": len(withheld_margin_common_failures),
-                "withheld_margin_common_failures": withheld_margin_common_failures,
-                "withheld_margin_invalid_applicability": withheld_margin_invalid,
-            },
-        )
-
         # Authoritative initial optimizer parity (spec section 4): all 60 frozen rows are
         # rerun with BOTH paths armed, only after delta_r/m_chi/rank cutoff are frozen.
         armed_rows = []
@@ -1885,26 +1873,214 @@ def preflight(output: Path) -> dict:
                 "artifact_sha256": armed_parity_sha256,
             },
         )
-        threshold_rows = (
-            armed_rows + tightened_differences + refined_differences + alternate_shape_differences
+        # Authoritative tightened / refined / alternate-shape comparisons: both sides armed
+        # with the frozen constants. The unarmed versions above are calibration evidence only.
+        armed_tightened_differences = []
+        armed_refined_differences = []
+        armed_alternate_shape_differences = []
+        armed_floor_kwargs = {
+            "numerical_floor_delta_r": delta_r,
+            "numerical_floor_objective_margin": m_chi,
+        }
+        for regime in regimes:
+            _, original, _full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            observer_pair = (observer_position, observer_velocity)
+            armed_reference: dict[tuple[int, int], object] = {}
+
+            def armed_default(ri, rri, *, _o=original, _a=attributable, _c=armed_reference):
+                if (ri, rri) not in _c:
+                    _c[(ri, rri)] = fit_initial_range_cell(
+                        _o,
+                        _a,
+                        float(ranges[ri]),
+                        float(rates[rri]),
+                        assets,
+                        relative_rank_cutoff=relative_rank_cutoff,
+                        **armed_floor_kwargs,
+                    )
+                return _c[(ri, rri)]
+
+            def annotate(difference, ri, rri, actual, reference, *, _regime=regime):
+                difference.update(
+                    {
+                        "regime": _regime,
+                        "range_index": ri,
+                        "range_rate_index": rri,
+                        "numerical_floor_armed": True,
+                        "actual_record": _serialize_record(actual),
+                        "reference_record": _serialize_record(reference),
+                    }
+                )
+                return difference
+
+            for ri, rri in config["scalar_parity"]["tightened_scalar_cells_per_regime"]:
+                reference = armed_default(ri, rri)
+                tight = fit_initial_range_cell(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    float(rates[rri]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    **config["scalar_parity"]["scalar_tightening"],
+                    **armed_floor_kwargs,
+                )
+                armed_tightened_differences.append(
+                    annotate(
+                        _fit_difference(tight, reference, observer_pair, assets),
+                        ri,
+                        rri,
+                        tight,
+                        reference,
+                    )
+                )
+            for ri, rri in ((0, 0), (64, 64), (127, 127)):
+                reference = armed_default(ri, rri)
+                refined = fit_initial_range_row(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    np.asarray([rates[rri]]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    base_step_seconds=10800.0,
+                    **armed_floor_kwargs,
+                ).records[0]
+                armed_refined_differences.append(
+                    annotate(
+                        _fit_difference(refined, reference, observer_pair, assets),
+                        ri,
+                        rri,
+                        refined,
+                        reference,
+                    )
+                )
+                alternate = fit_initial_range_row(
+                    original,
+                    attributable,
+                    float(ranges[ri]),
+                    np.asarray([rates[rri]]),
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    **armed_floor_kwargs,
+                ).records[0]
+                armed_alternate_shape_differences.append(
+                    annotate(
+                        _fit_difference(alternate, reference, observer_pair, assets),
+                        ri,
+                        rri,
+                        alternate,
+                        reference,
+                    )
+                )
+        armed_secondary_rows = (
+            armed_tightened_differences
+            + armed_refined_differences
+            + armed_alternate_shape_differences
         )
+        _atomic_json(
+            output / "initial-secondary-parity-armed.json",
+            {
+                "schema_name": "phase06_initial_secondary_parity_armed",
+                "schema_version": 1,
+                "role": "authoritative_tightened_refined_alternate_shape_parity",
+                "numerical_floor_armed": True,
+                "delta_r_initial": delta_r,
+                "m_chi_initial": m_chi,
+                "tightened_scalar": armed_tightened_differences,
+                "refined_step": armed_refined_differences,
+                "alternate_batch_shape": armed_alternate_shape_differences,
+            },
+        )
+
+        withheld_margin_rows = [row for row in armed_rows if row["role"] == "withheld"]
+        withheld_margin_applicable = []
+        withheld_margin_common_failures = []
+        withheld_margin_invalid = []
+        for row in withheld_margin_rows:
+            if row["actual_state_present"] and row["reference_state_present"]:
+                withheld_margin_applicable.append(row)
+            elif (
+                not row["actual_state_present"]
+                and not row["reference_state_present"]
+                and row["status_match"]
+                and row["failure_match"]
+                and row["actual_failure"] is not None
+            ):
+                withheld_margin_common_failures.append(
+                    {
+                        "regime": row["regime"],
+                        "range_index": row["range_index"],
+                        "range_rate_index": row["range_rate_index"],
+                        "status": row["actual_status"],
+                        "failure": row["actual_failure"],
+                        "margin_status": "not_applicable_no_state",
+                    }
+                )
+            else:
+                withheld_margin_invalid.append(
+                    {
+                        "regime": row["regime"],
+                        "range_index": row["range_index"],
+                        "range_rate_index": row["range_rate_index"],
+                        "status_match": row["status_match"],
+                        "failure_match": row["failure_match"],
+                        "actual_state_present": row["actual_state_present"],
+                        "reference_state_present": row["reference_state_present"],
+                    }
+                )
+        withheld_margins_passed = (
+            len(withheld_margin_rows) == len(regimes) * len(withheld_indices)
+            and bool(withheld_margin_applicable)
+            and not withheld_margin_invalid
+            and all(
+                row["earth_hill_margin_absolute_delta_km"] is not None
+                and row["earth_hill_margin_absolute_delta_km"] <= hill_margin_delta
+                and row["heliocentric_energy_absolute_delta_km2_s2"] is not None
+                and row["heliocentric_energy_absolute_delta_km2_s2"] <= energy_margin_delta
+                for row in withheld_margin_applicable
+            )
+        )
+        _checkpoint_preflight(
+            output,
+            7,
+            "withheld-parity-validation",
+            {
+                "delta_r_initial": delta_r,
+                "m_chi_initial": m_chi,
+                "delta_r_stage1": delta_r_stage1,
+                "m_chi_stage1": m_chi_stage1,
+                "withheld_residual_deltas": withheld_residual_deltas,
+                "withheld_residual_passed": withheld_ok,
+                "withheld_objective_passed": withheld_objective_ok,
+                "stage1_withheld_residual_passed": stage1_withheld_passed,
+                "stage1_withheld_objective_passed": stage1_withheld_objective_passed,
+                "withheld_margin_passed": withheld_margins_passed,
+                "withheld_margin_applicable_count": len(withheld_margin_applicable),
+                "withheld_margin_common_failure_count": len(withheld_margin_common_failures),
+                "withheld_margin_common_failures": withheld_margin_common_failures,
+                "withheld_margin_invalid_applicability": withheld_margin_invalid,
+            },
+        )
+
+        threshold_rows = armed_rows + armed_secondary_rows
         residual_threshold_passed = True
         for row in threshold_rows:
             regime = row["regime"]
             original = scenarios[regime][1]
             first_record = row.get("scalar", row.get("reference_record"))
             second_record = row.get("batched", row.get("actual_record"))
+            if _identical_typed_failure(row):
+                row["residual_gate_threshold_ambiguities"] = []
+                continue
             row["residual_gate_threshold_ambiguities"] = _residual_threshold_ambiguities(
                 original, first_record, delta_r, m_chi
             ) + _residual_threshold_ambiguities(original, second_record, delta_r, m_chi)
             residual_threshold_passed &= not row["residual_gate_threshold_ambiguities"]
         threshold_ambiguity_free = residual_threshold_passed and all(
-            row["actual_earth_hill_margin_km"] is not None
-            and row["reference_earth_hill_margin_km"] is not None
-            and abs(row["actual_earth_hill_margin_km"]) > hill_margin_delta
-            and abs(row["reference_earth_hill_margin_km"]) > hill_margin_delta
-            and abs(row["actual_heliocentric_energy_km2_s2"]) > energy_margin_delta
-            and abs(row["reference_heliocentric_energy_km2_s2"]) > energy_margin_delta
+            _margins_not_ambiguous(row, hill_margin_delta, energy_margin_delta)
             for row in threshold_rows
         )
         numerical_floor_rows = []
@@ -1979,16 +2155,8 @@ def preflight(output: Path) -> dict:
         jacobian_parity_passed = (
             output_parity_complete and maximum_jacobian_delta <= relative_rank_cutoff
         )
-        direction_parity_rows = (
-            armed_rows + tightened_differences + refined_differences + alternate_shape_differences
-        )
-        direction_parity_passed = all(
-            row.get("state_direction_delta_arcsec") is not None
-            and row["state_direction_delta_arcsec"] <= 0.01
-            and row.get("along_track_time_equivalent_seconds") is not None
-            and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
-            for row in direction_parity_rows
-        )
+        direction_parity_rows = armed_rows + armed_secondary_rows
+        direction_parity_passed = all(_direction_row_passed(row) for row in direction_parity_rows)
 
         # Scalar-only prequalification of Stage-I complete-fit parity seeds (spec section 8).
         # Pool: the frozen 20-cell initial parity list per regime in retained order. Each
@@ -2637,9 +2805,12 @@ def preflight(output: Path) -> dict:
                 "residual_threshold_ambiguity_free": residual_threshold_passed,
                 "numerical_floor_scalar_batch_parity_passed": numerical_floor_parity_passed,
                 "numerical_floor_scalar_batch_parity": numerical_floor_rows,
-                "scalar_tightening": tightened_differences,
-                "refined_step": refined_differences,
-                "alternate_batch_shape": alternate_shape_differences,
+                "scalar_tightening": armed_tightened_differences,
+                "refined_step": armed_refined_differences,
+                "alternate_batch_shape": armed_alternate_shape_differences,
+                "scalar_tightening_calibration_unarmed": tightened_differences,
+                "refined_step_calibration_unarmed": refined_differences,
+                "alternate_batch_shape_calibration_unarmed": alternate_shape_differences,
                 "initial_scalar_batch_calibration_unarmed": parity_rows,
                 "initial_scalar_batch_calibration_unarmed_status_parity": all(
                     bool(row["status_match"]) for row in parity_rows
