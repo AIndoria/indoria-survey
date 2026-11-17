@@ -445,6 +445,26 @@ def _stage1_scalar_qualifies(record) -> bool:
     )
 
 
+def _timed_stage1_parity_pairs(declared_pairs, seed_axis: list[int]) -> list[tuple[int, int]]:
+    """Map the frozen scalar-parity pairs onto the timed Stage-I seed axis.
+
+    The rule is predeclared and result-independent: each declared index maps to the
+    nearest member of the timed axis (ties to the lower index). The timed sample itself
+    is unchanged.
+    """
+    axis = sorted(int(value) for value in seed_axis)
+
+    def nearest(value: int) -> int:
+        return min(axis, key=lambda member: (abs(member - int(value)), member))
+
+    mapped: list[tuple[int, int]] = []
+    for ri, rri in declared_pairs:
+        pair = (nearest(ri), nearest(rri))
+        if pair not in mapped:
+            mapped.append(pair)
+    return mapped
+
+
 def _identical_typed_failure(difference: dict) -> bool:
     """Both paths return the same typed failure with no fitted output of any kind.
 
@@ -3349,13 +3369,21 @@ def run_benchmark(output: Path) -> dict:
         }
         _atomic_json(output / "benchmark-checkpoint.json", summary)
 
-        for local, (ri, rri) in enumerate(config["scalar_parity"]["stage1_seed_pairs_per_regime"]):
+        for ri, rri in _timed_stage1_parity_pairs(
+            config["scalar_parity"]["stage1_seed_pairs_per_regime"], seed_axis
+        ):
             selected = pairs.index((ri, rri))
             scalar = fit_stage1_seed(
                 full, seeds[selected], assets, relative_rank_cutoff=rank_cutoff
             )
             batched_record = work.records[selected]
-            parity = _fit_difference(batched_record, scalar, assets=assets)
+            observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
+            parity = _fit_difference(
+                batched_record,
+                scalar,
+                (observer_position, observer_velocity),
+                assets,
+            )
             parity.update(
                 {
                     "regime": regime,
@@ -3589,15 +3617,19 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
         and bool(summary["prediction_envelopes"].get("complete_approved_path"))
     )
     stage1_parity = all(
-        bool(row.get("status_match"))
-        and bool(row.get("convergence_match"))
-        and bool(row.get("rank_match"))
-        and bool(row.get("covariance_presence_match"))
-        and row.get("whitened_residual_l2") is not None
-        and row.get("state_direction_delta_arcsec") is not None
-        and row["state_direction_delta_arcsec"] <= 0.01
-        and row.get("along_track_time_equivalent_seconds") is not None
-        and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
+        _identical_typed_failure(row)
+        or (
+            bool(row.get("status_match"))
+            and bool(row.get("failure_match"))
+            and bool(row.get("convergence_match"))
+            and bool(row.get("rank_match"))
+            and bool(row.get("covariance_presence_match"))
+            and row.get("whitened_residual_l2") is not None
+            and row.get("state_direction_delta_arcsec") is not None
+            and row["state_direction_delta_arcsec"] <= 0.01
+            and row.get("along_track_time_equivalent_seconds") is not None
+            and abs(row["along_track_time_equivalent_seconds"]) <= 0.1
+        )
         for row in summary.get("stage1_scalar_parity", [])
     )
     parity_pass = bool(

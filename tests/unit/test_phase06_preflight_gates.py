@@ -121,3 +121,18 @@ def test_iteration_limit_one_sided_or_differing_failure_still_fails_parity(scrip
     )
     for row in (one_sided, differing, leaked):
         assert not script._identical_typed_failure(row)
+
+
+def test_timed_stage1_parity_pairs_land_on_the_timed_seed_axis(script):
+    import json
+
+    config = json.loads(script.CONFIG_PATH.read_text())
+    axis = [int(value) for value in config["stage1_seeds"]["indices_per_axis"]]
+    timed = {(ri, rri) for ri in axis for rri in axis}
+    pairs = script._timed_stage1_parity_pairs(
+        config["scalar_parity"]["stage1_seed_pairs_per_regime"], axis
+    )
+    assert pairs == [(0, 0), (119, 119), (255, 255)]
+    assert all(pair in timed for pair in pairs)
+    # deterministic, tie to the lower index, no duplicates
+    assert script._timed_stage1_parity_pairs([[127, 127], [127, 127]], [119, 136]) == [(119, 119)]
