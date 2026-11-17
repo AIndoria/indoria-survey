@@ -1323,3 +1323,53 @@ def test_batched_transient_trial_failure_does_not_override_terminal_iteration_li
     ).records[0]
     assert record.failure == "iteration_limit"
     assert record.transient_trial_failure == name
+    _assert_no_authoritative_fit_output(record)
+    assert record.attempted_steps == 5 and record.accepted_steps >= 1
+    assert record.rhs_calls >= 0 and record.integrations >= 0
+
+
+def _assert_no_authoritative_fit_output(record):
+    assert record.status == "rejected"
+    assert record.state is None
+    assert record.residual_whitened.size == 0
+    assert record.chi2 is None
+    assert record.covariance is None
+    assert record.rank == 0
+    assert record.singular_values.size == 0
+    assert record.jacobian is None
+    assert record.parameters_scaled.shape == (6,)
+
+
+def test_batched_iteration_limit_failed_record_matches_scalar_failed_contract(
+    dynamics, monkeypatch
+):
+    record = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=0.1,
+        trial=0.1 - 1e-7,
+        current_j=1.0,
+        trial_j=1.0,
+        numerical_floor_delta_r_stage1=1e-6,
+        max_steps=1,
+    )
+    assert record.failure == "iteration_limit"
+    assert (record.attempted_steps, record.accepted_steps) == (1, 1)
+    _assert_no_authoritative_fit_output(record)
+
+
+def test_batched_no_accepted_step_failed_record_has_same_failed_output_semantics(
+    dynamics, monkeypatch
+):
+    record = _batched_stage1_controlled(
+        dynamics,
+        monkeypatch,
+        current=0.1,
+        trial=0.1 + 1.0,
+        current_j=1.0,
+        trial_j=1.0,
+        max_steps=2,
+    )
+    assert record.failure == "no_accepted_step"
+    assert (record.attempted_steps, record.accepted_steps) == (2, 0)
+    _assert_no_authoritative_fit_output(record)

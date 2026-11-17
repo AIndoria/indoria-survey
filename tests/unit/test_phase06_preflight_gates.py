@@ -92,3 +92,32 @@ def test_downstream_initial_family_checks_consume_only_armed_rows():
     assert not forbidden.search(downstream)
     assert 'row["role"] == "withheld"] ' not in downstream
     assert '[row for row in armed_rows if row["role"] == "withheld"]' in downstream
+
+
+def test_identical_iteration_limit_failures_with_no_output_pass_parity(script):
+    row = _failed_pair(actual_failure="iteration_limit", reference_failure="iteration_limit")
+    assert script._identical_typed_failure(row)
+
+
+def test_iteration_limit_one_sided_or_differing_failure_still_fails_parity(script):
+    one_sided = _failed_pair(
+        actual_failure="iteration_limit",
+        reference_failure=None,
+        failure_match=False,
+        status_match=False,
+        reference_status="supported",
+        reference_state_present=True,
+        state_presence_match=False,
+    )
+    differing = _failed_pair(
+        actual_failure="iteration_limit",
+        reference_failure="no_accepted_step",
+        failure_match=False,
+    )
+    leaked = _failed_pair(
+        actual_failure="iteration_limit",
+        reference_failure="iteration_limit",
+        residual_presence_match=False,
+    )
+    for row in (one_sided, differing, leaked):
+        assert not script._identical_typed_failure(row)

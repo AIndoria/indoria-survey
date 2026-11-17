@@ -822,8 +822,10 @@ def _fit_batched(
                     "rejected",
                     None,
                     q[index],
-                    current_r[index],
-                    float(objective[index]),
+                    # A terminally failed optimizer has no completed fitted solution; the
+                    # last iterate is not authoritative output (scalar-path contract).
+                    np.empty(0),
+                    None,
                     None,
                     0,
                     np.empty(0),
