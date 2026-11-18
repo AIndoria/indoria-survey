@@ -250,6 +250,7 @@ def _projection_fixture(script, *, stage1_seconds, semantics_complete):
             "measured_mode_count": 64,
             "rows": [{"mode_cpu_seconds": 0.45}],
             "includes_close_high_curvature": True,
+            "complete_approved_path": semantics_complete,
             "scaling_population_complete": True,
             "semantics": semantics,
         },
@@ -295,3 +296,18 @@ def test_projection_fails_closed_when_a_stratum_statistic_is_missing(script):
     summary["stage1_by_regime"]["a"]["projection_statistic"] = None
     with pytest.raises(RuntimeError, match="projection_statistic_missing"):
         script._project_full_workload(config, summary, preflight)
+
+
+def test_projection_requires_a_supported_close_high_curvature_mode(script):
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=0.02, semantics_complete=True
+    )
+    summary["prediction_envelopes"]["includes_close_high_curvature"] = False
+    result = script._project_full_workload(config, summary, preflight)
+    assert result["population_complete"] is False and result["gate"] == "HOLD"
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=0.02, semantics_complete=True
+    )
+    summary["prediction_envelopes"]["complete_approved_path"] = False
+    result = script._project_full_workload(config, summary, preflight)
+    assert result["complete_approved_envelope_path"] is False and result["gate"] == "HOLD"

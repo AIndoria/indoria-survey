@@ -245,3 +245,82 @@ def assemble_semantics(
         "original_versus_stage2_comparison": {"implemented": True, "validated": bool(compare)},
         "nonlinear_sigma_containment_and_edge_occupancy": {"implemented": True, "validated": sigma},
     }
+
+
+NAMED_CLOSE_HIGH_CURVATURE_REGIME = "near_0p0102_au_extreme_rate"
+
+
+def supported_close_high_curvature_rows(rows: list[dict], close_regimes: tuple[str, ...]) -> list:
+    """Envelope rows that may satisfy the "supported close/high-curvature mode" requirement.
+
+    A row counts only when its source Stage-I fit status is ``supported`` and it is not a
+    cost-measurement-only mode. Excluded finite-covariance modes are retained for cost
+    measurement elsewhere but never count here.
+    """
+    return [
+        row
+        for row in rows
+        if row.get("regime") in close_regimes
+        and row.get("mode_fit_status") == "supported"
+        and row.get("cost_measurement_mode_unsupported") is False
+    ]
+
+
+def completeness_checklist(
+    *,
+    semantics: dict,
+    measured_mode_count: int,
+    required_mode_count: int,
+    scaling_population_complete: bool,
+    close_rows: list[dict],
+    fixture: dict,
+) -> tuple[list[dict], bool]:
+    """Structured completeness conditions, each with evidence; the flag is their conjunction."""
+    items: list[dict] = []
+
+    def add(condition: str, satisfied: bool, evidence) -> None:
+        items.append({"condition": condition, "satisfied": bool(satisfied), "evidence": evidence})
+
+    for name, item in semantics.items():
+        add(
+            f"semantic_implemented:{name}",
+            bool(item.get("implemented")),
+            {"implemented": bool(item.get("implemented"))},
+        )
+        add(
+            f"semantic_validated:{name}",
+            bool(item.get("validated")),
+            {"validated": bool(item.get("validated"))},
+        )
+    add(
+        "representative_mode_population",
+        measured_mode_count >= required_mode_count,
+        {"measured": measured_mode_count, "required": required_mode_count},
+    )
+    add("scaling_population_complete", scaling_population_complete, None)
+    add(
+        "supported_close_high_curvature_mode_present",
+        len(close_rows) >= 1,
+        {"ordinals": [row.get("ordinal") for row in close_rows], "count": len(close_rows)},
+    )
+    add(
+        "close_mode_stage1_supported_full_rank_finite_covariance",
+        bool(fixture.get("stage1_supported_full_rank_finite_covariance")),
+        fixture.get("stage1_evidence"),
+    )
+    add(
+        "close_mode_production_envelope_path_exercised",
+        bool(fixture.get("production_path_exercised")),
+        fixture.get("path_evidence"),
+    )
+    add(
+        "close_mode_between_sample_containment_checked",
+        bool(fixture.get("between_sample_checked") and fixture.get("between_sample_contained")),
+        fixture.get("between_sample_evidence"),
+    )
+    add(
+        "close_mode_qualifies_objectively",
+        bool(fixture.get("qualifies")),
+        fixture.get("qualification_evidence"),
+    )
+    return items, all(item["satisfied"] for item in items)

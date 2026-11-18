@@ -8,6 +8,7 @@ import dataclasses
 import gzip
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -3734,6 +3735,57 @@ def run_benchmark(output: Path) -> dict:
             _append_jsonl(stage_parity_output, parity)
             stage1_scalar_parity_rows.append(parity)
 
+    # Supported close/high-curvature fixture: a deterministic synthetic bound object fitted by
+    # the unchanged production Stage-I path with the frozen constants and the same seed axes. It
+    # is outside the three frozen projection strata (no cost enters the S statistics).
+    fixture_config = config["close_high_curvature_supported_fixture"]
+    fixture_id = str(fixture_config["regime_id"])
+    _, fixture_original, fixture_full = _previous_helpers()._make_batch(
+        fixture_id, fixture_config["settings"], config, assets, config_sha
+    )
+    fixture_attributable = build_attributable(fixture_original, assets)
+    fixture_pairs = [(ri, rri) for ri in seed_axis for rri in seed_axis]
+    fixture_seeds = tuple(
+        seed_state(fixture_attributable, float(fine_ranges[ri]), float(fine_rates[rri]), assets)
+        for ri, rri in fixture_pairs
+    )
+    fixture_cpu_start = time.process_time()
+    fixture_work = fit_stage1_batch(
+        fixture_full,
+        fixture_attributable,
+        fixture_seeds,
+        assets,
+        relative_rank_cutoff=rank_cutoff,
+        **stage1_floor,
+    )
+    fixture_cpu = time.process_time() - fixture_cpu_start
+    stage_records_by_regime[fixture_id] = (
+        fixture_attributable,
+        fixture_pairs,
+        fixture_seeds,
+        fixture_work.records,
+    )
+    fixture_fit_summary = {
+        "regime_id": fixture_id,
+        "settings": fixture_config["settings"],
+        "stage1_seeds": len(fixture_pairs),
+        "status_counts": dict(
+            sorted(Counter(record.status for record in fixture_work.records).items())
+        ),
+        "failure_counts": dict(
+            sorted(
+                Counter(
+                    str(record.failure) for record in fixture_work.records if record.failure
+                ).items()
+            )
+        ),
+        "cpu_seconds": fixture_cpu,
+        "batch_composition_digest": fixture_work.batch_composition_digest,
+        "role": "validation fixture; excluded from the projection strata",
+    }
+    summary["close_high_curvature_fixture"] = fixture_fit_summary
+    _atomic_json(output / "benchmark-checkpoint.json", summary)
+
     # Measure the required representative modes and the larger frozen scaling
     # population. The central mode retains the scalar sensitivity path; the
     # twelve noncentral trajectories use the production batched state-only path.
@@ -3745,7 +3797,7 @@ def run_benchmark(output: Path) -> dict:
     parameter_scale = np.asarray(
         [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
     )
-    for regime in config["synthetic_regimes"]:
+    for regime in (*config["synthetic_regimes"], fixture_id):
         attributable, pairs, seeds, records = stage_records_by_regime[regime]
         supported_modes: list[tuple] = []
         numerical_modes: list[tuple] = []
@@ -3763,7 +3815,9 @@ def run_benchmark(output: Path) -> dict:
         # only physically excluded fits) contributes finite-state, finite-covariance fits, labelled
         # as cost-measurement modes: envelope propagation cost and validity do not depend on the
         # physical status, and no scientific gate is relaxed.
-        mode_candidates_by_regime[regime] = supported_modes or numerical_modes
+        mode_candidates_by_regime[regime] = (
+            supported_modes if regime == fixture_id else supported_modes or numerical_modes
+        )
     target_mode_count = int(config["prediction_envelopes"]["alternate_batch_population"])
     selected_modes: list[tuple] = []
     cursor = {regime: 0 for regime in mode_candidates_by_regime}
@@ -3849,7 +3903,7 @@ def run_benchmark(output: Path) -> dict:
     t0_time = Time(config["t0_tai"], scale="tai")
     containment_checks = []
     uncertifiable = {}
-    for _regime in config["synthetic_regimes"]:
+    for _regime in (*config["synthetic_regimes"], fixture_id):
         index = next(
             (
                 i
@@ -3945,6 +3999,153 @@ def run_benchmark(output: Path) -> dict:
         },
     )
     envelope_semantics = _envelope_semantic_status(output)
+    close_regimes = (_envelope_validation.NAMED_CLOSE_HIGH_CURVATURE_REGIME, fixture_id)
+    close_rows = _envelope_validation.supported_close_high_curvature_rows(
+        envelope_rows, close_regimes
+    )
+    close_row_ordinals = {row["ordinal"] for row in close_rows}
+    fixture_indices = [i for i, row in enumerate(envelope_rows) if row["regime"] == fixture_id]
+    fixture_supported_records = [
+        record for record in stage_records_by_regime[fixture_id][3] if record.status == "supported"
+    ]
+
+    def _median_hourly_motion_arcsec(indices: list[int]) -> float | None:
+        medians = []
+        for i in indices:
+            centers = [(x.center_ra_rad, x.center_dec_rad) for x in mode_works[i].samples]
+            steps = [
+                _envelope.angular_separation(a_[0], a_[1], b_[0], b_[1])
+                for a_, b_ in itertools.pairwise(centers)
+            ]
+            if steps:
+                medians.append(float(np.median(steps)) / ARCSEC_RAD)
+        return float(np.median(medians)) if medians else None
+
+    motion_by_regime = {
+        regime: _median_hourly_motion_arcsec(
+            [i for i, row in enumerate(envelope_rows) if row["regime"] == regime]
+        )
+        for regime in (*config["synthetic_regimes"], fixture_id)
+    }
+    margin_by_regime: dict[str, float] = {}
+    for i, row in enumerate(envelope_rows):
+        margin = max(
+            (block.maximum_between_sample_margin_rad for block in population["mode_blocks"][i]),
+            default=0.0,
+        )
+        margin_by_regime[row["regime"]] = max(margin_by_regime.get(row["regime"], 0.0), margin)
+    ordinary = [
+        motion_by_regime[name]
+        for name in ("main_belt_like", "neo_0p05_au")
+        if motion_by_regime.get(name) is not None
+    ]
+    fixture_motion = motion_by_regime.get(fixture_id)
+    motion_ratio = (
+        None
+        if fixture_motion is None or not ordinary
+        else fixture_motion / max(max(ordinary), 1e-300)
+    )
+    fixture_settings = fixture_config["settings"]
+    fixture_range_au = float(fixture_settings["topocentric_range_au_at_t0"])
+    fixture_qualifies = bool(
+        motion_ratio is not None
+        and motion_ratio >= float(fixture_config["minimum_hourly_motion_ratio"])
+        and fixture_range_au <= float(fixture_config["maximum_topocentric_range_au"])
+    )
+    fixture_blocks = [population["mode_blocks"][i] for i in fixture_indices]
+    fixture_unions = [
+        _envelope.union_modes([blocks_[b] for blocks_ in fixture_blocks])
+        for b in range(len(blocks))
+    ]
+    fixture_checks = [c for c in containment_checks if c.get("regime") == fixture_id]
+    fixture_block_statuses = Counter(
+        block.status for blocks_ in fixture_blocks for block in blocks_
+    )
+    fixture_evidence = {
+        "stage1_supported_full_rank_finite_covariance": bool(
+            fixture_supported_records
+            and all(
+                record.rank == 6
+                and record.covariance is not None
+                and np.isfinite(record.covariance).all()
+                for record in fixture_supported_records
+            )
+        ),
+        "stage1_evidence": {
+            "supported_fits": len(fixture_supported_records),
+            "ranks": sorted({int(record.rank) for record in fixture_supported_records}),
+            "covariance_finite": bool(
+                all(np.isfinite(record.covariance).all() for record in fixture_supported_records)
+            ),
+            "status_counts": fixture_fit_summary["status_counts"],
+        },
+        "production_path_exercised": bool(
+            fixture_indices
+            and all(envelope_rows[i]["sample_count"] > 0 for i in fixture_indices)
+            and all(envelope_rows[i]["sigma_point_count"] == 13 for i in fixture_indices)
+            and any(block.rectangle is not None for blocks_ in fixture_blocks for block in blocks_)
+            and all(
+                union.status in ("certified", "insufficient", "unavailable")
+                for union in fixture_unions
+            )
+        ),
+        "path_evidence": {
+            "fixture_modes": len(fixture_indices),
+            "close_supported_ordinals": sorted(close_row_ordinals),
+            "mode_block_status_counts": dict(fixture_block_statuses),
+            "fixture_union_statuses": dict(Counter(union.status for union in fixture_unions)),
+            "fixture_union_reasons": sorted(
+                {reason for union in fixture_unions for reason in union.reasons}
+            ),
+            "fixture_union_edge_occupancy_max": max(
+                (union.edge_occupancy for union in fixture_unions), default=0.0
+            ),
+            "outward_scale_max": max(
+                (envelope_rows[i]["outward_scale_max"] for i in fixture_indices), default=None
+            ),
+            "availability_gate": "2 degrees",
+        },
+        "between_sample_checked": bool(
+            fixture_checks and all(c["checked"] > 0 for c in fixture_checks)
+        ),
+        "between_sample_contained": bool(
+            fixture_checks and all(c["contained"] for c in fixture_checks)
+        ),
+        "between_sample_evidence": fixture_checks,
+        "qualifies": fixture_qualifies,
+        "qualification_evidence": {
+            "rule": fixture_config["qualification_rule"],
+            "topocentric_range_au": fixture_range_au,
+            "relative_speed_km_s": [
+                float(fixture_settings["relative_radial_speed_km_s"]),
+                float(fixture_settings["relative_transverse_speed_km_s"]),
+            ],
+            "median_hourly_motion_arcsec_by_regime": motion_by_regime,
+            "hourly_motion_ratio_to_larger_ordinary_regime": motion_ratio,
+            "maximum_between_sample_margin_arcsec_by_regime": {
+                key: value / ARCSEC_RAD for key, value in margin_by_regime.items()
+            },
+        },
+    }
+    checklist, checklist_complete = _envelope_validation.completeness_checklist(
+        semantics=envelope_semantics,
+        measured_mode_count=len(envelope_rows),
+        required_mode_count=8,
+        scaling_population_complete=len(envelope_rows) >= target_mode_count,
+        close_rows=close_rows,
+        fixture=fixture_evidence,
+    )
+    _atomic_json(
+        output / "envelope-completeness-checklist.json",
+        {
+            "schema_name": "phase06_envelope_completeness_checklist",
+            "schema_version": 1,
+            "complete_approved_path": checklist_complete,
+            "checklist": checklist,
+            "close_high_curvature_fixture": fixture_fit_summary,
+            "close_high_curvature_fixture_envelope": fixture_evidence,
+        },
+    )
     summary["prediction_envelopes"] = {
         "measured_mode_count": len(envelope_rows),
         "required_mode_count": 8,
@@ -3953,17 +4154,16 @@ def run_benchmark(output: Path) -> dict:
         "semantics": envelope_semantics,
         "semantic_operations_cpu_seconds_per_mode": semantic_cpu / max(len(mode_works), 1),
         "semantic_operations_measured_blocks": len(blocks),
-        "complete_approved_path": all(
-            item["implemented"] and item["validated"] for item in envelope_semantics.values()
-        ),
+        "complete_approved_path": checklist_complete,
+        "completeness_checklist": checklist,
+        "supported_close_high_curvature_mode_count": len(close_rows),
+        "close_high_curvature_fixture": fixture_evidence["qualification_evidence"],
         "unimplemented_semantics": [
             name
             for name, item in envelope_semantics.items()
             if not (item["implemented"] and item["validated"])
         ],
-        "includes_close_high_curvature": any(
-            row["regime"] == "near_0p0102_au_extreme_rate" for row in envelope_rows
-        ),
+        "includes_close_high_curvature": bool(close_rows),
         "rows": envelope_rows,
         "measured_mode_cpu_p50": float(
             np.median([row["mode_cpu_seconds"] for row in envelope_rows])
@@ -4155,7 +4355,8 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
     )
     semantics = summary["prediction_envelopes"].get("semantics", {})
     envelope_complete = bool(
-        semantics
+        summary["prediction_envelopes"].get("complete_approved_path")
+        and semantics
         and all(
             semantics.get(name, {}).get("implemented") and semantics.get(name, {}).get("validated")
             for name in ENVELOPE_SEMANTICS

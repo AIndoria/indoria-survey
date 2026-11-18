@@ -292,6 +292,21 @@
     "range_rate_min_km_s": -80.0,
     "selection_rule": "row-major Cartesian product of the listed evenly spaced integer indices; no fit-result-dependent selection"
   },
+  "close_high_curvature_supported_fixture": {
+    "purpose": "synthetic supported close/high-curvature Stage-I mode for the envelope benchmark; the frozen near_0p0102_au_extreme_rate regime has no supported Stage-I fit, and no scientific gate is changed to create one",
+    "regime_id": "close_high_curvature_bound_0p02_au",
+    "qualification_rule": "topocentric range <= 0.05 au and median hourly angular motion of its supported-mode envelopes at least twice the larger of the main-belt-like and NEO medians",
+    "minimum_hourly_motion_ratio": 2.0,
+    "maximum_topocentric_range_au": 0.05,
+    "settings": {
+      "generator_only_model": "geocentric local Cartesian state",
+      "icrs_direction_unit": [-0.34, 0.72, 0.6],
+      "relative_radial_speed_km_s": 0.5,
+      "relative_transverse_speed_km_s": 5.0,
+      "topocentric_range_au_at_t0": 0.02,
+      "transverse_rule": "normalized cross of +z with direction"
+    }
+  },
   "starting_code_commit": "63fba38f0e313942e10a7c7b0a0b6328ae4b83f1",
   "synthetic_regimes": {
     "main_belt_like": {
