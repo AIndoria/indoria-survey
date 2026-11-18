@@ -258,3 +258,30 @@ def test_cross_mode_union_validation_requires_certified_members(mode):
     assert semantics["cross_mode_union"]["validated"] is False
     semantics = validation.assemble_semantics(synthetic, mixed, containment, cases, good)
     assert semantics["cross_mode_union"]["validated"] is True
+
+
+def test_union_containment_is_checked_for_unavailable_unions_and_ra_wrap(mode):
+    from indoria.phase06 import envelope_validation as validation
+
+    # A union wider than 2 degrees is "unavailable" but still carries an outward rectangle whose
+    # containment of every member (declination and wrap-safe RA) is a geometric property.
+    work = mode["hourly"]
+    wide = tuple(
+        dataclasses.replace(s, covariance_east_north_rad2=np.eye(2) * math.radians(0.6) ** 2 / 9.0)
+        for s in work.samples
+    )
+    moved = tuple(dataclasses.replace(s, center_ra_rad=s.center_ra_rad + 0.08) for s in wide)
+    population = validation.population_checks(
+        [dataclasses.replace(work, samples=wide), dataclasses.replace(work, samples=moved)],
+        mode["gm"],
+        [(0, 8)],
+    )
+    assert population["union_status_counts"] == {"unavailable": 1}
+    assert population["unions_with_rectangle"] == 1
+    assert population["unions_contain_members"] and population["union_area_monotone"]
+    near_zero, _ = env.bound_caps(np.radians([359.95]), np.radians([3.0]), np.radians([0.1]))
+    other, _ = env.bound_caps(np.radians([0.05]), np.radians([3.0]), np.radians([0.1]))
+    union, _ = env.union_rectangles([near_zero, other])
+    assert validation._rectangle_contains(union, near_zero)
+    assert validation._rectangle_contains(union, other)
+    assert not validation._rectangle_contains(near_zero, union)

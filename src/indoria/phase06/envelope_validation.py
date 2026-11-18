@@ -94,6 +94,18 @@ def synthetic_semantic_checks() -> dict[str, dict]:
     return results
 
 
+def _rectangle_contains(outer: env.Rectangle, inner: env.Rectangle) -> bool:
+    """Wrap-safe containment of one outward rectangle in another (declination and RA)."""
+    shift = float(env._wrap(inner.ra_reference_rad - outer.ra_reference_rad))
+    tolerance = 1e-15
+    return bool(
+        outer.dec_min_rad <= inner.dec_min_rad + tolerance
+        and outer.dec_max_rad >= inner.dec_max_rad - tolerance
+        and outer.ra_offset_min_rad <= inner.ra_offset_min_rad + shift + tolerance
+        and outer.ra_offset_max_rad >= inner.ra_offset_max_rad + shift - tolerance
+    )
+
+
 def population_checks(works: list, gm: np.ndarray, blocks: list[tuple[int, int]]) -> dict:
     """Checks on a population of mode envelopes (measured modes)."""
     per_block_unions = []
@@ -102,18 +114,19 @@ def population_checks(works: list, gm: np.ndarray, blocks: list[tuple[int, int]]
         mode_blocks.append([env.mode_block_envelope(work, gm, HOUR, a, b) for a, b in blocks])
     containment = True
     area_monotone = True
+    rectangle_unions = 0  # unions that carry a rectangle (certified or unavailable)
     statuses: dict[str, int] = {}
     for block_index in range(len(blocks)):
         members = [mode_blocks[m][block_index] for m in range(len(works))]
         union = env.union_modes(members)
         per_block_unions.append(union)
         statuses[union.status] = statuses.get(union.status, 0) + 1
-        if union.status == "certified":
+        if union.rectangle is not None:
+            rectangle_unions += 1
             for member in members:
                 containment &= (
                     member.rectangle is not None
-                    and union.rectangle.dec_min_rad <= member.rectangle.dec_min_rad
-                    and union.rectangle.dec_max_rad >= member.rectangle.dec_max_rad
+                    and _rectangle_contains(union.rectangle, member.rectangle)
                     and union.area_sr >= member.area_sr
                 )
                 area_monotone &= member.area_sr <= union.area_sr
@@ -128,6 +141,7 @@ def population_checks(works: list, gm: np.ndarray, blocks: list[tuple[int, int]]
         "modes": len(works),
         "blocks": len(blocks),
         "union_status_counts": statuses,
+        "unions_with_rectangle": rectangle_unions,
         "unions_contain_members": bool(containment),
         "union_area_monotone": bool(area_monotone),
         "sigma_outward_scale_edge_occupancy_recorded": bool(sigma_ok),
@@ -212,7 +226,7 @@ def assemble_semantics(
     cross_source = certifiable_population if certifiable_population is not None else population
     cross = bool(
         cross_source["modes"] > 0
-        and cross_source["union_status_counts"].get("certified", 0) > 0
+        and cross_source["unions_with_rectangle"] > 0
         and cross_source["unions_contain_members"]
         and cross_source["union_area_monotone"]
     )
