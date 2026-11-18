@@ -140,6 +140,16 @@ class PredictionEnvelopeSample:
     covariance_east_north_rad2: np.ndarray
     maximum_sigma_point_mahalanobis_radius: float
     outward_scale: float
+    # Trajectory data at the retarded emission epochs of the central mode and the twelve sigma
+    # points (index 0 is the central mode); consumed only by the certified between-sample bound.
+    trajectory_speed_km_s: tuple[float, ...] = ()
+    trajectory_range_km: tuple[float, ...] = ()
+    trajectory_position_offset_km: tuple[float, ...] = ()
+    trajectory_velocity_offset_km_s: tuple[float, ...] = ()
+    trajectory_body_distance_km: np.ndarray | None = None
+    observer_speed_km_s: float = 0.0
+    sigma_point_edge_occupancy: float = 0.0
+    sigma_point_failed_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -2167,6 +2177,7 @@ def propagate_sigma_point_envelope(
             predict_observation(central_propagation, epoch, observer, assets)
         )
     sigma_directions_by_epoch: list[list[np.ndarray]] = []
+    envelope_trajectory_data: list[tuple] = []
     rhs_calls = central_propagation.rhs_calls
     integrations = central_propagation.integration_count
     light_iterations = sum(item.light_time_iterations for item in central_predictions)
@@ -2227,17 +2238,23 @@ def propagate_sigma_point_envelope(
         reception = reception_offsets[epoch_index]
         fallback_mask = np.asarray([index in fallback_set for index in range(12)], dtype=bool)
 
-        def sigma_positions_at(
+        def sigma_states_at(
             seconds: np.ndarray, _fallback_mask: np.ndarray = fallback_mask
-        ) -> np.ndarray:
+        ) -> tuple[np.ndarray, np.ndarray]:
             safe_seconds = np.where(_fallback_mask, 0.0, seconds)
             scaled, _ = batched_sigma.sample(safe_seconds, allow_fallback=True)
             positions = scaled[:, :3] * AU_KM
+            velocities = scaled[:, 3:6] * 30.0
             for sigma_index in sorted(fallback_set):
-                positions[sigma_index] = fallback_props[sigma_index].sample(
-                    float(seconds[sigma_index])
-                )[0]
-            return positions
+                fallback_sample = fallback_props[sigma_index].sample(float(seconds[sigma_index]))
+                positions[sigma_index] = fallback_sample[0]
+                velocities[sigma_index] = fallback_sample[1]
+            return positions, velocities
+
+        def sigma_positions_at(
+            seconds: np.ndarray, _fallback_mask: np.ndarray = fallback_mask
+        ) -> np.ndarray:
+            return sigma_states_at(seconds, _fallback_mask)[0]
 
         reception_states = sigma_positions_at(np.full(12, reception))
         initial_ranges = np.linalg.norm(reception_states - observer[None, :], axis=1)
@@ -2254,10 +2271,35 @@ def propagate_sigma_point_envelope(
                 break
         else:
             raise SchemaError("sigma_light_time_failed_to_converge")
-        final_positions = sigma_positions_at(emissions)
+        final_positions, final_velocities = sigma_states_at(emissions)
         directions = final_positions - observer[None, :]
-        directions /= np.linalg.norm(directions, axis=1)[:, None]
+        ranges_sigma = np.linalg.norm(directions, axis=1)
+        directions /= ranges_sigma[:, None]
         sigma_directions_by_epoch.append([item for item in directions])
+        # Central trajectory at its own emission epoch, then body distances for all 13.
+        central_emission = central_predictions[epoch_index].emission_offset_seconds
+        central_position, central_velocity, _stm = central_propagation.sample(central_emission)
+        all_positions = np.vstack((central_position[None, :], final_positions))
+        all_velocities = np.vstack((central_velocity[None, :], final_velocities))
+        all_emissions = np.concatenate(([central_emission], emissions))
+        body_jd2 = float(state.epoch_tdb.jd2) + all_emissions / SECONDS_PER_DAY
+        body_positions = assets.body_positions_packed(
+            BODY_FORCE_ORDER,
+            np.full(len(all_emissions), float(state.epoch_tdb.jd1)),
+            body_jd2,
+        )
+        body_distance = np.linalg.norm(body_positions - all_positions[:, None, :], axis=2)
+        observer_velocity = assets.observer_state(epoch)[1]
+        envelope_trajectory_data.append(
+            (
+                np.linalg.norm(all_velocities, axis=1),
+                np.concatenate(([np.linalg.norm(central_position - observer)], ranges_sigma)),
+                np.linalg.norm(all_positions - central_position[None, :], axis=1),
+                np.linalg.norm(all_velocities - central_velocity[None, :], axis=1),
+                body_distance,
+                float(np.linalg.norm(observer_velocity)),
+            )
+        )
 
     samples: list[PredictionEnvelopeSample] = []
     any_outside = False
@@ -2278,6 +2320,7 @@ def propagate_sigma_point_envelope(
             raise SchemaError("prediction_angular_covariance_singular") from error
         maximum_radius = 0.0
         outward_scale = 1.0
+        edge_points = 0
         for direction in sigma_directions_by_epoch[index]:
             denominator = float(direction @ center.unit_icrs)
             if denominator <= 0:
@@ -2291,6 +2334,8 @@ def propagate_sigma_point_envelope(
             maximum_radius = max(maximum_radius, radius)
             boundary = 3.0 * norm / radius if radius > 0 else math.inf
             gap = norm - boundary
+            if radius >= 0.99 * 3.0:
+                edge_points += 1  # sigma point at (or beyond) the linear 3-sigma edge
             if gap > tolerance_rad:
                 any_outside = True
                 outward_scale = max(outward_scale, radius / 3.0)
@@ -2302,6 +2347,18 @@ def propagate_sigma_point_envelope(
                 covariance_east_north_rad2=angular_covariance * outward_scale**2,
                 maximum_sigma_point_mahalanobis_radius=maximum_radius,
                 outward_scale=outward_scale,
+                trajectory_speed_km_s=tuple(float(v) for v in envelope_trajectory_data[index][0]),
+                trajectory_range_km=tuple(float(v) for v in envelope_trajectory_data[index][1]),
+                trajectory_position_offset_km=tuple(
+                    float(v) for v in envelope_trajectory_data[index][2]
+                ),
+                trajectory_velocity_offset_km_s=tuple(
+                    float(v) for v in envelope_trajectory_data[index][3]
+                ),
+                trajectory_body_distance_km=envelope_trajectory_data[index][4],
+                observer_speed_km_s=envelope_trajectory_data[index][5],
+                sigma_point_edge_occupancy=edge_points / len(sigma_directions_by_epoch[index]),
+                sigma_point_failed_count=0,
             )
         )
     return PredictionEnvelopeWork(

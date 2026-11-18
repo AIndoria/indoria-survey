@@ -25,6 +25,8 @@ from astropy.time import Time, TimeDelta
 
 from indoria.phase06 import compiled as _compiled
 from indoria.phase06 import compiled_selftest as _selftest
+from indoria.phase06 import envelope as _envelope
+from indoria.phase06 import envelope_validation as _envelope_validation
 from indoria.phase06.batched import (
     BODY_FORCE_ORDER,
     _rhs_batch,
@@ -94,6 +96,8 @@ CODE_FILES = (
     ROOT / "src/indoria/phase06/batched_fit.py",
     ROOT / "src/indoria/phase06/compiled.py",
     ROOT / "src/indoria/phase06/compiled_selftest.py",
+    ROOT / "src/indoria/phase06/envelope.py",
+    ROOT / "src/indoria/phase06/envelope_validation.py",
     ROOT / "src/indoria/phase06/ephemeris.py",
     ROOT / "src/indoria/phase06/physical.py",
     ROOT / "scripts/phase06_physical_benchmark.py",
@@ -3736,47 +3740,58 @@ def run_benchmark(output: Path) -> dict:
         Time(config["t0_tai"], scale="tai") + TimeDelta(float(hour) * 3600.0, format="sec")
         for hour in range(-48, 49)
     )
-    mode_candidates = []
+    mode_candidates_by_regime: dict[str, list[tuple]] = {}
     parameter_scale = np.asarray(
         [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
     )
     for regime in config["synthetic_regimes"]:
         attributable, pairs, seeds, records = stage_records_by_regime[regime]
+        supported_modes: list[tuple] = []
+        numerical_modes: list[tuple] = []
         for index, record in enumerate(records):
-            if record.status != "supported" or record.covariance is None:
+            if record.covariance is None or record.state is None:
                 continue
             parameters0 = _chart_seed_parameters(seeds[index], attributable, assets)
             parameters = parameters0 + record.parameters_scaled * parameter_scale
             state, covariance_state = stage1_mode_state_covariance(
                 attributable, parameters, record.covariance, assets
             )
-            mode_candidates.append((regime, index, state, covariance_state))
-    selected_modes = []
-    for regime in config["synthetic_regimes"]:
-        first = next((mode for mode in mode_candidates if mode[0] == regime), None)
-        if first is not None:
-            selected_modes.append(first)
+            entry = (regime, index, state, covariance_state, record.status)
+            (supported_modes if record.status == "supported" else numerical_modes).append(entry)
+        # Supported modes are preferred. A regime with none (the close/extreme-rate regime has
+        # only physically excluded fits) contributes finite-state, finite-covariance fits, labelled
+        # as cost-measurement modes: envelope propagation cost and validity do not depend on the
+        # physical status, and no scientific gate is relaxed.
+        mode_candidates_by_regime[regime] = supported_modes or numerical_modes
     target_mode_count = int(config["prediction_envelopes"]["alternate_batch_population"])
-    for mode in mode_candidates:
-        if len(selected_modes) >= target_mode_count:
-            break
-        if not any(
-            existing[0] == mode[0] and existing[1] == mode[1] for existing in selected_modes
-        ):
-            selected_modes.append(mode)
+    selected_modes: list[tuple] = []
+    cursor = {regime: 0 for regime in mode_candidates_by_regime}
+    while len(selected_modes) < target_mode_count and any(
+        cursor[regime] < len(mode_candidates_by_regime[regime]) for regime in cursor
+    ):
+        for regime, candidates in mode_candidates_by_regime.items():  # deterministic round-robin
+            if len(selected_modes) >= target_mode_count:
+                break
+            if cursor[regime] < len(candidates):
+                selected_modes.append(candidates[cursor[regime]])
+                cursor[regime] += 1
     envelope_rows = []
     _atomic_json(output / "prediction-envelopes.json", envelope_rows)
-    for ordinal, (regime, seed_index, state, covariance_state) in enumerate(
+    mode_works: list = []
+    for ordinal, (regime, seed_index, state, covariance_state, mode_status) in enumerate(
         selected_modes[:target_mode_count]
     ):
         cpu_start = time.process_time()
         envelope = propagate_sigma_point_envelope(state, covariance_state, hourly_epochs, assets)
         cpu = time.process_time() - cpu_start
+        mode_works.append(envelope)
         envelope_rows.append(
             {
                 "ordinal": ordinal,
                 "regime": regime,
                 "seed_index": seed_index,
+                "mode_fit_status": mode_status,
+                "cost_measurement_mode_unsupported": mode_status != "supported",
                 "mode_cpu_seconds": cpu,
                 "sample_count": len(envelope.samples),
                 "sigma_point_count": envelope.sigma_point_count,
@@ -3802,6 +3817,91 @@ def run_benchmark(output: Path) -> dict:
                 "last_prediction_envelope": envelope_rows[-1],
             },
         )
+    # Envelope semantics: certified between-sample bounds, outward bounding, per-mode and
+    # cross-mode unions, grid/coarse-fine rule, original-versus-Stage-II comparison. The
+    # operations are measured, validated, and persisted before the semantic status is read.
+    gm_vector = np.asarray([assets.gm_km3_s2[body] for body in BODY_FORCE_ORDER])
+    blocks = [(6 * b, 6 * b + 6) for b in range(7)] + [(54 + 6 * b, 60 + 6 * b) for b in range(7)]
+    semantic_cpu_start = time.process_time()
+    population = _envelope_validation.population_checks(mode_works, gm_vector, blocks)
+    half = max(1, len(mode_works) // 2)
+    stage2_like = [
+        _envelope.union_modes([mode_blocks[b] for mode_blocks in population["mode_blocks"][:half]])
+        for b in range(len(blocks))
+    ]
+    comparison = _envelope.compare_original_to_stage2(population["unions"], stage2_like)
+    semantic_cpu = time.process_time() - semantic_cpu_start
+    t0_time = Time(config["t0_tai"], scale="tai")
+    containment_checks = []
+    uncertifiable = {}
+    for _regime in config["synthetic_regimes"]:
+        index = next((i for i, row in enumerate(envelope_rows) if row["regime"] == _regime), None)
+        if index is None:
+            continue
+        _r, _seed, mode_state, mode_covariance, _status = selected_modes[index]
+        for window_hours in (0, 24, -44):
+            hourly_window = tuple(
+                t0_time + TimeDelta((window_hours + h) * 3600.0, format="sec") for h in range(-4, 5)
+            )
+            fine_window = tuple(
+                t0_time + TimeDelta(window_hours * 3600.0 + m * 600.0, format="sec")
+                for m in range(-24, 25)
+            )
+            hourly_work = propagate_sigma_point_envelope(
+                mode_state, mode_covariance, hourly_window, assets
+            )
+            fine_work = propagate_sigma_point_envelope(
+                mode_state, mode_covariance, fine_window, assets
+            )
+            check = _envelope_validation.fine_sample_containment(
+                hourly_work, fine_work, gm_vector, 4
+            )
+            check.update({"regime": _regime, "window_center_hours": window_hours})
+            containment_checks.append(check)
+        if not uncertifiable:
+            uncertifiable = _envelope_validation.uncertifiable_cases(mode_works[index], gm_vector)
+    synthetic_checks = _envelope_validation.synthetic_semantic_checks()
+    semantics_record = _envelope_validation.assemble_semantics(
+        synthetic_checks, population, containment_checks, uncertifiable
+    )
+    _atomic_json(
+        output / "envelope-semantics-validation.json",
+        {
+            "schema_name": "phase06_envelope_semantics_validation",
+            "schema_version": 1,
+            "semantics": semantics_record,
+            "synthetic_checks": synthetic_checks,
+            "population": {
+                key: value
+                for key, value in population.items()
+                if key not in ("mode_blocks", "unions")
+            },
+            "union_blocks": [
+                {
+                    "status": union.status,
+                    "area_sr": union.area_sr,
+                    "reasons": list(union.reasons),
+                    "edge_occupancy": union.edge_occupancy,
+                    "maximum_between_sample_margin_arcsec": union.maximum_between_sample_margin_rad
+                    / ARCSEC_RAD,
+                }
+                for union in population["unions"]
+            ],
+            "stage2_like_comparison": {
+                "narrowed": comparison.narrowed,
+                "strictly_smaller_blocks": comparison.strictly_smaller_blocks,
+                "not_larger_everywhere": comparison.not_larger_everywhere,
+                "unresolved_blocks": list(comparison.unresolved_blocks),
+                "reasons": list(comparison.reasons),
+                "role": "operation-cost measurement on a subset-versus-full union; semantics are "
+                "validated by the synthetic checks",
+            },
+            "fine_sample_containment": containment_checks,
+            "uncertifiable_cases": uncertifiable,
+            "semantic_operations_cpu_seconds": semantic_cpu,
+            "semantic_operations_cpu_seconds_per_mode": semantic_cpu / max(len(mode_works), 1),
+        },
+    )
     envelope_semantics = _envelope_semantic_status(output)
     summary["prediction_envelopes"] = {
         "measured_mode_count": len(envelope_rows),
@@ -3809,6 +3909,8 @@ def run_benchmark(output: Path) -> dict:
         "target_scaling_population": target_mode_count,
         "scaling_population_complete": len(envelope_rows) >= target_mode_count,
         "semantics": envelope_semantics,
+        "semantic_operations_cpu_seconds_per_mode": semantic_cpu / max(len(mode_works), 1),
+        "semantic_operations_measured_blocks": len(blocks),
         "complete_approved_path": all(
             item["implemented"] and item["validated"] for item in envelope_semantics.values()
         ),
@@ -3934,6 +4036,14 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
     # for between-sample bounds and outward-union bookkeeping until those
     # prospective operations have their own measured implementation.
     envelope_bound_union_seconds = envelope_seconds
+    measured_semantic = summary["prediction_envelopes"].get(
+        "semantic_operations_cpu_seconds_per_mode"
+    )
+    if measured_semantic is not None and summary["prediction_envelopes"].get("semantics"):
+        # The between-sample bound, outward bounding, unions and comparison were actually measured
+        # (14 six-hour blocks over the mode population): charge the measured per-mode cost for the
+        # original and Stage-II populations in place of the conservative allowance.
+        envelope_bound_union_seconds = float(measured_semantic) * envelope_population * 2.0
     # The 3x500 covariance-validation allowance is bounded by charging every
     # realization for a complete worst-stratum initial fit, Stage-I fit and
     # full nonlinear envelope. That is deliberately larger than a single
