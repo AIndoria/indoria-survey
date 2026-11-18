@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gzip
 import hashlib
 import importlib.util
@@ -3847,12 +3848,16 @@ def run_benchmark(output: Path) -> dict:
                 t0_time + TimeDelta(window_hours * 3600.0 + m * 600.0, format="sec")
                 for m in range(-24, 25)
             )
+            # The envelope propagation requires the epochs to bracket the mode epoch, so the
+            # mode epoch itself leads each window and is dropped from the comparison.
             hourly_work = propagate_sigma_point_envelope(
-                mode_state, mode_covariance, hourly_window, assets
+                mode_state, mode_covariance, (t0_time, *hourly_window), assets
             )
             fine_work = propagate_sigma_point_envelope(
-                mode_state, mode_covariance, fine_window, assets
+                mode_state, mode_covariance, (t0_time, *fine_window), assets
             )
+            hourly_work = dataclasses.replace(hourly_work, samples=hourly_work.samples[1:])
+            fine_work = dataclasses.replace(fine_work, samples=fine_work.samples[1:])
             check = _envelope_validation.fine_sample_containment(
                 hourly_work, fine_work, gm_vector, 4
             )
