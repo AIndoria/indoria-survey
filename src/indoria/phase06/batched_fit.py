@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from astropy.time import Time
+from numba.typed import List as _TypedList
 
+from indoria.phase06 import compiled as _compiled
 from indoria.phase06.batched import integrate_batched
 from indoria.phase06.contracts import SchemaError
 from indoria.phase06.ephemeris import AU_KM, C_KM_S, DynamicsAssets
@@ -40,6 +43,15 @@ from indoria.phase06.physical import (
     earth_hill_and_energy,
 )
 
+BATCH_FORMATION_POLICY = (
+    "all supplied cells form the initial batch in original index order; each LM iteration "
+    "evaluates the active cells (not converged, not failed, attempts below the cap) in original "
+    "index order as one batch; the augmented re-check batch is the accepted-state-only subset in "
+    "original index order; an exception batch is retried as singletons in index order; the "
+    "refinement bucket step is set by the maximum required span of the cells active in the "
+    "bucket; no cell reordering, neighbour reuse or warm start"
+)
+
 
 @dataclass(frozen=True)
 class BatchedFitWork:
@@ -48,6 +60,12 @@ class BatchedFitWork:
     shared_operations: tuple[dict[str, float | int | str], ...]
     elapsed_cpu_seconds: float
     fallback_cell_indices: tuple[int, ...]
+    fallback_cpu_seconds_by_cell: dict[int, float] = field(default_factory=dict)
+    fallback_calls_by_cell: dict[int, int] = field(default_factory=dict)
+    fallback_failure_types_by_cell: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    batch_composition_digest: str = ""
+    maximum_batch_size: int = 0
+    batch_formation_policy: str = ""
 
 
 def _time_offsets(
@@ -64,7 +82,7 @@ def _time_offsets(
     ) * 86400.0
 
 
-def _predict_batch(
+def _predict_batch_numpy(
     batch: AstrometryBatch,
     epochs: tuple[Time, ...],
     states: list[PhysicalState],
@@ -110,7 +128,7 @@ def _predict_batch(
     fallback_set = set(fallback)
     raw_residual = np.full((count, 2 * len(epochs)), np.nan, dtype=np.float64)
     raw_jacobian = np.full((count, 2 * len(epochs), parameter_count), np.nan, dtype=np.float64)
-    directions, east, north, chol, sorted_epochs = observed
+    directions, east, north, _chol, sorted_epochs = observed
     light_iterations = 0
     successful = np.asarray(
         [index for index in range(count) if index not in fallback_set], dtype=int
@@ -198,6 +216,264 @@ def _predict_batch(
                 raw_jacobian[index, 2 * observation_index : 2 * observation_index + 2] = jac
         light_iterations += int(iterations[successful].sum())
 
+    return _finish_prediction(
+        batch,
+        len(epochs),
+        states,
+        assets,
+        observed,
+        propagation,
+        raw_residual,
+        raw_jacobian,
+        successful,
+        light_iterations,
+        parameter_count,
+    )
+
+
+_RECEPTION_CACHE: dict[int, tuple] = {}
+_OBSERVER_CACHE: dict[int, tuple] = {}
+_CACHE_LIMIT = 64
+
+
+def _reception_jd(
+    epochs: tuple[Time, ...], assets: DynamicsAssets
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit invariant: reception-TDB parts for a frozen epoch tuple (identity-keyed, ref held)."""
+    hit = _RECEPTION_CACHE.get(id(epochs))
+    if hit is not None and hit[0] is epochs and hit[1] is assets:
+        return hit[2], hit[3]
+    reception_tdb = tuple(assets.tdb_from_tai(epoch) for epoch in epochs)
+    first = np.asarray([float(epoch.jd1) for epoch in reception_tdb])
+    second = np.asarray([float(epoch.jd2) for epoch in reception_tdb])
+    if len(_RECEPTION_CACHE) >= _CACHE_LIMIT:
+        _RECEPTION_CACHE.clear()
+    _RECEPTION_CACHE[id(epochs)] = (epochs, assets, first, second)
+    return first, second
+
+
+def _observer_positions(sorted_epochs: tuple[Time, ...], assets: DynamicsAssets) -> np.ndarray:
+    """Fit invariant: observer barycentric positions at frozen reception epochs."""
+    hit = _OBSERVER_CACHE.get(id(sorted_epochs))
+    if hit is not None and hit[0] is sorted_epochs and hit[1] is assets:
+        return hit[2]
+    positions = np.ascontiguousarray(
+        np.asarray([assets.observer_state(epoch)[0] for epoch in sorted_epochs], dtype=np.float64)
+    )
+    if len(_OBSERVER_CACHE) >= _CACHE_LIMIT:
+        _OBSERVER_CACHE.clear()
+    _OBSERVER_CACHE[id(sorted_epochs)] = (sorted_epochs, assets, positions)
+    return positions
+
+
+def _predict_batch(
+    batch: AstrometryBatch,
+    epochs: tuple[Time, ...],
+    states: list[PhysicalState],
+    sensitivities_scaled: np.ndarray | None,
+    assets: DynamicsAssets,
+    observed: tuple[np.ndarray, ...],
+    base_step_seconds: float = 21600.0,
+    minimum_factors: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, int, int, int, np.ndarray, tuple[int, ...], dict[int, str]]:
+    """A4: residuals and q-Jacobians through the compiled observation-model kernel.
+
+    The integration (A1), batch formation, whitening, fallback routing and every control
+    decision are exactly those of ``_predict_batch_numpy``; a kernel failure is replayed
+    through the reference implementation so the typed exception is the validated one.
+    """
+    if _compiled.reference_mode():
+        return _predict_batch_numpy(
+            batch,
+            epochs,
+            states,
+            sensitivities_scaled,
+            assets,
+            observed,
+            base_step_seconds,
+            minimum_factors,
+        )
+    count = len(states)
+    parameter_count = 0 if sensitivities_scaled is None else int(sensitivities_scaled.shape[2])
+    reception_first, reception_second = _reception_jd(epochs, assets)
+    origins = [state.epoch_tdb for state in states]
+    state_first = np.asarray([float(epoch.jd1) for epoch in origins])
+    state_second = np.asarray([float(epoch.jd2) for epoch in origins])
+    offsets = (
+        (reception_first[None, :] - state_first[:, None])
+        + (reception_second[None, :] - state_second[:, None])
+    ) * 86400.0
+    spans = np.max(np.abs(offsets), axis=1)
+    positions_km = np.asarray([state.position_barycentric_km for state in states])
+    velocities_km_s = np.asarray([state.velocity_barycentric_km_s for state in states])
+    range_bound_km = (
+        np.linalg.norm(positions_km, axis=1)
+        + np.linalg.norm(velocities_km_s, axis=1) * spans
+        + 2.0 * AU_KM
+    )
+    light_margin_seconds = range_bound_km / C_KM_S + 120.0
+    low = offsets.min(axis=1) - light_margin_seconds
+    high = offsets.max(axis=1) + 1.0
+    propagation = integrate_batched(
+        positions_km,
+        velocities_km_s,
+        state_first,
+        state_second,
+        sensitivities_scaled,
+        low,
+        high,
+        assets,
+        base_step_seconds=base_step_seconds,
+        minimum_factors=minimum_factors,
+    )
+    fallback = propagation.fallback_indices
+    directions, east, north, _chol, sorted_epochs = observed
+    fallback_mask = np.zeros(count, dtype=np.bool_)
+    if fallback:
+        fallback_mask[np.asarray(fallback, dtype=np.int64)] = True
+    successful_mask = ~fallback_mask
+    successful = np.flatnonzero(successful_mask)
+    if not len(successful):
+        # Every trajectory is a scalar-oracle fallback: nothing for the kernel to evaluate.
+        return _finish_prediction(
+            batch,
+            len(epochs),
+            states,
+            assets,
+            observed,
+            propagation,
+            np.full((count, 2 * len(sorted_epochs)), np.nan, dtype=np.float64),
+            np.full((count, 2 * len(sorted_epochs), parameter_count), np.nan, dtype=np.float64),
+            successful,
+            0,
+            parameter_count,
+        )
+    width = 6 + 6 * parameter_count
+    dense_y0 = _TypedList()
+    dense_polynomial = _TypedList()
+    step_seconds: list[float] = []
+    step_counts: list[int] = []
+    forward_bucket = np.full(count, -1, dtype=np.int64)
+    forward_row = np.zeros(count, dtype=np.int64)
+    forward_coverage = np.zeros(count, dtype=np.float64)
+    backward_bucket = np.full(count, -1, dtype=np.int64)
+    backward_row = np.zeros(count, dtype=np.int64)
+    backward_coverage = np.zeros(count, dtype=np.float64)
+    for buckets, target in (
+        (propagation.forward, (forward_bucket, forward_row, forward_coverage)),
+        (propagation.backward, (backward_bucket, backward_row, backward_coverage)),
+    ):
+        for bucket in buckets:
+            if bucket.dense_y0 is None or bucket.dense_polynomial is None:
+                return _predict_batch_numpy(
+                    batch,
+                    epochs,
+                    states,
+                    sensitivities_scaled,
+                    assets,
+                    observed,
+                    base_step_seconds,
+                    minimum_factors,
+                )
+            ordinal = len(step_seconds)
+            dense_y0.append(bucket.dense_y0)
+            dense_polynomial.append(bucket.dense_polynomial)
+            step_seconds.append(bucket.step_seconds)
+            step_counts.append(len(bucket.steps))
+            target[0][bucket.indices] = ordinal
+            target[1][bucket.indices] = bucket.dense_rows
+            target[2][bucket.indices] = bucket.coverage
+    if not step_seconds:  # a typed list needs a concrete element type
+        dense_y0.append(np.zeros((1, 1, width)))
+        dense_polynomial.append(np.zeros((1, 7, 1, width)))
+        step_seconds.append(1.0)
+        step_counts.append(1)
+    raw_residual = np.full((count, 2 * len(sorted_epochs)), np.nan, dtype=np.float64)
+    raw_jacobian = np.full(
+        (count, 2 * len(sorted_epochs), parameter_count), np.nan, dtype=np.float64
+    )
+    code, _observation_index, light_iterations = _compiled.predict_observations(
+        np.ascontiguousarray(offsets),
+        successful_mask,
+        fallback_mask,
+        _observer_positions(sorted_epochs, assets),
+        np.ascontiguousarray(directions, dtype=np.float64),
+        np.ascontiguousarray(east, dtype=np.float64),
+        np.ascontiguousarray(north, dtype=np.float64),
+        np.ascontiguousarray(propagation.initial_values),
+        forward_bucket,
+        forward_row,
+        forward_coverage,
+        backward_bucket,
+        backward_row,
+        backward_coverage,
+        dense_y0,
+        dense_polynomial,
+        np.asarray(step_seconds, dtype=np.float64),
+        np.asarray(step_counts, dtype=np.int64),
+        parameter_count,
+        raw_residual,
+        raw_jacobian,
+    )
+    if code:
+        # Reproduce the validated typed exception through the reference implementation.
+        _predict_batch_numpy(
+            batch,
+            epochs,
+            states,
+            sensitivities_scaled,
+            assets,
+            observed,
+            base_step_seconds,
+            minimum_factors,
+        )
+        raise SchemaError(_compiled.OBSERVATION_MESSAGES[int(code)])
+    return _finish_prediction(
+        batch,
+        len(epochs),
+        states,
+        assets,
+        observed,
+        propagation,
+        raw_residual,
+        raw_jacobian,
+        successful,
+        int(light_iterations),
+        parameter_count,
+    )
+
+
+def _batched_physical_derivative(state: PhysicalState, assets: DynamicsAssets) -> np.ndarray:
+    """A3: compiled ``_physical_derivative`` for the batched path (scalar oracle unchanged)."""
+    if not _compiled.reference_mode():
+        derivative = _compiled.physical_derivative_vector(
+            float(state.epoch_tdb.jd1),
+            float(state.epoch_tdb.jd2),
+            state.position_barycentric_km,
+            state.velocity_barycentric_km_s,
+            assets,
+        )
+        if derivative is not None:
+            return derivative
+    return _physical_derivative(state, assets)  # reference value, or the validated typed failure
+
+
+def _finish_prediction(
+    batch: AstrometryBatch,
+    epoch_count: int,
+    states: list[PhysicalState],
+    assets: DynamicsAssets,
+    observed: tuple[np.ndarray, ...],
+    propagation,
+    raw_residual: np.ndarray,
+    raw_jacobian: np.ndarray,
+    successful: np.ndarray,
+    light_iterations: int,
+    parameter_count: int,
+) -> tuple[np.ndarray, np.ndarray, int, int, int, np.ndarray, tuple[int, ...], dict[int, str]]:
+    """Whitening, scalar-oracle fallback and the return tuple (shared by both paths)."""
+    chol = observed[3]
+    fallback = propagation.fallback_indices
     # The batch covariance is shared by cells; solve all right-hand sides in
     # one triangular solve while retaining the full cross-exposure terms.
     whitened = np.full_like(raw_residual, np.nan)
@@ -205,10 +481,10 @@ def _predict_batch(
     if len(successful):
         whitened[successful] = np.linalg.solve(chol, raw_residual[successful].T).T
         if parameter_count:
-            right = raw_jacobian[successful].transpose(1, 0, 2).reshape(2 * len(epochs), -1)
+            right = raw_jacobian[successful].transpose(1, 0, 2).reshape(2 * epoch_count, -1)
             solved = np.linalg.solve(chol, right)
             whitened_jacobian[successful] = solved.reshape(
-                2 * len(epochs), len(successful), parameter_count
+                2 * epoch_count, len(successful), parameter_count
             ).transpose(1, 0, 2)
 
     # Any trajectory that exhausted the fixed-step schedule uses the corrected
@@ -217,7 +493,9 @@ def _predict_batch(
     scalar_integrations = 0
     scalar_light_iterations = 0
     fallback_failures: dict[int, str] = {}
+    fallback_cpu: dict[int, float] = {}
     for index in fallback:
+        fallback_started = time.process_time()
         try:
             if not bool(getattr(batch, "_phase06_is_stage1", False)):
                 parameters = _initial_parameters_for_state(states[index], batch, assets)
@@ -250,7 +528,9 @@ def _predict_batch(
                 )
         except (SchemaError, FloatingPointError, ValueError, np.linalg.LinAlgError) as error:
             fallback_failures[index] = f"initial_evaluation:{type(error).__name__}:{error}"
+            fallback_cpu[index] = time.process_time() - fallback_started
             continue
+        fallback_cpu[index] = time.process_time() - fallback_started
         scalar_rhs_calls += int(scalar[4])
         scalar_integrations += int(scalar[5])
         scalar_light_iterations += int(scalar[6])
@@ -260,6 +540,12 @@ def _predict_batch(
                 scalar[1] * np.asarray(batch._phase06_parameter_scale)[None, :]
             )
         raw_residual[index] = scalar[3]
+    try:
+        # Direct per-trajectory scalar-fallback CPU, read by the caller (None attribute on
+        # frozen batch objects simply means no direct charge is available).
+        batch._phase06_fallback_cpu = fallback_cpu
+    except AttributeError:
+        pass
     return (
         whitened,
         whitened_jacobian,
@@ -381,6 +667,9 @@ def _fit_batched(
     counters = np.zeros((n, 4), dtype=np.float64)  # CPU, RHS, integrations, light time
     shared_operations: list[dict[str, float | int | str]] = []
     fallback_cells: set[int] = set()
+    fallback_cpu_by_cell: dict[int, float] = {}
+    fallback_calls_by_cell: dict[int, int] = {}
+    fallback_failure_types: dict[int, list[str]] = {}
     initial_evaluation_failures: dict[int, str] = {}
     trial_evaluation_failures: dict[int, str] = {}
     first_evaluation = True
@@ -408,7 +697,7 @@ def _fit_batched(
                 state, jacobian, epoch_derivative = _state_from_stage1_parameters(
                     attributable, parameters, assets
                 )
-                jacobian -= np.outer(_physical_derivative(state, assets), epoch_derivative)
+                jacobian -= np.outer(_batched_physical_derivative(state, assets), epoch_derivative)
             else:
                 state, jacobian = chart_state_and_jacobian(
                     attributable, parameters, float(ranges[index]), float(rates[index]), assets
@@ -425,6 +714,7 @@ def _fit_batched(
         }
         fit_batch._phase06_ranges = ranges[indices]
         fit_batch._phase06_rates = rates[indices]
+        fit_batch._phase06_fallback_cpu = {}
         start = time.process_time()
         (
             residual,
@@ -449,6 +739,19 @@ def _fit_batched(
             first_evaluation = False
         cpu = time.process_time() - start
         fallback_cells.update(int(indices[index]) for index in fallback)
+        direct_fallback = {
+            int(local): float(seconds)
+            for local, seconds in getattr(fit_batch, "_phase06_fallback_cpu", {}).items()
+            if int(local) in {int(item) for item in fallback}
+        }
+        direct_total = min(sum(direct_fallback.values()), cpu)
+        for local, seconds in direct_fallback.items():
+            cell = int(indices[local])
+            fallback_cpu_by_cell[cell] = fallback_cpu_by_cell.get(cell, 0.0) + seconds
+            fallback_calls_by_cell[cell] = fallback_calls_by_cell.get(cell, 0) + 1
+            reason = fallback_failures.get(local)
+            if reason is not None:
+                fallback_failure_types.setdefault(cell, []).append(reason)
         shared_operations.append(
             {
                 "operation": (
@@ -462,13 +765,23 @@ def _fit_batched(
                 ),
                 "active_cell_indices": ",".join(str(int(index)) for index in indices),
                 "cpu_seconds": cpu,
+                "fallback_cpu_seconds": direct_total,
+                "fallback_cell_indices": ",".join(
+                    str(int(indices[local])) for local in sorted(direct_fallback)
+                ),
                 "rhs_calls": rhs_calls,
                 "integration_attempts": integrations,
                 "light_time_iterations": light,
             }
         )
         if len(indices):
-            counters[indices, 0] += cpu / len(indices)
+            # Shared batched CPU is split over the participating active cells; scalar-fallback
+            # CPU is charged directly to the triggering cell.
+            counters[indices, 0] += (cpu - direct_total) / len(indices)
+            measured = sum(direct_fallback.values())
+            for local, seconds in direct_fallback.items():
+                # direct_total is clamped to cpu, so attribution always reconciles to cpu.
+                counters[int(indices[local]), 0] += seconds * (direct_total / measured)
             counters[indices, 1] += rhs_calls / len(indices)
             counters[indices, 2] += integrations / len(indices)
             counters[indices, 3] += light / len(indices)
@@ -974,12 +1287,29 @@ def _fit_batched(
                 jacobian.copy(),
             )
         )
+    composition = "\n".join(
+        f"{operation['operation']}|{operation['active_cell_indices']}"
+        for operation in shared_operations
+    )
     return BatchedFitWork(
         tuple(records),
         tuple(range(n)),
         tuple(shared_operations),
         time.process_time() - fit_cpu_start,
         tuple(sorted(fallback_cells)),
+        dict(fallback_cpu_by_cell),
+        dict(fallback_calls_by_cell),
+        {cell: tuple(reasons) for cell, reasons in fallback_failure_types.items()},
+        hashlib.sha256(composition.encode()).hexdigest(),
+        max(
+            (
+                len(str(op["active_cell_indices"]).split(","))
+                for op in shared_operations
+                if op["active_cell_indices"]
+            ),
+            default=0,
+        ),
+        BATCH_FORMATION_POLICY,
     )
 
 

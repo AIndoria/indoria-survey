@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.integrate._ivp import dop853_coefficients as _dop
 
+from indoria.phase06 import compiled as _compiled
 from indoria.phase06.contracts import SchemaError
 from indoria.phase06.ephemeris import AU_KM, SECONDS_PER_DAY, DynamicsAssets
 
@@ -147,6 +148,11 @@ class _DenseBucket:
     coverage: np.ndarray
     factor: int
     dense_rows: np.ndarray
+    # Compiled-path dense arrays (shared by all keep-subsets of the bucket); None for the
+    # NumPy reference path.
+    dense_y0: np.ndarray | None = None
+    dense_polynomial: np.ndarray | None = None
+    step_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -214,7 +220,7 @@ class BatchedPropagation:
         return values[:, :6], values[:, 6:].reshape(self.count, 6, self.parameter_count)
 
 
-def _integrate_bucket(
+def _integrate_bucket_numpy(
     y0: np.ndarray,
     indices: np.ndarray,
     jd1: np.ndarray,
@@ -288,6 +294,81 @@ def _integrate_bucket(
         rhs_calls,
         maximum_state_error,
         maximum_sensitivity_error,
+    )
+
+
+def _integrate_bucket(
+    y0: np.ndarray,
+    indices: np.ndarray,
+    jd1: np.ndarray,
+    jd2: np.ndarray,
+    spans: np.ndarray,
+    assets: DynamicsAssets,
+    parameter_count: int,
+    factor: int,
+    base_step_seconds: float,
+) -> tuple[_DenseBucket, np.ndarray, int, np.ndarray, np.ndarray]:
+    """A1: compiled fixed-step bucket; identical orchestration and typed failures."""
+    if _compiled.reference_mode():
+        return _integrate_bucket_numpy(
+            y0, indices, jd1, jd2, spans, assets, parameter_count, factor, base_step_seconds
+        )
+    local_y = np.ascontiguousarray(y0[indices])
+    required = np.abs(spans[indices])
+    duration = float(required.max(initial=0.0))
+    if duration == 0.0:
+        empty = _DenseBucket(indices, (), required, factor, np.arange(len(indices)))
+        zeros = np.zeros(len(indices), dtype=np.float64)
+        return empty, np.zeros(len(indices), dtype=bool), 0, zeros, zeros
+    base_steps = max(1, math.ceil(duration / base_step_seconds))
+    step_count = base_steps * factor
+    h = math.copysign(duration / step_count, float(spans[indices][np.argmax(required)]))
+    if np.any(spans[indices] * h < -1e-12):
+        raise SchemaError("batched_direction_bucket_mixed_sign")
+    coefs, meta, gm = _compiled.pack_assets(assets)
+    dense_y0, polynomial, failing, max_state, max_sensitivity, status = _compiled.integrate_bucket(
+        local_y,
+        np.ascontiguousarray(jd1[indices]),
+        np.ascontiguousarray(jd2[indices]),
+        h,
+        step_count,
+        parameter_count,
+        coefs,
+        meta,
+        gm,
+        _compiled.BODY_SEGMENTS,
+        _STATE_ATOL,
+        _compiled.A,
+        _compiled.B,
+        _compiled.C,
+        _compiled.D,
+        _compiled.E3,
+        _compiled.E5,
+    )
+    if np.any(status):
+        # Reproduce the validated typed exception through the reference implementation.
+        _integrate_bucket_numpy(
+            y0, indices, jd1, jd2, spans, assets, parameter_count, factor, base_step_seconds
+        )
+        raise SchemaError(f"compiled_dynamics_failure_not_reproduced:{int(status.max())}")
+    steps = tuple(
+        _DenseStep(index * h, h, dense_y0[index], polynomial[index]) for index in range(step_count)
+    )
+    return (
+        _DenseBucket(
+            indices,
+            steps,
+            required,
+            factor,
+            np.arange(len(indices)),
+            dense_y0,
+            polynomial,
+            float(h),
+        ),
+        failing,
+        16 * step_count * len(indices),
+        max_state,
+        max_sensitivity,
     )
 
 
@@ -409,6 +490,9 @@ def integrate_batched(
                         bucket.coverage[keep],
                         factor,
                         bucket.dense_rows[keep],
+                        bucket.dense_y0,
+                        bucket.dense_polynomial,
+                        bucket.step_seconds,
                     )
                 )
                 selected_factors[active[passed]] = np.maximum(

@@ -23,6 +23,8 @@ from types import SimpleNamespace
 import numpy as np
 from astropy.time import Time, TimeDelta
 
+from indoria.phase06 import compiled as _compiled
+from indoria.phase06 import compiled_selftest as _selftest
 from indoria.phase06.batched import (
     BODY_FORCE_ORDER,
     _rhs_batch,
@@ -72,10 +74,26 @@ CONFIG_PATH = ROOT / "tests/fixtures/phase06/physical-batched-microbenchmark-inp
 ASSET_MANIFEST = ROOT / "data/reference/phase06-dynamics/manifest.json"
 PREVIOUS_HELPERS = ROOT / "scripts/phase06_physical_benchmark.py"
 _PREFLIGHT_STAGE_CLOCK: tuple[float, float] | None = None
+# Attempt-15 (NumPy production path) frozen constants, for the >2x growth review rule.
+ATTEMPT15_CONSTANTS = {
+    "delta_r_initial": 4.976980019937951e-07,
+    "delta_r_stage1": 8.443612759454357e-07,
+    "relative_rank_cutoff": 4.087155485300988e-06,
+    "deltaJ_j": [
+        7.210109743353393e-06,
+        4.7360343147249575e-06,
+        7.4921176558260875e-06,
+        5.217738519058804e-06,
+        0.0020338324069120177,
+        2.8665836817632516e-05,
+    ],
+}
 _APPEND_JSONL_CPU_SECONDS = 0.0
 CODE_FILES = (
     ROOT / "src/indoria/phase06/batched.py",
     ROOT / "src/indoria/phase06/batched_fit.py",
+    ROOT / "src/indoria/phase06/compiled.py",
+    ROOT / "src/indoria/phase06/compiled_selftest.py",
     ROOT / "src/indoria/phase06/ephemeris.py",
     ROOT / "src/indoria/phase06/physical.py",
     ROOT / "scripts/phase06_physical_benchmark.py",
@@ -189,6 +207,7 @@ def _validate_frozen_configuration(config: dict) -> None:
         os.environ.get("OMP_NUM_THREADS"),
         os.environ.get("MKL_NUM_THREADS"),
         os.environ.get("NUMEXPR_NUM_THREADS"),
+        os.environ.get("NUMBA_NUM_THREADS"),
     )
     if any(value != "1" for value in thread_values):
         raise RuntimeError("single-thread numerical environment was not frozen")
@@ -2676,6 +2695,160 @@ def preflight(output: Path) -> dict:
             },
         )
 
+        # Compiled-kernel self-tests (A1-A4). Thresholds are the freshly derived constants.
+        _compiled.require_single_thread()
+        compiled_environment = _compiled.environment_identity()
+        a2_selftest = _selftest.scalar_rhs_bitwise_selftest(
+            assets, _selftest.scalar_rhs_cases(assets)
+        )
+        shadow_results = []
+        named_results = []
+        stage1_axis = [int(v) for v in config["stage1_seeds"]["indices_per_axis"]]
+        fine_ranges_st = np.geomspace(0.01, 50.0, 256)
+        fine_rates_st = np.linspace(-80.0, 80.0, 256)
+        floor_kwargs_stage1 = {
+            "numerical_floor_delta_r_stage1": delta_r_stage1,
+            "numerical_floor_objective_margin_stage1": m_chi_stage1,
+            "numerical_floor_deltaJ_j_absolute_l2": np.asarray(delta_j_columns, dtype=np.float64),
+        }
+        for regime in regimes:
+            _, original, full = scenarios[regime]
+            attributable = build_attributable(original, assets)
+            all_pairs = [(ri, rri) for ri in stage1_axis for rri in stage1_axis]
+            pairs = list(all_pairs[::17])
+            for name, ri, rri in _selftest.NAMED_STAGE1_REGRESSIONS:
+                if name == regime and (ri, rri) not in pairs:
+                    pairs.append((ri, rri))
+            seeds = tuple(
+                seed_state(
+                    attributable, float(fine_ranges_st[ri]), float(fine_rates_st[rri]), assets
+                )
+                for ri, rri in pairs
+            )
+            with _selftest.ShadowComparison(
+                delta_r_stage1, np.asarray(delta_j_columns), relative_rank_cutoff
+            ) as shadow:
+                fit_stage1_batch(
+                    full,
+                    attributable,
+                    seeds,
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    **floor_kwargs_stage1,
+                )
+            shadow_summary = shadow.summary()
+            shadow_summary.update({"regime": regime, "family": "stage1", "seeds": len(seeds)})
+            shadow_results.append(shadow_summary)
+            with _selftest.ShadowComparison(delta_r, None, relative_rank_cutoff) as shadow_initial:
+                for ri in (0, 64, 127):
+                    fit_initial_range_row(
+                        original,
+                        attributable,
+                        float(ranges[ri]),
+                        rates,
+                        assets,
+                        relative_rank_cutoff=relative_rank_cutoff,
+                        numerical_floor_delta_r=delta_r,
+                        numerical_floor_objective_margin=m_chi,
+                    )
+            initial_summary = shadow_initial.summary()
+            initial_summary.update({"regime": regime, "family": "initial", "rows": [0, 64, 127]})
+            shadow_results.append(initial_summary)
+            # Named regressions run on the complete frozen timed Stage-I population.
+            if any(name == regime for name, _ri, _rri in _selftest.NAMED_STAGE1_REGRESSIONS):
+                population_pairs = all_pairs
+                population_seeds = tuple(
+                    seed_state(
+                        attributable, float(fine_ranges_st[ri]), float(fine_rates_st[rri]), assets
+                    )
+                    for ri, rri in population_pairs
+                )
+                population_work = fit_stage1_batch(
+                    full,
+                    attributable,
+                    population_seeds,
+                    assets,
+                    relative_rank_cutoff=relative_rank_cutoff,
+                    **floor_kwargs_stage1,
+                )
+                by_pair = dict(zip(population_pairs, population_work.records, strict=True))
+                for name, ri, rri in _selftest.NAMED_STAGE1_REGRESSIONS:
+                    if name != regime:
+                        continue
+                    record = by_pair[(ri, rri)]
+                    named_results.append(
+                        {
+                            "regime": regime,
+                            "range_index": ri,
+                            "range_rate_index": rri,
+                            "status": record.status,
+                            "failure": record.failure,
+                            "rank": record.rank,
+                            "convergence": record.convergence,
+                            "attempted_steps": record.attempted_steps,
+                            "accepted_steps": record.accepted_steps,
+                            "expected_hard": list(
+                                _selftest.NAMED_STAGE1_EXPECTED_HARD[(regime, ri, rri)]
+                            ),
+                            "passed": (record.status, record.failure, record.rank)
+                            == _selftest.NAMED_STAGE1_EXPECTED_HARD[(regime, ri, rri)]
+                            and record.convergence in ("ordinary", "converged_numerical_floor"),
+                        }
+                    )
+        compiled_self_test_passed = bool(
+            a2_selftest["passed"]
+            and shadow_results
+            and all(item["passed"] for item in shadow_results)
+            and len(named_results) == len(_selftest.NAMED_STAGE1_REGRESSIONS)
+            and all(item["passed"] for item in named_results)
+        )
+        constant_growth = {
+            "delta_r_initial": delta_r / ATTEMPT15_CONSTANTS["delta_r_initial"],
+            "delta_r_stage1": delta_r_stage1 / ATTEMPT15_CONSTANTS["delta_r_stage1"],
+            "relative_rank_cutoff": relative_rank_cutoff
+            / ATTEMPT15_CONSTANTS["relative_rank_cutoff"],
+            "deltaJ_j": [
+                float(new) / old
+                for new, old in zip(delta_j_columns, ATTEMPT15_CONSTANTS["deltaJ_j"], strict=True)
+            ],
+        }
+        flattened_growth = [
+            constant_growth["delta_r_initial"],
+            constant_growth["delta_r_stage1"],
+            constant_growth["relative_rank_cutoff"],
+            *constant_growth["deltaJ_j"],
+        ]
+        constants_growth_ok = all(value <= 2.0 for value in flattened_growth)
+        compiled_artifact = {
+            "schema_name": "phase06_compiled_kernel_self_tests",
+            "schema_version": 1,
+            "environment": compiled_environment,
+            "a2_scalar_rhs_bitwise": a2_selftest,
+            "shadow_comparison": shadow_results,
+            "named_regressions": named_results,
+            "constants_growth_vs_attempt15": constant_growth,
+            "constants_growth_within_2x": constants_growth_ok,
+            "passed": compiled_self_test_passed,
+        }
+        _atomic_json(output / "compiled-kernel-self-tests.json", compiled_artifact)
+        _checkpoint_preflight(
+            output,
+            9,
+            "compiled-kernel-self-tests",
+            {
+                "passed": compiled_self_test_passed,
+                "constants_growth_within_2x": constants_growth_ok,
+                "constants_growth_vs_attempt15": constant_growth,
+                "a2_cases": a2_selftest["cases"],
+                "a2_passed": a2_selftest["passed"],
+                "shadow_calls": sum(item["calls"] for item in shadow_results),
+                "shadow_cells": sum(item["cells"] for item in shadow_results),
+                "named_regressions": named_results,
+                "artifact_path": "compiled-kernel-self-tests.json",
+                "environment_numba": compiled_environment["numba"],
+            },
+        )
+
         historical = _load_historical_rows(config)
         selected_historical_count = sum(
             (regime, ri, rri) in historical
@@ -2740,6 +2913,8 @@ def preflight(output: Path) -> dict:
             and all(stage1_complete_fit_counts[regime] >= 3 for regime in regimes)
             and all(stage1_failure_extreme_counts[regime] >= 2 for regime in regimes)
             and max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff
+            and compiled_self_test_passed
+            and constants_growth_ok
         )
         stage_checkpoints = []
         for path in sorted(output.glob("preflight-stage-*.json")):
@@ -2871,6 +3046,13 @@ def preflight(output: Path) -> dict:
                 "deltaJ_j_sources": delta_j_sources,
                 "deltaJ_j_by_parameter": stage1_delta_j_report,
             },
+            "compiled_kernel_self_tests": {
+                "path": "compiled-kernel-self-tests.json",
+                "passed": compiled_self_test_passed,
+                "environment": compiled_environment,
+                "constants_growth_vs_attempt15": constant_growth,
+                "constants_growth_within_2x": constants_growth_ok,
+            },
             "stage1_scalar_batch_parity": stage1_rows,
             "stage1_complete_fit_parity": stage1_complete_fit_rows,
             "stage1_complete_fit_parity_passed": stage1_complete_fit_parity_passed,
@@ -2956,6 +3138,11 @@ def preflight(output: Path) -> dict:
                     (
                         "stage1_jacobian_parity_failed",
                         max(stage1_jacobian_deltas, default=math.inf) <= relative_rank_cutoff,
+                    ),
+                    ("compiled_kernel_self_test_failed", compiled_self_test_passed),
+                    (
+                        "numerical_constant_growth_over_2x_requires_review",
+                        constants_growth_ok,
                     ),
                 )
                 if not condition
@@ -3088,18 +3275,35 @@ def _cell_payload(
 
 
 def _attributed_batch_cost(work, cell_count: int) -> tuple[list[float], dict]:
-    """Allocate operation CPU to active cells and reconcile to process CPU."""
+    """Allocate operation CPU to active cells and reconcile to process CPU.
+
+    Shared batched CPU (operation CPU minus the scalar-fallback CPU it contains) is split over
+    the participating active cells. Scalar-fallback CPU is charged directly to the triggering
+    cell. The fit bookkeeping remainder is split over all cells, as before.
+    """
     attributed = np.zeros(cell_count, dtype=np.float64)
     operations = []
-    allocated = 0.0
+    shared_allocated = 0.0
+    fallback_allocated = 0.0
     for operation in work.shared_operations:
         raw_ids = str(operation["active_cell_indices"])
         ids = [int(value) for value in raw_ids.split(",") if value]
         cpu = float(operation["cpu_seconds"])
+        fallback_cpu = min(float(operation.get("fallback_cpu_seconds", 0.0)), cpu)
         if ids:
-            attributed[ids] += cpu / len(ids)
-            allocated += cpu
+            attributed[ids] += (cpu - fallback_cpu) / len(ids)
+            shared_allocated += cpu - fallback_cpu
+            fallback_allocated += fallback_cpu
         operations.append(dict(operation))
+    measured_by_cell = {int(k): float(v) for k, v in work.fallback_cpu_seconds_by_cell.items()}
+    measured_total = sum(measured_by_cell.values())
+    if measured_total > 0.0:
+        scale = fallback_allocated / measured_total
+        for cell, seconds in measured_by_cell.items():
+            attributed[cell] += seconds * scale
+    elif fallback_allocated > 0.0:
+        raise RuntimeError("scalar-fallback CPU was measured without a triggering cell")
+    allocated = shared_allocated + fallback_allocated
     total = float(work.elapsed_cpu_seconds)
     remainder = total - allocated
     if remainder < -max(1e-6, total * 1e-6):
@@ -3110,15 +3314,65 @@ def _attributed_batch_cost(work, cell_count: int) -> tuple[list[float], dict]:
         raise RuntimeError("per-cell attributed CPU did not reconcile to the batch total")
     return attributed.tolist(), {
         "measured_process_cpu_seconds": total,
-        "shared_operation_cpu_seconds": allocated,
+        "shared_operation_cpu_seconds": shared_allocated,
+        "scalar_fallback_direct_cpu_seconds": fallback_allocated,
         "fit_bookkeeping_cpu_seconds": max(0.0, remainder),
         "attributed_cpu_seconds_sum": float(attributed.sum()),
         "accounting_tolerance_seconds": max(1e-6, total * 1e-6),
+        "fallback_cells": sorted(measured_by_cell),
+        "fallback_calls": {str(k): int(v) for k, v in work.fallback_calls_by_cell.items()},
+        "fallback_failure_types": {
+            str(k): list(v) for k, v in work.fallback_failure_types_by_cell.items()
+        },
+        "batch_composition_digest": work.batch_composition_digest,
+        "maximum_batch_size": work.maximum_batch_size,
+        "batch_formation_policy": work.batch_formation_policy,
         "shared_operations": operations,
     }
 
 
-def _summary_cost(rows: list[dict]) -> dict:
+def projection_statistic(rows: list[dict], label: str) -> dict:
+    """Frozen per-stratum projection rule (inverted-CDF order statistics, fail closed).
+
+    k = ceil(0.95 n); P_all = k-th smallest attributed CPU; A95 = k-th smallest attempt count;
+    T = rows with attempts >= A95; C_tail = mean attributed CPU over T; S = max(P_all, C_tail).
+    """
+    costs = np.asarray([float(row["attributed_cpu_seconds"]) for row in rows], dtype=np.float64)
+    attempts = np.asarray([int(row["attempted_steps"]) for row in rows], dtype=np.int64)
+    if len(rows) == 0 or not np.isfinite(costs).all() or np.any(costs < 0.0):
+        raise RuntimeError(f"projection_statistic_stratum_invalid:{label}")
+    n = len(rows)
+    k = math.ceil(0.95 * n)
+    ordered_costs = np.sort(costs)
+    ordered_attempts = np.sort(attempts)
+    p_all = float(ordered_costs[k - 1])
+    a95 = int(ordered_attempts[k - 1])
+    tail_mask = attempts >= a95
+    tail = costs[tail_mask]
+    if not len(tail):
+        raise RuntimeError(f"projection_statistic_empty_tail:{label}")
+    c_tail = float(tail.mean())
+    legacy_cells = costs[attempts == a95]
+    return {
+        "label": label,
+        "n": n,
+        "k": k,
+        "P_all": p_all,
+        "A95": a95,
+        "tail_count": int(tail_mask.sum()),
+        "C_tail": c_tail,
+        "tail_max": float(tail.max()),
+        "S": max(p_all, c_tail),
+        "legacy_exact_attempt_p95_diagnostic_only": (
+            float(np.quantile(legacy_cells, 0.95, method="inverted_cdf"))
+            if len(legacy_cells)
+            else None
+        ),
+        "legacy_exact_attempt_cell_count": len(legacy_cells),
+    }
+
+
+def _summary_cost(rows: list[dict], label: str = "stratum") -> dict:
     costs = np.asarray([float(row["attributed_cpu_seconds"]) for row in rows], dtype=np.float64)
     attempts = np.asarray([int(row["attempted_steps"]) for row in rows], dtype=np.int64)
     rhs = np.asarray([int(row["rhs_calls"]) for row in rows], dtype=np.int64)
@@ -3146,7 +3400,13 @@ def _summary_cost(rows: list[dict]) -> dict:
             "p95": float(np.quantile(rhs, 0.95)) if len(rhs) else None,
         },
         "statuses": dict(sorted(Counter(row["status"] for row in rows).items())),
+        "convergence_modes": dict(sorted(Counter(row["convergence"] for row in rows).items())),
         "fallback_cells": int(sum(bool(row.get("scalar_fallback")) for row in rows)),
+        "fallback_calls": int(sum(int(row.get("fallback_calls", 0)) for row in rows)),
+        "fallback_cpu_seconds": float(
+            sum(float(row.get("fallback_cpu_seconds", 0.0)) for row in rows)
+        ),
+        "projection_statistic": projection_statistic(rows, label) if rows else None,
     }
 
 
@@ -3185,6 +3445,8 @@ def run_benchmark(output: Path) -> dict:
     """Run only the frozen 6,144-cell, 768-seed and envelope checkpoint."""
     global _APPEND_JSONL_CPU_SECONDS
     _freeze_socket_api()
+    _compiled.require_single_thread()
+    jit_warmup_seconds = 0.0  # measured once the assets exist (compiles or loads every kernel)
     campaign_cpu_start = time.process_time()
     _APPEND_JSONL_CPU_SECONDS = 0.0
     config = json.loads(CONFIG_PATH.read_text())
@@ -3203,6 +3465,31 @@ def run_benchmark(output: Path) -> dict:
     scenarios = _scenarios(config, assets, config_sha)
     historical = _load_historical_rows(config)
     rank_cutoff = float(preflight_record["jacobian_rank"]["relative_rank_cutoff"])
+    # Cold-JIT charge: one tiny armed Stage-I and initial fit exercise (compile or cache-load)
+    # every compiled kernel before the campaign clock starts; its CPU is charged separately.
+    warm_start = time.process_time()
+    _warm_regime = next(iter(config["synthetic_regimes"]))
+    _w_attr = build_attributable(scenarios[_warm_regime][1], assets)
+    _w_seed = seed_state(_w_attr, 1.0, 0.0, assets)
+    fit_stage1_batch(
+        scenarios[_warm_regime][2],
+        _w_attr,
+        (_w_seed,),
+        assets,
+        relative_rank_cutoff=rank_cutoff,
+        max_steps=2,
+    )
+    fit_initial_range_row(
+        scenarios[_warm_regime][1],
+        _w_attr,
+        1.0,
+        np.asarray([0.0]),
+        assets,
+        relative_rank_cutoff=rank_cutoff,
+        numerical_floor_delta_r=float(preflight_record["residual_error_bound"]["delta_r"]),
+    )
+    jit_warmup_seconds = time.process_time() - warm_start
+    _APPEND_JSONL_CPU_SECONDS = 0.0
     delta_r = float(preflight_record["residual_error_bound"]["delta_r"])
     m_chi = float(preflight_record["residual_error_bound"]["m_chi"])
     grid = config["initial_grid"]
@@ -3224,6 +3511,8 @@ def run_benchmark(output: Path) -> dict:
         "rank_cutoff": rank_cutoff,
         "delta_r": delta_r,
         "m_chi": m_chi,
+        "jit_warmup_cpu_seconds": jit_warmup_seconds,
+        "compiled_environment": _compiled.environment_identity(),
         "initial_rows_completed": 0,
         "initial_cells_completed": 0,
         "stage1_regimes_completed": 0,
@@ -3291,6 +3580,13 @@ def run_benchmark(output: Path) -> dict:
                     None if parity is None else parity["status_match"]
                 )
                 cell["scalar_fallback"] = rate_index in work.fallback_cell_indices
+                cell["fallback_cpu_seconds"] = float(
+                    work.fallback_cpu_seconds_by_cell.get(rate_index, 0.0)
+                )
+                cell["fallback_calls"] = int(work.fallback_calls_by_cell.get(rate_index, 0))
+                cell["fallback_failure_types"] = list(
+                    work.fallback_failure_types_by_cell.get(rate_index, ())
+                )
                 row_cells.append(cell)
                 _append_jsonl(cell_output, cell)
             wall = time.monotonic() - row_start
@@ -3324,14 +3620,28 @@ def run_benchmark(output: Path) -> dict:
             all_initial_rows[regime].extend(row_cells)
             summary["initial_rows_completed"] += 1
             summary["initial_cells_completed"] += len(row_cells)
-            summary["initial_by_regime"][regime] = _summary_cost(regime_rows)
+            summary["initial_by_regime"][regime] = _summary_cost(regime_rows, f"initial:{regime}")
             _atomic_json(output / "benchmark-checkpoint.json", summary)
-        summary["initial_by_regime"][regime] = _summary_cost(regime_rows)
+        summary["initial_by_regime"][regime] = _summary_cost(regime_rows, f"initial:{regime}")
 
     # Stage-I population is frozen at exactly 256 seeds per synthetic regime.
     fine_ranges = np.geomspace(0.01, 50.0, 256)
     fine_rates = np.linspace(-80.0, 80.0, 256)
     seed_axis = [int(value) for value in config["stage1_seeds"]["indices_per_axis"]]
+    stage1_bound = preflight_record["stage1_residual_error_bound"]
+    stage1_floor = {
+        "numerical_floor_delta_r_stage1": float(stage1_bound["delta_r_stage1"]),
+        "numerical_floor_objective_margin_stage1": float(stage1_bound["m_chi_stage1"]),
+        "numerical_floor_deltaJ_j_absolute_l2": np.asarray(
+            stage1_bound["deltaJ_j_absolute_l2"], dtype=np.float64
+        ),
+    }
+    if (
+        not math.isfinite(stage1_floor["numerical_floor_delta_r_stage1"])
+        or stage1_floor["numerical_floor_deltaJ_j_absolute_l2"].shape != (6,)
+        or not np.isfinite(stage1_floor["numerical_floor_deltaJ_j_absolute_l2"]).all()
+    ):
+        raise RuntimeError("frozen Stage-I floor constants are missing or invalid")
     stage_records_by_regime = {}
     for regime in config["synthetic_regimes"]:
         _, original, full = scenarios[regime]
@@ -3342,7 +3652,14 @@ def run_benchmark(output: Path) -> dict:
             for ri, rri in pairs
         )
         cpu_start = time.process_time()
-        work = fit_stage1_batch(full, attributable, seeds, assets, relative_rank_cutoff=rank_cutoff)
+        work = fit_stage1_batch(
+            full,
+            attributable,
+            seeds,
+            assets,
+            relative_rank_cutoff=rank_cutoff,
+            **stage1_floor,
+        )
         stage_cpu = time.process_time() - cpu_start
         attributed, accounting = _attributed_batch_cost(work, len(pairs))
         stage_rows = []
@@ -3355,6 +3672,10 @@ def run_benchmark(output: Path) -> dict:
                 "range_rate_km_s": float(fine_rates[rri]),
                 **_serialize_record(record),
                 "attributed_cpu_seconds": attributed[index],
+                "scalar_fallback": index in work.fallback_cell_indices,
+                "fallback_cpu_seconds": float(work.fallback_cpu_seconds_by_cell.get(index, 0.0)),
+                "fallback_calls": int(work.fallback_calls_by_cell.get(index, 0)),
+                "fallback_failure_types": list(work.fallback_failure_types_by_cell.get(index, ())),
             }
             stage_rows.append(row)
             _append_jsonl(stage_output, row)
@@ -3362,8 +3683,12 @@ def run_benchmark(output: Path) -> dict:
         summary["stage1_seeds_completed"] += len(stage_rows)
         summary["stage1_regimes_completed"] += 1
         summary["stage1_by_regime"][regime] = {
-            **_summary_cost(stage_rows),
+            **_summary_cost(stage_rows, f"stage1:{regime}"),
             "population_cpu_seconds": stage_cpu,
+            "batch_composition_digest": work.batch_composition_digest,
+            "maximum_batch_size": work.maximum_batch_size,
+            "batch_formation_policy": work.batch_formation_policy,
+            "operation_count": len(work.shared_operations),
             "accounting": accounting,
             "seed_index_sha256": _sha256_bytes(json.dumps(pairs, separators=(",", ":")).encode()),
         }
@@ -3374,7 +3699,11 @@ def run_benchmark(output: Path) -> dict:
         ):
             selected = pairs.index((ri, rri))
             scalar = fit_stage1_seed(
-                full, seeds[selected], assets, relative_rank_cutoff=rank_cutoff
+                full,
+                seeds[selected],
+                assets,
+                relative_rank_cutoff=rank_cutoff,
+                **stage1_floor,
             )
             batched_record = work.records[selected]
             observer_position, observer_velocity, _ = assets.observer_state(attributable.t0_tai)
@@ -3384,11 +3713,15 @@ def run_benchmark(output: Path) -> dict:
                 (observer_position, observer_velocity),
                 assets,
             )
+            parity["convergence_parity_under_governed_rule"] = _convergence_parity(
+                batched_record, scalar
+            )
             parity.update(
                 {
                     "regime": regime,
                     "range_index": ri,
                     "range_rate_index": rri,
+                    "numerical_floor_armed": True,
                     "scalar": _serialize_record(scalar),
                     "batched": _serialize_record(batched_record),
                 }
@@ -3469,16 +3802,20 @@ def run_benchmark(output: Path) -> dict:
                 "last_prediction_envelope": envelope_rows[-1],
             },
         )
+    envelope_semantics = _envelope_semantic_status(output)
     summary["prediction_envelopes"] = {
         "measured_mode_count": len(envelope_rows),
         "required_mode_count": 8,
         "target_scaling_population": target_mode_count,
         "scaling_population_complete": len(envelope_rows) >= target_mode_count,
-        "complete_approved_path": False,
+        "semantics": envelope_semantics,
+        "complete_approved_path": all(
+            item["implemented"] and item["validated"] for item in envelope_semantics.values()
+        ),
         "unimplemented_semantics": [
-            "certified between-sample angular-rate/curvature bounds",
-            "grid-discreteness contribution and coarse/fine union",
-            "cross-mode outward union and original-versus-Stage-II envelope comparison",
+            name
+            for name, item in envelope_semantics.items()
+            if not (item["implemented"] and item["validated"])
         ],
         "includes_close_high_curvature": any(
             row["regime"] == "near_0p0102_au_extreme_rate" for row in envelope_rows
@@ -3511,7 +3848,7 @@ def run_benchmark(output: Path) -> dict:
             output / "prediction-envelopes.json",
         ),
     )
-    summary["campaign_cpu_seconds"] = time.process_time() - campaign_cpu_start
+    summary["campaign_cpu_seconds"] = time.process_time() - campaign_cpu_start - jit_warmup_seconds
     summary["append_jsonl_cpu_seconds"] = _APPEND_JSONL_CPU_SECONDS
     summary["projection"] = _project_full_workload(config, summary, preflight_record)
     summary["status"] = summary["projection"]["gate"]
@@ -3521,15 +3858,62 @@ def run_benchmark(output: Path) -> dict:
     return summary
 
 
+def _stratum_statistics(summary: dict, family: str) -> list[dict]:
+    strata = summary[f"{family}_by_regime"]
+    statistics = []
+    for regime, value in strata.items():
+        statistic = value.get("projection_statistic")
+        if (
+            not isinstance(statistic, dict)
+            or not math.isfinite(float(statistic.get("S", math.nan)))
+            or int(statistic.get("n", 0)) <= 0
+        ):
+            raise RuntimeError(f"projection_statistic_missing:{family}:{regime}")
+        statistics.append({**statistic, "regime": regime})
+    if len(statistics) != 3:
+        raise RuntimeError(f"projection_statistic_strata_incomplete:{family}")
+    return statistics
+
+
+ENVELOPE_SEMANTICS = (
+    "certified_between_sample_containment",
+    "grid_discreteness_and_coarse_fine_comparison",
+    "outward_wrap_safe_bounding_and_per_mode_union",
+    "cross_mode_union",
+    "original_versus_stage2_comparison",
+    "nonlinear_sigma_containment_and_edge_occupancy",
+)
+
+
+def _envelope_semantic_status(output: Path | None) -> dict[str, dict[str, bool]]:
+    """Per-semantic implementation/validation status, derived from a persisted validation
+    artifact; absent artifact means unimplemented/unvalidated (never hard-coded true)."""
+    status = {name: {"implemented": False, "validated": False} for name in ENVELOPE_SEMANTICS}
+    if output is not None and (output / "envelope-semantics-validation.json").is_file():
+        recorded = json.loads((output / "envelope-semantics-validation.json").read_text())
+        for name in ENVELOPE_SEMANTICS:
+            item = recorded.get("semantics", {}).get(name)
+            if isinstance(item, dict):
+                status[name] = {
+                    "implemented": bool(item.get("implemented")),
+                    "validated": bool(item.get("validated")),
+                }
+    return status
+
+
 def _project_full_workload(config: dict, summary: dict, preflight_record: dict) -> dict:
-    initial_p95 = max(
+    initial_statistics = _stratum_statistics(summary, "initial")
+    stage1_statistics = _stratum_statistics(summary, "stage1")
+    initial_p95 = max(float(item["S"]) for item in initial_statistics)
+    stage1_p95 = max(float(item["S"]) for item in stage1_statistics)
+    legacy_initial = max(
         (
             float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
             for value in summary["initial_by_regime"].values()
         ),
         default=0.0,
     )
-    stage1_p95 = max(
+    legacy_stage1 = max(
         (
             float(value["cpu_seconds"]["p95_at_measured_p95_attempt_count"] or 0.0)
             for value in summary["stage1_by_regime"].values()
@@ -3596,6 +3980,7 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
     # Reserve one additional full initial-fit projection for the 256-grid
     # grid-discreteness/convergence check.
     grid_discreteness_upper_seconds = initial_seconds
+    cold_jit_seconds = float(summary.get("jit_warmup_cpu_seconds", 0.0))
     subtotal = (
         initial_seconds
         + grid_discreteness_upper_seconds
@@ -3607,21 +3992,30 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
         + validation_seconds
         + append_seconds
         + replay_seconds
+        + cold_jit_seconds
     )
-    complete_inputs = (
+    population_complete = (
         int(summary.get("initial_cells_completed", 0)) == 6144
         and int(summary.get("stage1_seeds_completed", 0)) >= 768
         and int(summary["prediction_envelopes"].get("measured_mode_count", 0)) >= 8
         and bool(summary["prediction_envelopes"].get("includes_close_high_curvature"))
         and bool(summary["prediction_envelopes"].get("scaling_population_complete"))
-        and bool(summary["prediction_envelopes"].get("complete_approved_path"))
     )
+    semantics = summary["prediction_envelopes"].get("semantics", {})
+    envelope_complete = bool(
+        semantics
+        and all(
+            semantics.get(name, {}).get("implemented") and semantics.get(name, {}).get("validated")
+            for name in ENVELOPE_SEMANTICS
+        )
+    )
+    complete_inputs = population_complete and envelope_complete
     stage1_parity = all(
         _identical_typed_failure(row)
         or (
             bool(row.get("status_match"))
             and bool(row.get("failure_match"))
-            and bool(row.get("convergence_match"))
+            and bool(row.get("convergence_parity_under_governed_rule"))
             and bool(row.get("rank_match"))
             and bool(row.get("covariance_presence_match"))
             and row.get("whitened_residual_l2") is not None
@@ -3637,17 +4031,15 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
         and stage1_parity
         and len(summary.get("stage1_scalar_parity", [])) >= 9
     )
-    p95_attempts_initial = max(
-        (int(value["attempted_steps"]["p95"]) for value in summary["initial_by_regime"].values()),
-        default=1,
+    ceiling_initial = max(
+        float(item["S"]) * 25.0 / max(int(item["A95"]), 1) for item in initial_statistics
     )
-    p95_attempts_stage1 = max(
-        (int(value["attempted_steps"]["p95"]) for value in summary["stage1_by_regime"].values()),
-        default=1,
+    ceiling_stage1 = max(
+        float(item["S"]) * 25.0 / max(int(item["A95"]), 1) for item in stage1_statistics
     )
     ceiling_seconds = (
-        initial_p95 * int(counts["initial_fits"]) * 25 / max(p95_attempts_initial, 1)
-        + stage1_p95 * int(counts["stage1_fits_upper_bound"]) * 25 / max(p95_attempts_stage1, 1)
+        ceiling_initial * int(counts["initial_fits"])
+        + ceiling_stage1 * int(counts["stage1_fits_upper_bound"])
         + envelope_seconds
         + envelope_bound_union_seconds
         + grid_discreteness_upper_seconds
@@ -3656,31 +4048,48 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
         + validation_seconds
         + append_seconds
         + replay_seconds
+        + cold_jit_seconds
     )
-    if not complete_inputs or not parity_pass or not math.isfinite(subtotal):
+    performance_band = (
+        "GO" if subtotal <= 1.5 * 3600 else "REVIEW" if subtotal <= 3.0 * 3600 else "HOLD"
+    )
+    if not math.isfinite(subtotal):
+        performance_band = "HOLD"
+    gate_reasons = []
+    if not population_complete:
+        gate_reasons.append("incomplete_benchmark_population")
+    if not parity_pass:
+        gate_reasons.append("numerical_scientific_parity_failure")
+    if not envelope_complete:
+        gate_reasons.append("prediction_envelope_semantics_incomplete")
+    if performance_band == "HOLD":
+        gate_reasons.append("cpu_projection_above_limit")
+    if gate_reasons:
         gate = "HOLD"
-        reason = (
-            "required benchmark population or numerical/scientific parity evidence is incomplete"
-        )
-    elif subtotal <= 1.5 * 3600:
+        reason = "; ".join(gate_reasons)
+    elif performance_band == "GO":
         gate = "GO"
         reason = (
             "complete projected physical workload is at or below the architecture-checkpoint margin"
         )
-    elif subtotal <= 3.0 * 3600:
+    else:
         gate = "REVIEW"
         reason = "complete projected physical workload meets the approved 3-hour feasibility bound"
-    else:
-        gate = "HOLD"
-        reason = (
-            "complete projected physical workload exceeds the approved 3-hour feasibility bound"
-        )
     return {
-        "method": "worst-stratum attributed p95 cost at measured p95 attempts; full authorized fit counts; 64-mode envelopes across original and Stage-II ensembles; conservative per-realization validation allowance; measured setup, preflight, serialization and replay costs",
-        "initial_fit_p95_seconds": initial_p95,
+        "method": "frozen per-stratum S = max(P_all, C_tail) order-statistic rule (maximum over strata) for both fit families; full authorized fit counts; 64-mode envelopes across original and Stage-II ensembles; conservative per-realization validation allowance; measured setup, cold-JIT, preflight, serialization and replay costs",
+        "initial_fit_S_seconds": initial_p95,
         "initial_fit_cpu_seconds": initial_seconds,
-        "stage1_fit_p95_seconds": stage1_p95,
+        "stage1_fit_S_seconds": stage1_p95,
         "stage1_fit_cpu_seconds": stage1_seconds,
+        "initial_strata_statistics": initial_statistics,
+        "stage1_strata_statistics": stage1_statistics,
+        "legacy_exact_attempt_initial_diagnostic_only": legacy_initial,
+        "legacy_exact_attempt_stage1_diagnostic_only": legacy_stage1,
+        "cold_jit_cpu_seconds": cold_jit_seconds,
+        "performance_band": performance_band,
+        "population_complete": population_complete,
+        "envelope_semantics_complete": envelope_complete,
+        "gate_reasons": gate_reasons,
         "prediction_envelope_measured_p95_mode_seconds": envelope_p95,
         "prediction_envelope_worst_measured_mode_seconds": envelope_worst,
         "prediction_envelope_population": envelope_population,
@@ -3700,9 +4109,7 @@ def _project_full_workload(config: dict, summary: dict, preflight_record: dict) 
         "projected_25_attempt_sensitivity_cpu_seconds": ceiling_seconds,
         "projected_25_attempt_sensitivity_cpu_hours": ceiling_seconds / 3600.0,
         "complete_inputs_passed": complete_inputs,
-        "complete_approved_envelope_path": bool(
-            summary["prediction_envelopes"].get("complete_approved_path")
-        ),
+        "complete_approved_envelope_path": envelope_complete,
         "numerical_scientific_parity_passed": parity_pass,
         "gate": gate,
         "gate_reason": reason,

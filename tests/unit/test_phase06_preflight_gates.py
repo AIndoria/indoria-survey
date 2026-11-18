@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -136,3 +137,161 @@ def test_timed_stage1_parity_pairs_land_on_the_timed_seed_axis(script):
     assert all(pair in timed for pair in pairs)
     # deterministic, tie to the lower index, no duplicates
     assert script._timed_stage1_parity_pairs([[127, 127], [127, 127]], [119, 136]) == [(119, 119)]
+
+
+def _stratum_rows(costs, attempts):
+    return [
+        {"attributed_cpu_seconds": cost, "attempted_steps": attempt}
+        for cost, attempt in zip(costs, attempts, strict=True)
+    ]
+
+
+def test_projection_statistic_uses_order_statistics_and_the_tail_mean(script):
+    # n=20: k=19. Attempts: 7x2, 6x3, 6x10, 17x1 (a lone exact-bucket cell), 25x2.
+    attempts = [2] * 7 + [3] * 6 + [4] * 4 + [16, 17, 25]
+    costs = [0.01] * 17 + [0.30, 0.05, 0.08]
+    statistic = script.projection_statistic(_stratum_rows(costs, attempts), "t")
+    assert statistic["n"] == 20 and statistic["k"] == 19
+    assert statistic["P_all"] == sorted(costs)[18]
+    assert statistic["A95"] == sorted(attempts)[18] == 17
+    assert statistic["tail_count"] == 2
+    assert statistic["C_tail"] == (0.05 + 0.08) / 2
+    assert statistic["S"] == max(statistic["P_all"], statistic["C_tail"])
+    assert statistic["tail_max"] == 0.08
+
+
+def test_projection_statistic_never_turns_a_missing_bucket_into_zero(script):
+    # No row has exactly the 95th-percentile attempt count under the legacy rule: the legacy
+    # value is None but S is still defined from the tail.
+    rows = _stratum_rows([0.01] * 18 + [0.2, 0.3], [3] * 18 + [10, 12])
+    statistic = script.projection_statistic(rows, "t")
+    assert statistic["S"] > 0.0 and statistic["tail_count"] >= 1
+
+
+@pytest.mark.parametrize("bad", [[], [float("nan")], [-1.0]])
+def test_projection_statistic_fails_closed_on_empty_or_nonfinite(script, bad):
+    with pytest.raises(RuntimeError, match="projection_statistic"):
+        script.projection_statistic(_stratum_rows(bad, [3] * len(bad)), "t")
+
+
+def test_attributed_cost_charges_fallback_directly_and_reconciles(script):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    operations = [
+        {
+            "active_cell_indices": "0,1,2,3",
+            "cpu_seconds": 0.4,
+            "fallback_cpu_seconds": 0.2,
+            "fallback_cell_indices": "2",
+        },
+        {
+            "active_cell_indices": "0,1",
+            "cpu_seconds": 0.2,
+            "fallback_cpu_seconds": 0.0,
+            "fallback_cell_indices": "",
+        },
+    ]
+    work = SimpleNamespace(
+        shared_operations=operations,
+        elapsed_cpu_seconds=0.7,
+        fallback_cpu_seconds_by_cell={2: 0.2},
+        fallback_calls_by_cell={2: 1},
+        fallback_failure_types_by_cell={},
+        batch_composition_digest="d",
+        maximum_batch_size=4,
+        batch_formation_policy="p",
+    )
+    attributed, accounting = script._attributed_batch_cost(work, 4)
+    # shared 0.2/4 each + 0.2/2 for cells 0,1; fallback 0.2 only to cell 2; remainder 0.1/4.
+    expected = np.array([0.05 + 0.1, 0.05 + 0.1, 0.05 + 0.2, 0.05]) + 0.1 / 4
+    assert np.allclose(attributed, expected)
+    assert abs(sum(attributed) - 0.7) < 1e-12
+    assert accounting["fallback_cells"] == [2]
+    assert accounting["scalar_fallback_direct_cpu_seconds"] == pytest.approx(0.2)
+
+
+def _projection_fixture(script, *, stage1_seconds, semantics_complete):
+    config = json.loads(script.CONFIG_PATH.read_text())
+    statistic = {
+        "S": stage1_seconds,
+        "n": 256,
+        "A95": 25,
+        "k": 244,
+        "P_all": stage1_seconds,
+        "C_tail": stage1_seconds,
+        "tail_count": 5,
+        "tail_max": stage1_seconds,
+        "label": "x",
+    }
+    initial = {"S": 0.003, **{k: v for k, v in statistic.items() if k != "S"}}
+    cpu = {"p95_at_measured_p95_attempt_count": 0.003, "sum": 5.0}
+    rows = [_failed_pair(), *[_failed_pair() for _ in range(8)]]
+    semantics = {
+        name: {"implemented": semantics_complete, "validated": semantics_complete}
+        for name in script.ENVELOPE_SEMANTICS
+    }
+    summary = {
+        "initial_by_regime": {
+            r: {"cpu_seconds": cpu, "projection_statistic": initial} for r in "abc"
+        },
+        "stage1_by_regime": {
+            r: {
+                "cpu_seconds": {"p95_at_measured_p95_attempt_count": stage1_seconds, "sum": 3.0},
+                "population_cpu_seconds": 3.0,
+                "projection_statistic": statistic,
+            }
+            for r in "abc"
+        },
+        "prediction_envelopes": {
+            "measured_mode_cpu_p95": 0.4,
+            "measured_mode_cpu_sum": 25.0,
+            "measured_mode_count": 64,
+            "rows": [{"mode_cpu_seconds": 0.45}],
+            "includes_close_high_curvature": True,
+            "scaling_population_complete": True,
+            "semantics": semantics,
+        },
+        "initial_cells_completed": 6144,
+        "stage1_seeds_completed": 768,
+        "append_jsonl_cpu_seconds": 0.5,
+        "campaign_cpu_seconds": 100.0,
+        "replay_manifest_verification": {"process_cpu_seconds": 0.02},
+        "stage1_scalar_parity": rows,
+        "jit_warmup_cpu_seconds": 3.0,
+    }
+    return config, summary, {"status": "preflight_passed", "progressive_stage_accounting": []}
+
+
+def test_gate_reasons_are_separate_and_envelope_flag_is_derived(script):
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=0.02, semantics_complete=False
+    )
+    result = script._project_full_workload(config, summary, preflight)
+    assert result["gate"] == "HOLD"
+    assert result["gate_reasons"] == ["prediction_envelope_semantics_incomplete"]
+    assert result["performance_band"] in ("GO", "REVIEW")
+    assert result["population_complete"] and result["numerical_scientific_parity_passed"]
+    assert result["complete_approved_envelope_path"] is False
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=0.02, semantics_complete=True
+    )
+    result = script._project_full_workload(config, summary, preflight)
+    assert result["gate_reasons"] == [] and result["gate"] == result["performance_band"]
+    assert result["complete_approved_envelope_path"] is True
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=1.0, semantics_complete=True
+    )
+    result = script._project_full_workload(config, summary, preflight)
+    assert result["gate_reasons"] == ["cpu_projection_above_limit"]
+    assert result["gate"] == "HOLD"
+
+
+def test_projection_fails_closed_when_a_stratum_statistic_is_missing(script):
+    config, summary, preflight = _projection_fixture(
+        script, stage1_seconds=0.02, semantics_complete=True
+    )
+    summary["stage1_by_regime"]["a"]["projection_statistic"] = None
+    with pytest.raises(RuntimeError, match="projection_statistic_missing"):
+        script._project_full_workload(config, summary, preflight)

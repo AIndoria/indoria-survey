@@ -18,6 +18,7 @@ import numpy as np
 from astropy.time import Time, TimeDelta
 from scipy.integrate import solve_ivp
 
+from indoria.phase06 import compiled as _compiled
 from indoria.phase06.contracts import IsolationError, SchemaError
 from indoria.phase06.ephemeris import AU_KM, C_KM_S, SECONDS_PER_DAY, DynamicsAssets
 
@@ -438,7 +439,36 @@ def _rhs_factory(
         result[6:] = (a_scaled @ phi).ravel()
         return result
 
-    return rhs, counters
+    if _compiled.reference_mode() or not perturbations or fixed_sun_test_only:
+        return rhs, counters
+
+    # A2: the compiled scalar RHS (bitwise-compatible BLAS-routed variant). SciPy's adaptive
+    # DOP853 controller is unchanged. A kernel failure is replayed through the Python RHS
+    # above so that the validated typed exception is raised.
+    packed = _compiled.pack_assets(assets)
+
+    def compiled_rhs(seconds: float, y: np.ndarray) -> np.ndarray:
+        counters["rhs"] += 1
+        values = np.ascontiguousarray(y, dtype=np.float64)
+        result = np.empty_like(values)
+        status = _compiled.scalar_rhs_blas(
+            float(seconds),
+            values,
+            jd1,
+            jd2,
+            packed[0],
+            packed[1],
+            packed[2],
+            _compiled.BODY_SEGMENTS,
+            with_sensitivity,
+            result,
+        )
+        if status:
+            counters["rhs"] -= 1
+            return rhs(seconds, y)
+        return result
+
+    return compiled_rhs, counters
 
 
 def _physical_derivative(state: PhysicalState, assets: DynamicsAssets) -> np.ndarray:

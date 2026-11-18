@@ -16,6 +16,7 @@ dependencies = [
     "scipy>=1.14,<2",
     "sep==1.4.1",
     "jplephem==2.24",
+    "numba==0.68.1",
 ]
 
 [dependency-groups]
