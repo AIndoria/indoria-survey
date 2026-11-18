@@ -25,16 +25,16 @@ bound orbit generated directly by the approved force model:
 
 Selection disclosure: a 75-minute, four-member original arc at 0.25 arcsec cannot constrain a
 one-day extrapolation better than a few hundred arcsec for any orbit, so the sealed original
-family must fit inside the fixture's pixel-backed support for the time-permutation controls
-to be feasible. Candidate orbits were therefore compared on *original-arc and Stage-I
-information only* (family width at the +/-1 day nights, boundness, Stage-I supported counts);
-no gate, threshold, grid or tolerance was changed. Candidates examined, in order: 0.05 au
-(3.6/0.96 km/s; family +/-1000 arcsec), 0.02, 0.03 au (wider), 0.3-1.0 au at the original
-rate (0.3 au: family ~+/-350 arcsec; 0.5 au: truth unbound; 1.0 au: all refits unbound), a 2.2 au
-circular main-belt-like mover (all Stage-I refits unbound: weakly constrained range drives
-the optimum into the excluded region), 0.5 au at 0.5/1.5/0.4 km/s (family +/-125 arcsec) and
-the frozen 0.3 au at 0.3/0.9/0.2 km/s (family +/-148 arcsec). The frozen choice is the last
-entry; the record is in the planning evidence.
+family must be compact enough for the fixture's pixel-backed supports. Candidate orbits were
+therefore compared on *original-arc and Stage-I information only* (n=128 family radius at the
++/-1 day nights, boundness, Stage-I supported counts); no gate, threshold, grid or tolerance was
+changed. Examined (range au; radial/east/north km/s -> family radius arcsec): 0.05; 0.3/0.6/0.16
+-> ~1500; 0.02 -> ~1e5; 0.03 -> ~4700; 0.3; 1.8/3.6/0.96 -> ~350; 0.5; 3.0/6.0/1.6 and 1.0;
+6.0/12.0/3.2 -> truth unbound, every Stage-I refit unbound; 0.5; 0.5/1.5/0.4 -> ~125; 0.1, 0.15 and
+0.2 au at 4-8 km/s -> 2000-4400; a 2.2 au circular main-belt-like mover -> every Stage-I refit
+unbound; and the frozen 0.3 au; 0.3/0.9/0.2 -> ~148. The frozen choice is the last of the
+compact bound candidates; logs are in the planning evidence. Even this choice leaves the sealed
+envelope too wide for the Stage-I control geometry and the two-degree cap (see the report).
 """
 
 from __future__ import annotations
