@@ -3825,6 +3825,20 @@ def run_benchmark(output: Path) -> dict:
     blocks = [(6 * b, 6 * b + 6) for b in range(7)] + [(54 + 6 * b, 60 + 6 * b) for b in range(7)]
     semantic_cpu_start = time.process_time()
     population = _envelope_validation.population_checks(mode_works, gm_vector, blocks)
+    certifiable_flags = _envelope_validation.certifiable_mode_flags(population)
+    certifiable_indices = [i for i, flag in enumerate(certifiable_flags) if flag]
+    certifiable_by_regime: dict[str, dict[str, int]] = {}
+    for _i, _row in enumerate(envelope_rows):
+        entry = certifiable_by_regime.setdefault(_row["regime"], {"modes": 0, "certifiable": 0})
+        entry["modes"] += 1
+        entry["certifiable"] += int(certifiable_flags[_i])
+    certifiable_population = (
+        _envelope_validation.population_checks(
+            [mode_works[i] for i in certifiable_indices], gm_vector, blocks
+        )
+        if certifiable_indices
+        else None
+    )
     half = max(1, len(mode_works) // 2)
     stage2_like = [
         _envelope.union_modes([mode_blocks[b] for mode_blocks in population["mode_blocks"][:half]])
@@ -3836,7 +3850,14 @@ def run_benchmark(output: Path) -> dict:
     containment_checks = []
     uncertifiable = {}
     for _regime in config["synthetic_regimes"]:
-        index = next((i for i, row in enumerate(envelope_rows) if row["regime"] == _regime), None)
+        index = next(
+            (
+                i
+                for i, row in enumerate(envelope_rows)
+                if row["regime"] == _regime and certifiable_flags[i]
+            ),
+            None,
+        )
         if index is None:
             continue
         _r, _seed, mode_state, mode_covariance, _status = selected_modes[index]
@@ -3865,9 +3886,17 @@ def run_benchmark(output: Path) -> dict:
             containment_checks.append(check)
         if not uncertifiable:
             uncertifiable = _envelope_validation.uncertifiable_cases(mode_works[index], gm_vector)
+    if not uncertifiable and certifiable_indices:
+        uncertifiable = _envelope_validation.uncertifiable_cases(
+            mode_works[certifiable_indices[0]], gm_vector
+        )
     synthetic_checks = _envelope_validation.synthetic_semantic_checks()
     semantics_record = _envelope_validation.assemble_semantics(
-        synthetic_checks, population, containment_checks, uncertifiable
+        synthetic_checks,
+        population,
+        containment_checks,
+        uncertifiable,
+        certifiable_population,
     )
     _atomic_json(
         output / "envelope-semantics-validation.json",
@@ -3879,6 +3908,14 @@ def run_benchmark(output: Path) -> dict:
             "population": {
                 key: value
                 for key, value in population.items()
+                if key not in ("mode_blocks", "unions")
+            },
+            "certifiable_modes_by_regime": certifiable_by_regime,
+            "certifiable_population": None
+            if certifiable_population is None
+            else {
+                key: value
+                for key, value in certifiable_population.items()
                 if key not in ("mode_blocks", "unions")
             },
             "union_blocks": [

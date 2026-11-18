@@ -235,3 +235,49 @@ def test_semantic_validation_assembles_per_semantic_status_and_never_hardcodes_c
     assert (
         failing["cross_mode_union"]["validated"] is True
     )  # independent semantics are judged independently
+
+
+def test_cross_mode_union_validation_requires_certified_members(mode):
+    from indoria.phase06 import envelope_validation as validation
+
+    gm = mode["gm"]
+    synthetic = validation.synthetic_semantic_checks()
+    good = validation.population_checks([mode["hourly"]] * 2, gm, [(0, 6)])
+    containment = [validation.fine_sample_containment(mode["hourly"], mode["fine"], gm, 4)]
+    cases = validation.uncertifiable_cases(mode["hourly"], gm)
+    work = mode["hourly"]
+    bad_sample = dataclasses.replace(
+        work.samples[2], trajectory_body_distance_km=np.full((13, 10), 10.0)
+    )
+    bad = dataclasses.replace(work, samples=(*work.samples[:2], bad_sample, *work.samples[3:]))
+    mixed = validation.population_checks([work, bad], gm, [(0, 6)])
+    assert mixed["union_status_counts"] == {"insufficient": 1}  # never promoted
+    assert validation.certifiable_mode_flags(mixed) == [True, False]
+    # With no certified union at all, cross-mode union is not validated (never vacuously true).
+    semantics = validation.assemble_semantics(synthetic, mixed, containment, cases, None)
+    assert semantics["cross_mode_union"]["validated"] is False
+    semantics = validation.assemble_semantics(synthetic, mixed, containment, cases, good)
+    assert semantics["cross_mode_union"]["validated"] is True
+
+
+def test_cross_mode_union_validation_requires_certified_members(mode):
+    from indoria.phase06 import envelope_validation as validation
+
+    gm = mode["gm"]
+    synthetic = validation.synthetic_semantic_checks()
+    good = validation.population_checks([mode["hourly"]] * 2, gm, [(0, 6)])
+    containment = [validation.fine_sample_containment(mode["hourly"], mode["fine"], gm, 4)]
+    cases = validation.uncertifiable_cases(mode["hourly"], gm)
+    work = mode["hourly"]
+    bad_sample = dataclasses.replace(
+        work.samples[2], trajectory_body_distance_km=np.full((13, 10), 10.0)
+    )
+    bad = dataclasses.replace(work, samples=(*work.samples[:2], bad_sample, *work.samples[3:]))
+    mixed = validation.population_checks([work, bad], gm, [(0, 6)])
+    assert mixed["union_status_counts"] == {"insufficient": 1}  # never promoted
+    assert validation.certifiable_mode_flags(mixed) == [True, False]
+    # With no certified union at all, cross-mode union is not validated (never vacuously true).
+    semantics = validation.assemble_semantics(synthetic, mixed, containment, cases, None)
+    assert semantics["cross_mode_union"]["validated"] is False
+    semantics = validation.assemble_semantics(synthetic, mixed, containment, cases, good)
+    assert semantics["cross_mode_union"]["validated"] is True

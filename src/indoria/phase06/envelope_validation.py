@@ -183,8 +183,20 @@ def uncertifiable_cases(work, gm: np.ndarray) -> dict:
     }
 
 
+def certifiable_mode_flags(population: dict) -> list[bool]:
+    """A mode is certifiable when none of its blocks is insufficient."""
+    return [
+        all(block.status != "insufficient" for block in blocks)
+        for blocks in population["mode_blocks"]
+    ]
+
+
 def assemble_semantics(
-    synthetic: dict, population: dict, containment: list[dict], cases: dict
+    synthetic: dict,
+    population: dict,
+    containment: list[dict],
+    cases: dict,
+    certifiable_population: dict | None = None,
 ) -> dict:
     """Combine check results into per-semantic implemented/validated flags."""
     between = bool(
@@ -195,7 +207,15 @@ def assemble_semantics(
     wrap = synthetic["outward_wrap_safe_bounding_and_per_mode_union"]["passed"]
     grid = synthetic["grid_discreteness_and_coarse_fine_comparison"]["passed"]
     compare = synthetic["original_versus_stage2_comparison"]["passed"]
-    cross = bool(population["unions_contain_members"] and population["union_area_monotone"])
+    # Union geometry is validated on the certifiable modes (an uncertifiable member keeps the
+    # union insufficient, which the full-population statuses and the uncertifiable cases show).
+    cross_source = certifiable_population if certifiable_population is not None else population
+    cross = bool(
+        cross_source["modes"] > 0
+        and cross_source["union_status_counts"].get("certified", 0) > 0
+        and cross_source["unions_contain_members"]
+        and cross_source["union_area_monotone"]
+    )
     sigma = bool(population["sigma_outward_scale_edge_occupancy_recorded"])
     return {
         "certified_between_sample_containment": {"implemented": True, "validated": between},
