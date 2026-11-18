@@ -531,7 +531,7 @@ def test_stage1_all_night_order_keeps_every_link_and_stops_at_k_overflow():
     assert selected["status"] == "ambiguous_overflow"
 
 
-def test_full_phase06_sequential_fixture_holds_without_approved_physical_refit():
+def test_full_phase06_sequential_fixture_holds_with_the_approved_physical_path_blocked():
     suite = run_package0_feasibility_suite()
     assert suite["status"] == "HOLD"
     assert suite["full_approved_gate_demonstrated"] is False
@@ -539,7 +539,21 @@ def test_full_phase06_sequential_fixture_holds_without_approved_physical_refit()
     assert suite["offline"] is True
     assert suite["network_requests"] == 0
     assert suite["candidate_data_access"] is False
-    assert suite["approved_seeded_physical_refit"]["status"] == "not_implemented"
+    refit = suite["approved_seeded_physical_refit"]
+    assert refit["status"] == "blocked"
+    assert refit["reason"] == "stage2_prediction_envelope_exceeds_two_degree_corridor"
+    # Real structured physical evidence, not a placeholder.
+    assert refit["original_family"]["resolutions"]["128"]["cells"] == 128 * 128
+    assert refit["original_family"]["resolutions"]["256"]["cells"] == 256 * 256
+    assert refit["original_family"]["resolutions"]["256"]["retained_cells"] > 0
+    assert refit["stage1_link"]["retained_supported_modes"] > 0
+    assert refit["stage1_link"]["ranks"] == [6]
+    assert refit["stage2_union"]["within_two_degree_corridor"] is False
+    assert refit["stage2_union"]["max_diameter_arcsec"] > 7200.0
+    # The approved Stage-I control rule was applied as written and could not be satisfied.
+    control = refit["stage1_control_decision"]
+    assert control["controls_feasible"] is False and control["mode"] == "stop"
+    assert refit["synthetic_mover"]["name"].startswith("physical_bound")
     assert (
         suite["approved_seeded_physical_refit"]["counts_toward_strengthened_eligibility"] is False
     )
@@ -575,6 +589,10 @@ def test_full_phase06_sequential_fixture_holds_without_approved_physical_refit()
         is True
     )
     assert any("physical refit" in item for item in suite["full_gate_blockers"])
+    assert suite["positive"]["stage2_unique_common_link_under_approved_physics"] is False
+    assert suite["positive"]["strengthened_eligibility"] is False
+    # The retired tangent-plane fixture is a regression guard only and never counts.
+    assert "regression guard" in suite["legacy_tangent_plane_fixture_role"]
     geometry = suite["detector_geometry"]
     assert geometry["shape_yx"] == [3072, 3080]
     assert geometry["native_scale_arcsec_pixel"] == pytest.approx(1.0124)

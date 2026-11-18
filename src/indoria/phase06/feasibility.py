@@ -645,7 +645,8 @@ def run_package0_feasibility_suite(
         "per-product propagated Gaia covariance affine fit, spatial sampling and independent holdout gates",
         "Stage-I all-night linkage, first-qualifying-night and K=2 selection before transition",
         "full time-permutation fallback controls rerunning all-night peak/link selection",
-        "Stage-II diagnostic prediction derived from measured original plus Stage-I members and sealed before products; approved physical refit remains unimplemented",
+        "approved heliocentric physical refit on measured-only inputs: original-arc range/range-rate ensemble at n=128 and n=256, six-parameter Stage-I refit of every retained seed, mode-preserving sealed Stage-II prediction; the legacy tangent-plane fit is diagnostic only",
+        "physical-path blockers reported as structured evidence (Stage-I control feasibility and the two-degree envelope cap) rather than relaxed gates",
         "leave-one-out static subtraction, translated controls, mask holes, caps, and negative sequential variants",
         "complete chronology ledger and premature held-back access rejection",
     ]

@@ -23,6 +23,7 @@ from scipy.spatial import ConvexHull, Delaunay, QhullError
 
 from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger, verify_stage_ledger
 from indoria.phase06.contracts import StageOrderError, canonical_sha256
+from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.feasibility import (
     SearchResult,
     SyntheticNight,
@@ -42,6 +43,21 @@ from indoria.phase06.geometry import (
     choose_stage2_date,
     select_joint_product_set,
     select_stage1_null_mode,
+)
+from indoria.phase06.physical import AstrometryBatch
+from indoria.phase06.physical_ensemble import (
+    FROZEN_NUMERICAL_CONSTANTS,
+    modes_consistent_with_measurements,
+    original_family_slot_union,
+    recompute_prediction_digest,
+    refit_link,
+    screen_original,
+    seal_stage2_prediction,
+)
+from indoria.phase06.physical_truth import (
+    MOVER_SPECIFICATION,
+    PhysicalMoverTruth,
+    physical_epoch,
 )
 
 DETECTOR_SHAPE_YX = (3072, 3080)
@@ -180,8 +196,8 @@ def _offset_from_origin(origin: tuple[float, float], ra: float, dec: float) -> t
     return float(east.to_value(u.arcsec)), float(north.to_value(u.arcsec))
 
 
-def _trajectory(minutes_from_epoch: float) -> tuple[float, float]:
-    """Small-curvature synthetic mover, stated in the common tangent plane."""
+def _legacy_tangent_plane_trajectory(minutes_from_epoch: float) -> tuple[float, float]:
+    """Retired straight-line tangent-plane mover (physically incompatible; evidence only)."""
 
     t = float(minutes_from_epoch)
     return 1.2 * t + 0.5e-6 * t * t, 0.32 * t - 0.2e-6 * t * t
@@ -1186,14 +1202,1383 @@ def _make_complete_stage_ledger(
     return ledger.seal()
 
 
-def run_full_sequential_feasibility() -> dict[str, Any]:
+class PhysicalRefitHold(Exception):
+    """The approved physical path legitimately failed a required condition (HOLD, not a crash)."""
+
+    def __init__(self, reason: str, evidence: dict[str, Any]):
+        super().__init__(reason)
+        self.reason = reason
+        self.evidence = evidence
+
+
+def locate_asset_root() -> Any:
+    """Locate the pinned private dynamics assets (environment override, cwd, then source tree)."""
+    import os
+    from pathlib import Path
+
+    candidates = []
+    if os.environ.get("INDORIA_PHASE06_ASSET_ROOT"):
+        candidates.append(Path(os.environ["INDORIA_PHASE06_ASSET_ROOT"]))
+    candidates.append(Path.cwd())
+    candidates.append(Path(__file__).resolve().parents[3])
+    for root in candidates:
+        if (root / "data/reference/phase06-dynamics/manifest.json").is_file():
+            return root
+    raise RuntimeError("pinned Phase-06 dynamics assets are not installed for the physical refit")
+
+
+def open_package0_assets() -> DynamicsAssets:
+    from indoria.phase06.ephemeris import open_dynamics_assets
+
+    root = locate_asset_root()
+    return open_dynamics_assets(root / "data/reference/phase06-dynamics/manifest.json", root)
+
+
+def _astrometry_batch(
+    *,
+    origin: tuple[float, float],
+    origin_time: datetime,
+    times_min: np.ndarray,
+    east_arcsec: np.ndarray,
+    north_arcsec: np.ndarray,
+    sigma_arcsec: np.ndarray,
+    original_count: int,
+    label: str,
+) -> AstrometryBatch:
+    """Measured-only astrometry in the approved contract (no latent truth enters)."""
+    count = len(times_min)
+    epochs, ra, dec = [], [], []
+    for time_min, east, north in zip(times_min, east_arcsec, north_arcsec, strict=True):
+        epochs.append(physical_epoch(origin_time, float(time_min)))
+        ra_deg, dec_deg = _world_at_offset(origin, float(east), float(north))
+        ra.append(math.radians(ra_deg % 360.0))
+        dec.append(math.radians(dec_deg))
+    covariance = np.zeros((2 * count, 2 * count))
+    for index, sigma in enumerate(sigma_arcsec):
+        covariance[2 * index, 2 * index] = float(sigma) ** 2
+        covariance[2 * index + 1, 2 * index + 1] = float(sigma) ** 2
+    ids = tuple(f"{label}:{index:02d}" for index in range(count))
+    parent = canonical_sha256(
+        {
+            "label": label,
+            "times_min": [float(v) for v in times_min],
+            "east": [float(v) for v in east_arcsec],
+            "north": [float(v) for v in north_arcsec],
+            "sigma": [float(v) for v in sigma_arcsec],
+        }
+    )
+    return AstrometryBatch(
+        tuple(epochs),
+        np.asarray(ra),
+        np.asarray(dec),
+        covariance,
+        ids,
+        parent,
+        original_exposure_ids=ids[:original_count],
+    )
+
+
+def _slot_predictions_from_union(
+    date: str,
+    local_times: tuple[float, ...],
+    union: dict[str, Any],
+    support: Rect,
+) -> tuple[tuple[SlotPrediction, ...], tuple[float, float]]:
+    """Search slots from an outward physical union: 3 sigma equals the union radius."""
+    centers = np.asarray([slot["center_arcsec"] for slot in union["slots"]], dtype=np.float64)
+    nominal = tuple(np.mean(centers, axis=0).tolist())
+    rows = []
+    for index, (local_time, slot) in enumerate(zip(local_times, union["slots"], strict=True)):
+        rows.append(
+            SlotPrediction(
+                f"{date}-{index:02d}",
+                local_time,
+                slot["center_arcsec"][0] - nominal[0],
+                slot["center_arcsec"][1] - nominal[1],
+                max(0.65, slot["radius_arcsec"] / 3.0),
+                2.0,
+                0.4,
+                support,
+            )
+        )
+    return tuple(rows), nominal
+
+
+def run_full_sequential_feasibility(assets: DynamicsAssets | None = None) -> dict[str, Any]:
+    """Run the full gate on the approved physical path.
+
+    The retired tangent-plane fixture is executed as a labelled regression guard so every
+    previously demonstrated pixel, geometry, null-control, negative-variant and chronology gate
+    stays on record; it can never contribute physical evidence. A legitimate physical-path
+    failure is a structured HOLD, never a crash and never a relaxed gate.
+    """
+    legacy_guard = _run_legacy_tangent_plane_diagnostic_fixture()
+    try:
+        physical = _run_full_sequential_feasibility(assets)
+    except PhysicalRefitHold as hold:
+        physical = None
+        hold_record = {
+            "status": "blocked",
+            "reason": hold.reason,
+            "counts_toward_strengthened_eligibility": False,
+            **hold.evidence,
+        }
+    if physical is not None:
+        physical["regression_guard_legacy_tangent_plane_fixture"] = {
+            "diagnostic_only": True,
+            "status": legacy_guard["status"],
+            "negative_variants": legacy_guard["negative_variants"],
+            "synthetic_truth_firewall": legacy_guard["synthetic_truth_firewall"],
+            "detector_geometry": legacy_guard["detector_geometry"],
+        }
+        return physical
+    report = dict(legacy_guard)
+    report["status"] = "HOLD"
+    report["schema_version"] = 2
+    report["approved_seeded_physical_refit"] = hold_record
+    report["full_gate_blockers"] = [
+        f"approved physical refit blocked: {hold_record['reason']}",
+    ]
+    report["full_approved_gate_demonstrated"] = False
+    report["review_disposition"] = "HOLD_PACKAGE_0_FEASIBILITY"
+    report["legacy_tangent_plane_fixture_role"] = (
+        "regression guard for pixel/geometry/null/chronology gates; diagnostic only, never "
+        "physical evidence"
+    )
+    return report
+
+
+def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str, Any]:
     """Execute the approved end-to-end synthetic positive and negative gates."""
+
+    assets = assets if assets is not None else open_package0_assets()
+    origin = (359.9999, 5.0)
+    # The synthetic calendar sits inside the pinned Earth-orientation coverage so that every
+    # exposure has an exact observer state through the approved observer path.
+    origin_time = datetime(2026, 9, 15, 12, tzinfo=UTC)
+    physical_truth = PhysicalMoverTruth(origin_time, assets)  # generator-only truth object
+
+    def trajectory(minutes_from_epoch: float) -> tuple[float, float]:
+        return physical_truth.offsets_arcsec((float(minutes_from_epoch),))[0]
+
+    def date_label(day_offset: int) -> str:
+        return (origin_time + timedelta(days=day_offset)).date().isoformat()
+
+    day_minus, day_zero, day_plus = date_label(-1), date_label(0), date_label(1)
+
+    def tangent_chart(ra_rad: float, dec_rad: float) -> tuple[float, float]:
+        return _offset_from_origin(origin, math.degrees(ra_rad), math.degrees(dec_rad))
+
+    local = tuple(7.5 + 15.0 * index for index in range(6))
+    absolute_orig = tuple(value - 37.5 for value in local)
+    latent_orig = tuple(trajectory(value) for value in absolute_orig)
+    original_handoff = _simulate_phase05_measurements(
+        absolute_orig, latent_orig, seed=6005, sigma_arcsec=0.25
+    )
+    original_search_positions = tuple(
+        zip(
+            original_handoff.east_arcsec.tolist(),
+            original_handoff.north_arcsec.tolist(),
+            strict=True,
+        )
+    )
+    # Original pixels and the Phase-05-equivalent measurement table are
+    # generated from latent truth, but only the measurement table is exposed to
+    # the Phase-06 search fixture.
+    original_generated = _make_night_products(
+        date=day_zero,
+        day_offset=0,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=(0.0, 0.0),
+        latent_positions_arcsec=latent_orig,
+        search_seed_positions_arcsec=original_search_positions,
+    )
+    original = original_generated.search_fixture
+    original_search_input_digest = _search_visible_digest(original)
+    original_search = run_night_search(original.night, original.night.predictions)
+    original_truth_perturbed = _shift_generated_latent_truth(
+        original_generated,
+        east_shift_arcsec=10_000.0,
+        north_shift_arcsec=-8_000.0,
+        origin_ra_dec=origin,
+    )
+    original_perturbed_search = run_night_search(
+        original_truth_perturbed.search_fixture.night,
+        original_truth_perturbed.search_fixture.night.predictions,
+    )
+    latent_firewall_passed = (
+        _search_visible_digest(original_truth_perturbed.search_fixture)
+        == original_search_input_digest
+        and _search_result_digest(original_perturbed_search)
+        == _search_result_digest(original_search)
+        and not hasattr(original, "true_positions")
+        and all(not hasattr(product, "target_pixel_xy") for product in original.products)
+    )
+    ot, oe, on, osig = _measure_peaks(
+        original_search,
+        original.night.predictions,
+        original.night,
+        times_absolute=absolute_orig,
+        origin_ra_dec=origin,
+    )
+    if len(ot) < 4:
+        raise RuntimeError("synthetic original measurements did not recover four members")
+    original_member_indexes = np.asarray((0, 1, 4, 5), dtype=int)
+    # Approved physical path, original arc only: the four predeclared members (measured
+    # pixels only; latent truth never reaches this code) establish the attributable and the
+    # initial range/range-rate family at both grid resolutions before any Stage-I data exist.
+    original_batch = _astrometry_batch(
+        origin=origin,
+        origin_time=origin_time,
+        times_min=ot[original_member_indexes],
+        east_arcsec=oe[original_member_indexes],
+        north_arcsec=on[original_member_indexes],
+        sigma_arcsec=osig[original_member_indexes],
+        original_count=4,
+        label="original",
+    )
+    original_ensemble = screen_original(original_batch, assets)
+    if not original_ensemble.fine.retained:
+        raise PhysicalRefitHold(
+            "no_physically_admissible_original_family",
+            {"original_family": original_ensemble.summary()},
+        )
+
+    stage_dates = ((-1, day_minus), (1, day_plus))
+    stage1_generated: list[GeneratedNight] = []
+    stage1: list[NightFixture] = []
+    stage1_predictions: dict[str, tuple[SlotPrediction, ...]] = {}
+    stage1_abs_times: dict[str, tuple[float, ...]] = {}
+    stage1_family_unions: dict[str, dict[str, Any]] = {}
+    for day_offset, date in stage_dates:
+        times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
+        latent_positions = tuple(trajectory(value) for value in times_abs)
+        family_union = original_family_slot_union(
+            original_ensemble,
+            tuple(physical_epoch(origin_time, value) for value in times_abs),
+            assets,
+            tangent_chart,
+        )
+        if not family_union["within_two_degree_corridor"]:
+            raise PhysicalRefitHold(
+                "original_family_envelope_exceeds_two_degree_corridor",
+                {"original_family": original_ensemble.summary(), "union": family_union},
+            )
+        stage1_family_unions[date] = family_union
+        nominal_positions = tuple(tuple(slot["center_arcsec"]) for slot in family_union["slots"])
+        nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
+        generated = _make_night_products(
+            date=date,
+            day_offset=day_offset,
+            origin_time=origin_time,
+            origin_ra_dec=origin,
+            nominal_center_arcsec=nominal_center,
+            latent_positions_arcsec=latent_positions,
+            search_seed_positions_arcsec=nominal_positions,
+            plant_mover=False,
+        )
+        fixture = generated.search_fixture
+        local_support = _wcs_footprint(
+            fixture.night.wcs, tuple(map(int, fixture.night.images.shape[1:]))
+        )
+        predictions, _nominal = _slot_predictions_from_union(
+            date, local, family_union, local_support
+        )
+        stage1.append(fixture)
+        stage1_generated.append(generated)
+        stage1_predictions[date] = predictions
+        stage1_abs_times[date] = times_abs
+
+    # Geometry uses the full two-degree prediction envelope, while each local
+    # pixel product supports only the footprint intersections it actually has.
+    support_by_exposure = {
+        prediction.slot_id: prediction.search_support
+        for fixture in stage1
+        for prediction in stage1_predictions[fixture.date]
+        if prediction.search_support is not None
+    }
+    slots_by_date = {
+        fixture.date: tuple(
+            SlotPrediction(
+                slot.slot_id,
+                slot.utc_minutes,
+                slot.x_arcsec,
+                slot.y_arcsec,
+                slot.sigma_arcsec,
+                slot.trail_x_arcsec,
+                slot.trail_y_arcsec,
+                support_by_exposure[slot.slot_id],
+            )
+            for slot in stage1_predictions[fixture.date]
+        )
+        for fixture in stage1
+    }
+    mode = select_stage1_null_mode(
+        target_corridor=Rect(-1.0, 1.0, -1.0, 1.0),
+        support_by_exposure=support_by_exposure,
+        slots_by_date=slots_by_date,
+        queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+        psf_fwhm_arcsec=2.5,
+    )
+    # The approved control rule is applied as written. Under physically honest predictions the
+    # search disc exceeds the motion across the night, so the time-permutation controls are
+    # ineffective and the wide corridor admits no translated control: the rule STOPs and
+    # strengthened eligibility is withheld. The remaining physical chain still runs below as a
+    # labelled diagnostic continuation so its own result is on record.
+    stage1_controls_feasible = (
+        mode.mode is NullMode.TIME_PERMUTATION and mode.valid_permutation_count >= 10
+    )
+    stage1_control_decision = {
+        "mode": mode.mode.value,
+        "translated_feasible_count": mode.translated_feasible_count,
+        "valid_permutation_count": mode.valid_permutation_count,
+        "stop_reason": mode.stop_reason,
+        "decision_sha256": mode.decision_sha256,
+        "slot_search_radius_arcsec": {
+            date: [round(3.0 * slot.sigma_arcsec, 3) for slot in slots]
+            for date, slots in slots_by_date.items()
+        },
+        "track_motion_across_night_arcsec": {
+            date: round(
+                math.hypot(
+                    slots[-1].x_arcsec - slots[0].x_arcsec, slots[-1].y_arcsec - slots[0].y_arcsec
+                ),
+                3,
+            )
+            for date, slots in slots_by_date.items()
+        },
+        "local_support_half_width_arcsec": round(
+            0.5 * 3600.0 * next(iter(support_by_exposure.values())).width_deg, 3
+        ),
+        "permutation_effectiveness_rule": "displacement > max(2, PSF) and > 3 sigma of the reassigned slot",
+        "controls_feasible": stage1_controls_feasible,
+    }
+    # Target pixels are searched only after the geometry/reference-only mode and
+    # trial list have been fixed. The same sealed leave-one-out maps may be
+    # reused, but every target/null run repeats static rejection, peak finding,
+    # caps and linkage.
+    if not all(fit.passed for fixture in stage1 for fit in fixture.calibration):
+        raise RuntimeError("Stage-I Gaia/reference calibration failed before search")
+    # The source pixels are planted only after the geometry-only null decision,
+    # its ordered trial roster and reference calibration have been sealed.
+    stage1 = [_materialize_generated_mover_after_seal(generated) for generated in stage1_generated]
+    # Leave-one-out images are immutable pixel-derived intermediates for each
+    # Stage-I date. Every null trial re-runs static rejection, matched filtering,
+    # peak caps and linkage against these exact sealed difference maps.
+    stage1_differences = {
+        fixture.date: _leave_one_out(fixture.night, tuple(range(len(fixture.night.times_minutes))))
+        for fixture in stage1
+    }
+    stage1_searches = {
+        fixture.date: run_night_search(
+            fixture.night,
+            stage1_predictions[fixture.date],
+            reused_differences=stage1_differences[fixture.date],
+        )
+        for fixture in stage1
+    }
+    stage1_midpoints = {
+        fixture.date: fixture.products[0].midpoint_utc
+        + (fixture.products[-1].midpoint_utc - fixture.products[0].midpoint_utc) / 2
+        for fixture in stage1
+    }
+    stage1_selection = select_first_qualifying_stage1_night(
+        stage1_searches,
+        stage1_midpoints,
+        original_midpoint_utc=origin_time + timedelta(minutes=45.0),
+    )
+    if stage1_selection["selected_date"] is None:
+        raise RuntimeError("no synthetic Stage-I night qualified under the frozen link rule")
+    qualifying = [
+        fixture for fixture in stage1 if fixture.date in stage1_selection["qualifying_dates"]
+    ]
+    selected_date = stage1_selection["selected_date"]
+    selected_stage1 = next(fixture for fixture in stage1 if fixture.date == selected_date)
+    allnight_links = {fixture.date: len(stage1_searches[fixture.date].links) for fixture in stage1}
+    selected_links = stage1_selection["links"]
+    k_state = "ambiguous_overflow" if len(selected_links) > 2 else "within_k"
+    null_trials = []
+    for trial in mode.permutation_trials:
+        trial_links: dict[str, int] = {}
+        trial_searches: dict[str, SearchResult] = {}
+        completed = True
+        hypotheses = 0
+        for fixture in stage1:
+            canonical = stage1_predictions[fixture.date]
+            mapping = trial.mappings[fixture.date]
+            permuted = tuple(
+                SlotPrediction(
+                    canonical[index].slot_id,
+                    canonical[index].utc_minutes,
+                    canonical[source].x_arcsec,
+                    canonical[source].y_arcsec,
+                    canonical[source].sigma_arcsec,
+                    canonical[source].trail_x_arcsec,
+                    canonical[source].trail_y_arcsec,
+                    canonical[index].search_support,
+                )
+                for index, source in enumerate(mapping)
+            )
+            replay = run_night_search(
+                fixture.night,
+                permuted,
+                reused_differences=stage1_differences[fixture.date],
+            )
+            trial_searches[fixture.date] = replay
+            trial_links[fixture.date] = len(replay.links)
+            hypotheses += replay.hypotheses_evaluated
+            completed &= replay.complete and not replay.censored_exposures
+        if completed:
+            null_selection = select_first_qualifying_stage1_night(
+                trial_searches,
+                stage1_midpoints,
+                original_midpoint_utc=origin_time + timedelta(minutes=45.0),
+            )
+            selected_null_date = null_selection["selected_date"]
+        else:
+            selected_null_date = None
+        null_trials.append(
+            {
+                "trial_id": trial.trial_id,
+                "completed": bool(completed),
+                "all_night_links": trial_links,
+                "selected_first_qualifying_date": selected_null_date,
+                "k_count": (
+                    len(null_selection["links"])
+                    if completed and selected_null_date is not None
+                    else 0
+                ),
+                "k_state": null_selection["status"] if completed else "censored",
+                "hypotheses": hypotheses,
+                "stage2_opened": False,
+            }
+        )
+    valid_nulls = [row for row in null_trials if row["completed"]]
+    if stage1_controls_feasible and len(valid_nulls) < 10:
+        raise RuntimeError("fewer than ten full-process Stage-I null controls completed")
+
+    chosen_search = stage1_searches[selected_date]
+    selected_prediction = stage1_predictions[selected_date]
+    chosen_times = stage1_abs_times[selected_date]
+    mt, me, mn, ms = _measure_peaks(
+        chosen_search,
+        selected_prediction,
+        selected_stage1.night,
+        times_absolute=chosen_times,
+        origin_ra_dec=origin,
+    )
+    selected_member_frames = tuple(selected_links[0]["member_frames"])
+    stage1_member_indexes = np.asarray(selected_member_frames, dtype=int)
+    measured_times = np.concatenate([ot[original_member_indexes], mt[stage1_member_indexes]])
+    measured_east = np.concatenate([oe[original_member_indexes], me[stage1_member_indexes]])
+    measured_north = np.concatenate([on[original_member_indexes], mn[stage1_member_indexes]])
+    measured_sigma = np.concatenate([osig[original_member_indexes], ms[stage1_member_indexes]])
+    # Retired tangent-plane fit: diagnostic only. It never feeds the Stage-II prediction,
+    # mode selection, linkage or eligibility.
+    try:
+        legacy_diagnostic_modes = legacy_tangent_plane_diagnostic_fit(
+            measured_times,
+            measured_east,
+            measured_north,
+            measured_sigma,
+            original_count=len(original_member_indexes),
+        )
+    except ValueError:
+        legacy_diagnostic_modes = ()
+    # Approved Stage-I refit: every retained original seed is refit on the measured original
+    # members plus the measured members of the selected qualifying Stage-I link only.
+    full_batch = _astrometry_batch(
+        origin=origin,
+        origin_time=origin_time,
+        times_min=measured_times,
+        east_arcsec=measured_east,
+        north_arcsec=measured_north,
+        sigma_arcsec=measured_sigma,
+        original_count=len(original_member_indexes),
+        label="original+stage1",
+    )
+    link_ensemble = refit_link(original_ensemble, full_batch, assets)
+    refit_evidence = {
+        "original_family": original_ensemble.summary(),
+        "stage1_link": link_ensemble.summary(),
+        "stage1_control_decision": stage1_control_decision,
+        "synthetic_mover": MOVER_SPECIFICATION,
+    }
+    if not link_ensemble.modes:
+        raise PhysicalRefitHold("no_supported_stage1_physical_mode", refit_evidence)
+    # Select a held-back night opposite the actual selected Stage-I night.
+    # Both searched Stage-I dates are excluded; use the next deterministic
+    # outer-domain candidate at 46 h, leaving the full six-shutter sequence
+    # inside the approved +/-48 h midpoint domain.
+    stage1_mid = stage1_midpoints[selected_date]
+    stage1_side = -1 if stage1_mid < origin_time else 1
+    stage2_offset_hours = 46 if stage1_side < 0 else -46
+    stage2_selected = choose_stage2_date(
+        original_midpoint_utc=origin_time,
+        stage1_midpoint_utc=stage1_mid,
+        candidates=(origin_time + timedelta(hours=stage2_offset_hours),),
+    )
+    if stage2_selected is None:
+        raise RuntimeError("frozen Stage-II date rule found no opposite-side candidate")
+    stage2_date = stage2_selected.date().isoformat()
+    stage2_day = (stage2_selected - origin_time).total_seconds() / 86400.0
+    stage2_abs_times = tuple(stage2_day * 1440.0 + value - 37.5 for value in local)
+    physical_prediction = seal_stage2_prediction(
+        link_ensemble,
+        tuple(physical_epoch(origin_time, value) for value in stage2_abs_times),
+        assets,
+        tangent_chart,
+        reference_epoch_tai=original_ensemble.attributable.t0_tai,
+    )
+    if not physical_prediction.union["within_two_degree_corridor"]:
+        raise PhysicalRefitHold(
+            "stage2_prediction_envelope_exceeds_two_degree_corridor",
+            refit_evidence | {"stage2_union": physical_prediction.union},
+        )
+    stage2_predictions_origin = tuple(
+        (slot["center_arcsec"][0], slot["center_arcsec"][1])
+        for slot in physical_prediction.union["slots"]
+    )
+    stage2_sigma = [
+        max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
+    ]
+    stage2_center = tuple(np.mean(np.asarray(stage2_predictions_origin), axis=0).tolist())
+    stage2_search_support = _local_tangent_support_rect()
+
+    def compute_sealed_digest() -> str:
+        return canonical_sha256(
+            {
+                "stage1_dates": [fixture.date for fixture in stage1],
+                "selected_stage1_date": selected_date,
+                "measured_times": measured_times.tolist(),
+                "measured_east": measured_east.tolist(),
+                "measured_north": measured_north.tolist(),
+                "measurement_sigma_arcsec": measured_sigma.tolist(),
+                "physical_prediction_digest": physical_prediction.digest,
+                "retained_physical_mode_digest": link_ensemble.mode_digest,
+                "retained_physical_mode_ids": list(physical_prediction.mode_ids),
+                "original_family_ledger_sha256": {
+                    str(n): screen.ledger_sha256 for n, screen in original_ensemble.screens.items()
+                },
+                "stage2_date": stage2_date,
+                "stage2_opposite_time_side": (
+                    (stage1_mid < origin_time) != (stage2_selected < origin_time)
+                ),
+                "stage2_prediction": [list(value) for value in stage2_predictions_origin],
+                "stage2_sigma_arcsec": stage2_sigma,
+                "stage2_search_support": stage2_search_support.as_json(),
+                "stage2_center": list(stage2_center),
+            }
+        )
+
+    sealed_prediction_digest = compute_sealed_digest()
+    full_mode_digest_at_seal = link_ensemble.mode_digest
+    # Only after this seal are held-back products, reference rows and pixels built.
+    stage2_positions = tuple(trajectory(value) for value in stage2_abs_times)
+    stage2_generated = _make_night_products(
+        date=stage2_date,
+        day_offset=stage2_day,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=stage2_center,
+        latent_positions_arcsec=stage2_positions,
+        search_seed_positions_arcsec=stage2_predictions_origin,
+        plant_mover=False,
+    )
+    stage2_prediction_before_truth_perturbation = sealed_prediction_digest
+    stage2_perturbed_truth = _shift_generated_latent_truth(
+        stage2_generated,
+        east_shift_arcsec=10_000.0,
+        north_shift_arcsec=-8_000.0,
+        origin_ra_dec=origin,
+    )
+    stage2_search_input_digest = _search_visible_digest(stage2_generated.search_fixture)
+    if _search_visible_digest(stage2_perturbed_truth.search_fixture) != stage2_search_input_digest:
+        raise RuntimeError("latent Stage-II truth changed search-visible fixture state")
+    stage2_perturbed_truth = replace(
+        stage2_perturbed_truth,
+        search_fixture=copy.deepcopy(stage2_perturbed_truth.search_fixture),
+    )
+    # Stage-II pixels are created only after the measured-position prediction
+    # digest and exact product queue are fixed above.
+    stage2_fixture = _materialize_generated_mover_after_seal(stage2_generated)
+    stage2_predictions = tuple(
+        SlotPrediction(
+            f"{stage2_date}-{index:02d}",
+            local[index],
+            stage2_predictions_origin[index][0] - stage2_center[0],
+            stage2_predictions_origin[index][1] - stage2_center[1],
+            stage2_sigma[index],
+            2.0,
+            0.4,
+            stage2_search_support,
+        )
+        for index in range(6)
+    )
+    stage2_search_night = replace(stage2_fixture.night, predictions=stage2_predictions)
+    stage2_search = run_night_search(stage2_search_night, stage2_predictions)
+    perturbed_stage2_fixture = _materialize_generated_mover_after_seal(stage2_perturbed_truth)
+    perturbed_stage2_search_night = replace(
+        perturbed_stage2_fixture.night,
+        predictions=stage2_predictions,
+    )
+    perturbed_stage2_search = run_night_search(perturbed_stage2_search_night, stage2_predictions)
+    # Post-seal firewall: the latent Stage-II truth was perturbed (and Stage-II pixels were
+    # rendered from it) after the physical prediction was sealed. Re-derive every sealed
+    # artifact from the sealed objects and require them unchanged.
+    post_seal_firewall = {
+        "perturbation_changed_latent_truth": (
+            stage2_perturbed_truth.latent_truth.positions_arcsec
+            != stage2_generated.latent_truth.positions_arcsec
+        ),
+        "retained_physical_modes_unchanged": link_ensemble.mode_digest == full_mode_digest_at_seal,
+        "retained_mode_ids_unchanged": tuple(m.mode_id for m in link_ensemble.modes)
+        == physical_prediction.mode_ids,
+        "physical_prediction_digest_unchanged": recompute_prediction_digest(
+            link_ensemble, physical_prediction
+        )
+        == physical_prediction.digest,
+        "sealed_commitment_unchanged": compute_sealed_digest() == sealed_prediction_digest,
+        "stage2_positions_unchanged": tuple(
+            (slot["center_arcsec"][0], slot["center_arcsec"][1])
+            for slot in physical_prediction.union["slots"]
+        )
+        == stage2_predictions_origin,
+        "stage2_envelopes_unchanged": [
+            max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
+        ]
+        == stage2_sigma,
+        "product_queue_unchanged": stage2_generated.search_fixture.selected_product_ids
+        == stage2_perturbed_truth.search_fixture.selected_product_ids,
+    }
+    post_seal_firewall["passed"] = all(post_seal_firewall.values())
+    stage2_prediction_independent_of_perturbed_truth = (
+        sealed_prediction_digest == stage2_prediction_before_truth_perturbation
+        and post_seal_firewall["passed"]
+        and len(stage2_search.links) == 1
+        and len(perturbed_stage2_search.links) == 0
+    )
+    stage2_controls, stage2_valid_controls, stage2_censored = _stage2_translated_nulls(
+        stage2_search_night
+    )
+
+    stage1_corridors = tuple(
+        _prediction_corridor(predictions) for predictions in stage1_predictions.values()
+    )
+    stage1_narrow = Rect(
+        min(rect.x_min_deg for rect in stage1_corridors),
+        max(rect.x_max_deg for rect in stage1_corridors),
+        min(rect.y_min_deg for rect in stage1_corridors),
+        max(rect.y_max_deg for rect in stage1_corridors),
+    )
+    translated_mode = select_stage1_null_mode(
+        target_corridor=stage1_narrow,
+        support_by_exposure=support_by_exposure,
+        slots_by_date=slots_by_date,
+        queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+        psf_fwhm_arcsec=2.5,
+    )
+    translated_trials = _evaluate_translated_controls(
+        {fixture.date: fixture.night for fixture in stage1},
+        stage1_predictions,
+        stage1_differences,
+        translated_mode.translated_offsets_arcsec,
+        selected_midpoints_utc=stage1_midpoints,
+        original_midpoint_utc=origin_time + timedelta(minutes=45.0),
+    )
+    control_mask_hole = None
+    if translated_mode.translated_offsets_arcsec:
+        hole_dx, hole_dy = translated_mode.translated_offsets_arcsec[0]
+        first_control_slot = replace(
+            stage1_predictions[selected_date][0],
+            x_arcsec=stage1_predictions[selected_date][0].x_arcsec + hole_dx,
+            y_arcsec=stage1_predictions[selected_date][0].y_arcsec + hole_dy,
+        )
+        hole_x, hole_y = _prediction_pixel(
+            selected_stage1.night.wcs,
+            first_control_slot.x_arcsec,
+            first_control_slot.y_arcsec,
+        )
+        control_masks = np.array(selected_stage1.night.masks, copy=True)
+        control_masks[0, round(hole_y), round(hole_x)] = True
+        control_hole_night = replace(selected_stage1.night, masks=control_masks)
+        control_hole_predictions = tuple(
+            replace(
+                slot,
+                x_arcsec=slot.x_arcsec + hole_dx,
+                y_arcsec=slot.y_arcsec + hole_dy,
+            )
+            for slot in stage1_predictions[selected_date]
+        )
+        control_mask_hole = run_night_search(control_hole_night, control_hole_predictions)
+
+    # The held-back decoy uses the actual Stage-II products/references/WCS and
+    # static scene, but contains no planted moving source.
+    heldback_decoy_generated = _make_night_products(
+        date=stage2_date,
+        day_offset=stage2_day,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=stage2_center,
+        latent_positions_arcsec=stage2_positions,
+        search_seed_positions_arcsec=stage2_predictions_origin,
+        plant_mover=False,
+        static_contaminant=True,
+    )
+    heldback_decoy_fixture = heldback_decoy_generated.search_fixture
+    heldback_decoy_search = run_night_search(
+        heldback_decoy_fixture.night,
+        stage2_predictions,
+    )
+
+    # Exercise fail-closed maxima overflow through the actual pixel search.
+    clutter_images = np.array(heldback_decoy_fixture.night.images, copy=True)
+    for row in range(9):
+        for column in range(9):
+            _add_gaussian(
+                clutter_images[0],
+                55.0 + 48.0 * column,
+                55.0 + 48.0 * row,
+                32.0,
+                sigma=1.1,
+            )
+    clutter_night = replace(heldback_decoy_fixture.night, images=clutter_images)
+    clutter_search = run_night_search(clutter_night, stage2_predictions)
+
+    # Execute controls through calibration rather than manufacturing a result.
+    all_products = [
+        product for fixture in (original, *stage1, stage2_fixture) for product in fixture.products
+    ]
+    all_fits = [
+        fit for fixture in (original, *stage1, stage2_fixture) for fit in fixture.calibration
+    ]
+    second_night_local_reference = {
+        "date": stage2_date,
+        "product_count": len(stage2_fixture.products),
+        "unique_source_set_digests": sorted(
+            {
+                canonical_sha256([row["source_id"] for row in product.reference_rows])
+                for product in stage2_fixture.products
+            }
+        ),
+        "local_reference_query_slots": len(stage2_fixture.products),
+        "unique_per_product_source_sets": len(
+            {
+                canonical_sha256([row["source_id"] for row in product.reference_rows])
+                for product in stage2_fixture.products
+            }
+        ),
+        "all_products_have_local_reference_set": all(
+            bool(product.reference_rows) for product in stage2_fixture.products
+        ),
+    }
+
+    plus_day_scenario_center = tuple(
+        np.mean(np.asarray([trajectory(1440 + v - 37.5) for v in local]), axis=0).tolist()
+    )
+    # Negative: disjoint mosaic cannot pass common support before any acquisition.
+    no_support = _realistic_common_support_failure(origin)
+    # Negative: no real mover, only a one-exposure artifact, cannot form a link.
+    artifact_positions = tuple(trajectory(value) for value in (1440 + v - 37.5 for v in local))
+    artifact_measurements = _simulate_phase05_measurements(
+        tuple(1440 + v - 37.5 for v in local), artifact_positions, seed=6006
+    )
+    artifact_search_seed = tuple(
+        zip(
+            artifact_measurements.east_arcsec.tolist(),
+            artifact_measurements.north_arcsec.tolist(),
+            strict=True,
+        )
+    )
+    artifact_generated = _make_night_products(
+        date=day_plus,
+        day_offset=1,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=plus_day_scenario_center,
+        latent_positions_arcsec=artifact_positions,
+        search_seed_positions_arcsec=artifact_search_seed,
+        plant_mover=False,
+        static_contaminant=True,
+    )
+    artifact_fixture = artifact_generated.search_fixture
+    artifact_search = run_night_search(artifact_fixture.night, artifact_fixture.night.predictions)
+    # Synthetic transient is static/one-frame only, and the fixed linkage rule
+    # must not promote it. Products with a total reference-star shortage fail.
+    starved = fit_gaia_affine(
+        artifact_fixture.products[0].reference_rows[:12], evaluation_xy=((0.0, 0.0),)
+    )
+    # Exercise K overflow through the same pixel and linkage path, with three
+    # coherent injected tracks and three predeclared hypotheses.
+    k_positions = tuple(trajectory(-1440 + value - 37.5) for value in local)
+    k_generated = _make_night_products(
+        date=day_minus,
+        day_offset=-1,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=tuple(
+            np.mean(
+                np.asarray(tuple(trajectory(-1440 + value - 37.5) for value in local)), axis=0
+            ).tolist()
+        ),
+        latent_positions_arcsec=k_positions,
+        search_seed_positions_arcsec=k_positions,
+        additional_track_offsets=((0.0, 0.0), (40.0, 0.0), (-40.0, 0.0)),
+    )
+    k_fixture = k_generated.search_fixture
+    k_hypotheses = tuple(
+        (name, dx, 0.0) for name, dx in (("primary", 0.0), ("alt-east", 40.0), ("alt-west", -40.0))
+    )
+    k_search = run_night_search(
+        k_fixture.night,
+        k_fixture.night.predictions,
+        hypothesis_offsets_arcsec=k_hypotheses,
+    )
+    k_fixture_links = len(k_search.links)
+    k_all_night = select_first_qualifying_stage1_night(
+        {day_minus: k_search, day_plus: artifact_search},
+        {
+            day_minus: origin_time - timedelta(days=1) + timedelta(minutes=45),
+            day_plus: origin_time + timedelta(days=1) + timedelta(minutes=45),
+        },
+        original_midpoint_utc=origin_time + timedelta(minutes=45),
+    )
+    k_overflow_state = k_all_night["status"]
+    # A mask hole is recorded as censored without product replacement.
+    hole_positions = tuple(trajectory(value) for value in (1440 + v - 37.5 for v in local))
+    hole_generated = _make_night_products(
+        date=day_plus,
+        day_offset=1,
+        origin_time=origin_time,
+        origin_ra_dec=origin,
+        nominal_center_arcsec=plus_day_scenario_center,
+        latent_positions_arcsec=hole_positions,
+        search_seed_positions_arcsec=hole_positions,
+        mask_target_index=0,
+    )
+    hole_fixture = hole_generated.search_fixture
+    hole_search = run_night_search(hole_fixture.night, hole_fixture.night.predictions)
+    # Premature held-back access is denied by the production chronology ledger.
+    ledger = Phase06StageLedger("phase06-fixture", "a" * 64, "b" * 40)
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    for ordinal, event in enumerate(EVENT_ORDER[:12]):
+        digest = canonical_sha256([ordinal, event])
+        ledger.append(
+            event,
+            timestamp_utc=(start + timedelta(seconds=ordinal + 1))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            input_sha256=digest,
+            output_sha256=canonical_sha256([digest, "out"]),
+            target_pixels_accessed=event == "stage1_search_pixels_opened",
+        )
+    try:
+        ledger.append(
+            "heldback_pixels_opened",
+            timestamp_utc=(start + timedelta(seconds=20)).isoformat().replace("+00:00", "Z"),
+            input_sha256=canonical_sha256(["early"]),
+            output_sha256=canonical_sha256(["early-out"]),
+            target_pixels_accessed=True,
+            heldback_pixels_accessed=True,
+        )
+        premature_denied = False
+    except StageOrderError:
+        premature_denied = True
+
+    stationary_slots = tuple(
+        SlotPrediction(
+            f"stationary-{index}",
+            index * 15.0,
+            0.0,
+            0.0,
+            5.0,
+            search_support=Rect(-0.03, 0.03, -0.03, 0.03),
+        )
+        for index in range(6)
+    )
+    stop_mode = select_stage1_null_mode(
+        target_corridor=Rect(-1.0, 1.0, -1.0, 1.0),
+        support_by_exposure={
+            slot.slot_id: slot.search_support for slot in stationary_slots if slot.search_support
+        },
+        slots_by_date={day_minus: stationary_slots},
+        queue_digest=canonical_sha256("no-valid-controls"),
+        psf_fwhm_arcsec=2.5,
+    )
+    stage1_queue_digest = canonical_sha256([fixture.selected_product_ids for fixture in stage1])
+    stage2_queue_digest = canonical_sha256(stage2_fixture.selected_product_ids)
+    stage1_mode_digest = mode.decision_sha256
+    stage1_results_digest = canonical_sha256(
+        {date: len(result.links) for date, result in stage1_searches.items()}
+    )
+    full_ledger = _make_complete_stage_ledger(
+        stage1_queue=stage1_queue_digest,
+        stage1_mode=stage1_mode_digest,
+        stage1_results=stage1_results_digest,
+        stage2_prediction=sealed_prediction_digest,
+        stage2_queue=stage2_queue_digest,
+    )
+    full_ledger_verification = verify_stage_ledger(full_ledger)
+
+    stage2_common_mode_ids: list[str] = []
+    stage2_member_frames: tuple[int, ...] = ()
+    stage2_member_separation_minutes = 0.0
+    if (
+        len(stage2_search.links) == 1
+        and len(original_search.links) == 1
+        and len(selected_links) == 1
+    ):
+        stage2_member_frames = tuple(stage2_search.links[0]["member_frames"])
+        stage2_member_times, stage2_member_east, stage2_member_north, stage2_member_sigma = (
+            _measure_peaks(
+                stage2_search,
+                stage2_predictions,
+                stage2_search_night,
+                times_absolute=stage2_abs_times,
+                origin_ra_dec=origin,
+            )
+        )
+        # _measure_peaks returns measurements in shutter order, omitting only
+        # missing peaks. The selected Stage-II link frames must all be present.
+        if all(frame < len(stage2_member_times) for frame in stage2_member_frames):
+            member_minutes = [stage2_abs_times[frame] for frame in stage2_member_frames]
+            stage2_member_separation_minutes = max(member_minutes) - min(member_minutes)
+            stage2_common_mode_ids = modes_consistent_with_measurements(
+                physical_prediction,
+                stage2_member_frames,
+                np.asarray(
+                    [
+                        [stage2_member_east[frame], stage2_member_north[frame]]
+                        for frame in stage2_member_frames
+                    ]
+                ),
+                np.asarray([stage2_member_sigma[frame] for frame in stage2_member_frames]),
+            )
+    # Retired tangent-plane common-link check: diagnostic only, never counted.
+    legacy_common_mode_ids: list[str] = []
+    if (
+        len(stage2_search.links) == 1
+        and stage2_member_frames
+        and all(frame < len(stage2_member_times) for frame in stage2_member_frames)
+    ):
+        for legacy_mode in legacy_diagnostic_modes:
+            residuals = []
+            for frame in stage2_member_frames:
+                t = stage2_abs_times[frame]
+                expected = np.asarray(
+                    [
+                        legacy_mode.east_parameters[0]
+                        + legacy_mode.east_parameters[1] * t
+                        + 0.5 * legacy_mode.east_parameters[2] * t**2,
+                        legacy_mode.north_parameters[0]
+                        + legacy_mode.north_parameters[1] * t
+                        + 0.5 * legacy_mode.north_parameters[2] * t**2,
+                    ]
+                )
+                measured = np.asarray([stage2_member_east[frame], stage2_member_north[frame]])
+                residuals.append(
+                    float(np.linalg.norm(measured - expected) / stage2_member_sigma[frame])
+                )
+            if residuals and max(residuals) <= 3.0:
+                legacy_common_mode_ids.append(legacy_mode.seed_id)
+    stage2_control_false_links = sum(row["links"] > 0 for row in stage2_controls)
+    stage1_comparable_links = sum(row["k_count"] > 0 for row in valid_nulls)
+    # The approved heliocentric physical refit is the only evidence-bearing path. It counts only
+    # when an admissible supported family survives with no unresolved seed coverage, the sealed
+    # prediction fits the two-degree corridor, and one retained physical mode links the
+    # original arc, the selected Stage-I link and the held-back Stage-II link.
+    stage2_physical_link_separated = stage2_member_separation_minutes >= 15.0 and (
+        len(stage2_member_frames) >= 2
+    )
+    approved_physical_refit_complete = bool(
+        original_ensemble.fine.retained
+        and link_ensemble.modes
+        and link_ensemble.unresolved_seeds == 0
+        and physical_prediction.union["within_two_degree_corridor"]
+        and post_seal_firewall["passed"]
+        and bool(stage2_common_mode_ids)
+        and stage2_physical_link_separated
+    )
+    positive_path = (
+        stage2_search.complete
+        and len(stage2_search.links) == 1
+        and len(stage2_search.links[0]["member_frames"]) >= 2
+        and len(selected_links) == 1
+        and len(original_search.links) == 1
+        and k_state == "within_k"
+        and len(valid_nulls) >= 10
+        and stage1_comparable_links == 0
+        and stage2_valid_controls >= 10
+        and stage2_control_false_links == 0
+        and bool(stage2_common_mode_ids)
+        and all(fit.passed for fit in all_fits)
+        and all(
+            fixture.selection_core_count <= 10_626
+            for fixture in (original, *stage1, stage2_fixture)
+        )
+        and all(
+            fixture.selection_core_count > 0 and len(fixture.selected_product_ids) == 6
+            for fixture in (original, *stage1, stage2_fixture)
+        )
+        and all(
+            len(fixture.ranked_core_ids) == 8 for fixture in (original, *stage1, stage2_fixture)
+        )
+        and len(stage1_queue_digest) == 64
+        and mode.mode is NullMode.TIME_PERMUTATION
+        and translated_mode.mode is NullMode.TRANSLATED
+        and sum(row["complete"] for row in translated_trials) >= 10
+        and sum(row["links"] > 0 for row in translated_trials) == 0
+        and no_support["status"] == "failed_before_acquisition"
+        and stop_mode.mode is NullMode.STOP
+        and artifact_search.complete
+        and len(artifact_search.links) == 0
+        and heldback_decoy_search.complete
+        and len(heldback_decoy_search.links) == 0
+        and k_fixture_links > 2
+        and len(clutter_search.overflow_exposures) > 0
+        and len(hole_search.censored_exposures) > 0
+        and premature_denied
+        and full_ledger_verification["record_sha256"] == full_ledger["record_sha256"]
+        and approved_physical_refit_complete
+    )
+    positivity = bool(positive_path)
+    return {
+        "schema_name": "phase06_package0_full_sequential_feasibility",
+        "schema_version": 2,
+        "status": "PASS" if positivity else "HOLD",
+        "offline": True,
+        "network_requests": 0,
+        "candidate_data_access": False,
+        "approved_seeded_physical_refit": {
+            "status": "passed" if approved_physical_refit_complete else "incomplete",
+            "counts_toward_strengthened_eligibility": approved_physical_refit_complete,
+            "production_implementation": {
+                "modules": [
+                    "indoria.phase06.physical",
+                    "indoria.phase06.batched_fit",
+                    "indoria.phase06.compiled",
+                    "indoria.phase06.physical_ensemble",
+                ],
+                "compiled_kernels": "A1-A4 (numba 0.68.1, fastmath off, single thread)",
+                "frozen_numerical_constants": {
+                    key: list(value) if isinstance(value, tuple) else value
+                    for key, value in FROZEN_NUMERICAL_CONSTANTS.items()
+                },
+                "physical_microbenchmark_checkpoint": "attempt-21-supported-close-high-curvature-gate",
+            },
+            "original_family": original_ensemble.summary(),
+            "stage1_link": link_ensemble.summary(),
+            "stage1_retained_mode_count": len(link_ensemble.modes),
+            "stage1_statuses": link_ensemble.status_failure_counts,
+            "stage2_prediction": {
+                "digest": physical_prediction.digest,
+                "retained_modes": len(physical_prediction.mode_ids),
+                "union_max_diameter_arcsec": physical_prediction.union["max_diameter_arcsec"],
+                "within_two_degree_corridor": physical_prediction.union[
+                    "within_two_degree_corridor"
+                ],
+                "envelope_status_counts": {
+                    status: physical_prediction.envelope_status.count(status)
+                    for status in sorted(set(physical_prediction.envelope_status))
+                },
+                "cpu_seconds": physical_prediction.cpu_seconds,
+            },
+            "stage2_common_physical_modes": {
+                "count": len(stage2_common_mode_ids),
+                "mode_id_digest": canonical_sha256(stage2_common_mode_ids),
+                "first_mode_ids": stage2_common_mode_ids[:5],
+                "stage2_member_frames": list(stage2_member_frames),
+                "stage2_member_separation_minutes": stage2_member_separation_minutes,
+                "retained_mode_decision": "every retained mode evaluated; none selected post hoc",
+            },
+            "physical_disposition": "supported common physical family"
+            if approved_physical_refit_complete
+            else "not established",
+            "legacy_tangent_plane_diagnostic": {
+                "diagnostic_only": True,
+                "counts_toward_strengthened_eligibility": False,
+                "modes": len(legacy_diagnostic_modes),
+                "common_mode_ids": legacy_common_mode_ids,
+            },
+            "synthetic_mover": MOVER_SPECIFICATION,
+            "post_seal_truth_firewall": post_seal_firewall,
+        },
+        "synthetic_truth_firewall": {
+            "latent_truth_separate_from_search_fixture": True,
+            "target_pixel_coordinates_absent_from_search_product_records": True,
+            "search_visible_digest_unchanged_after_latent_metadata_perturbation": (
+                _search_visible_digest(original_truth_perturbed.search_fixture)
+                == original_search_input_digest
+            ),
+            "search_result_digest_unchanged_after_latent_metadata_perturbation": (
+                _search_result_digest(original_perturbed_search)
+                == _search_result_digest(original_search)
+            ),
+            "queue_identity_unchanged_after_latent_metadata_perturbation": (
+                original.selected_product_ids
+                == original_truth_perturbed.search_fixture.selected_product_ids
+            ),
+            "predictions_unchanged_after_latent_metadata_perturbation": (
+                _search_visible_digest(original)
+                == _search_visible_digest(original_truth_perturbed.search_fixture)
+            ),
+            "generated_image_bytes_unchanged_after_latent_metadata_perturbation": (
+                hashlib.sha256(np.ascontiguousarray(original.night.images).tobytes()).hexdigest()
+                == hashlib.sha256(
+                    np.ascontiguousarray(
+                        original_truth_perturbed.search_fixture.night.images
+                    ).tobytes()
+                ).hexdigest()
+            ),
+            "passed": latent_firewall_passed,
+        },
+        "full_gate_blockers": []
+        if positivity
+        else ["one or more approved Package-0 gate conditions is unmet; see per-gate fields"],
+        "detector_geometry": {
+            "shape_yx": list(DETECTOR_SHAPE_YX),
+            "native_scale_arcsec_pixel": DETECTOR_SCALE_ARCSEC,
+            "tangent_footprint_width_deg": _wcs_footprint(
+                original.products[0].detector_wcs, DETECTOR_SHAPE_YX
+            ).width_deg,
+            "tangent_footprint_height_deg": _wcs_footprint(
+                original.products[0].detector_wcs, DETECTOR_SHAPE_YX
+            ).height_deg,
+            "local_pixel_backed_cutout_shape": [LOCAL_SIZE, LOCAL_SIZE],
+            "products_have_independent_wcs_masks_times_fields_quadrants": all(
+                len({id(item.image) for item in fixture.products}) == len(fixture.products)
+                and len({id(item.mask) for item in fixture.products}) == len(fixture.products)
+                and len({id(item.detector_wcs) for item in fixture.products})
+                == len(fixture.products)
+                and len({id(item.crop_wcs) for item in fixture.products}) == len(fixture.products)
+                and len({item.midpoint_utc for item in fixture.products}) == len(fixture.products)
+                and len({item.field_id for item in fixture.products}) > 1
+                and len({item.quadrant for item in fixture.products}) > 1
+                for fixture in (original, *stage1, stage2_fixture)
+            ),
+            "distinct_footprint_count_by_date": {
+                fixture.date: len(
+                    {
+                        (
+                            item.footprint.x_min_deg,
+                            item.footprint.x_max_deg,
+                            item.footprint.y_min_deg,
+                            item.footprint.y_max_deg,
+                        )
+                        for item in fixture.products
+                    }
+                )
+                for fixture in (original, *stage1, stage2_fixture)
+            },
+        },
+        "positive": {
+            "original_measured_member_count": len(original_member_indexes),
+            "original_nonmember_diagnostic_measurement_count": len(ot)
+            - len(original_member_indexes),
+            "stage1_candidate_dates": [fixture.date for fixture in stage1],
+            "stage1_qualifying_dates": [fixture.date for fixture in qualifying],
+            "first_qualifying_date": selected_date,
+            "all_night_link_counts": allnight_links,
+            "stage1_selected_k_count": len(selected_links),
+            "stage1_k_state": k_state,
+            "stage1_null_mode": mode.mode.value,
+            "translated_control_count": mode.translated_feasible_count,
+            "valid_time_permutation_trials": len(valid_nulls),
+            "completed_time_permutation_trials": len(null_trials),
+            "time_permutation_null_hypotheses": sum(row["hypotheses"] for row in null_trials),
+            "comparable_null_links": stage1_comparable_links,
+            "null_first_qualifying_dates": [
+                row["selected_first_qualifying_date"] for row in null_trials
+            ],
+            "stage2_date": stage2_date,
+            "stage2_offset_hours": stage2_offset_hours,
+            "stage2_opposite_time_side": (
+                (stage1_mid < origin_time) != (stage2_selected < origin_time)
+            ),
+            "stage2_prediction_sealed_before_products": True,
+            "stage2_prediction_sha256": sealed_prediction_digest,
+            "stage2_prediction_fit_uses_measured_original_and_stage1": True,
+            "stage2_prediction_refit_model": "approved heliocentric physical refit (production compiled kernels)",
+            "stage2_prediction_independent_of_perturbed_latent_truth": (
+                stage2_prediction_independent_of_perturbed_truth
+            ),
+            "stage2_predicted_positions": [list(value) for value in stage2_predictions_origin],
+            "stage2_covariance_sigma_arcsec": [slot.sigma_arcsec for slot in stage2_predictions],
+            "stage2_physical_prediction_sha256": physical_prediction.digest,
+            "stage2_search_links": len(stage2_search.links),
+            "stage2_link_complete": stage2_search.complete,
+            "stage2_controls_total": len(stage2_controls),
+            "stage2_controls_valid": stage2_valid_controls,
+            "stage2_controls_censored": stage2_censored,
+            "stage2_control_false_links": stage2_control_false_links,
+            "stage2_diagnostic_common_link_under_tangent_plane_model": bool(
+                len(stage2_search.links) == len(selected_links) == len(original_search.links) == 1
+                and legacy_common_mode_ids
+            ),
+            "stage2_unique_common_link_under_approved_physics": bool(
+                len(stage2_search.links) == len(selected_links) == len(original_search.links) == 1
+                and stage2_common_mode_ids
+                and stage2_physical_link_separated
+            ),
+            "stage2_physical_common_mode_count": len(stage2_common_mode_ids),
+            "stage2_diagnostic_tangent_plane_mode_ids": legacy_common_mode_ids,
+            "stage1_mode_pre_pixel": True,
+            "stage1_target_search_unchanged_by_null_mode": True,
+            "full_stage_ledger_sha256": full_ledger_verification["record_sha256"],
+            "full_stage_ledger_events": len(full_ledger["events"]),
+            "strengthened_eligibility": positivity,
+            "joint_product_selection": {
+                fixture.date: {
+                    "selected_ids": list(fixture.selected_product_ids),
+                    "core_count": fixture.selection_core_count,
+                    "retained_best_eight": len(fixture.ranked_core_ids),
+                    "candidate_pairs_considered": fixture.candidate_pairs_considered,
+                    "expanded_sets": fixture.expanded_set_count,
+                    "supported_shutters": len(fixture.support_areas_deg2),
+                    "supported_area_sum_deg2": sum(fixture.support_areas_deg2.values()),
+                    "fields": sorted({item.field_id for item in fixture.products}),
+                    "quadrants": sorted({item.quadrant for item in fixture.products}),
+                }
+                for fixture in (original, *stage1, stage2_fixture)
+            },
+            "gaia_calibration": {
+                "product_calibrations": len(all_fits),
+                "all_passed": all(fit.passed for fit in all_fits),
+                "fit_counts": sorted({fit.fit_count for fit in all_fits}),
+                "holdout_counts": sorted({fit.holdout_count for fit in all_fits}),
+                "all_full_rank": all(fit.full_rank for fit in all_fits),
+                "all_fit_hulls_contain_evaluation": all(fit.fit_hull_contains for fit in all_fits),
+                "all_holdout_hulls_contain_evaluation": all(
+                    fit.holdout_hull_contains for fit in all_fits
+                ),
+                "minimum_fit_count_by_quadrant": min(
+                    min(fit.fit_by_quadrant.values()) for fit in all_fits
+                ),
+                "minimum_holdout_count_by_quadrant": min(
+                    min(fit.holdout_by_quadrant.values()) for fit in all_fits
+                ),
+                "max_holdout_rms_arcsec": max(
+                    float(fit.holdout_radial_rms_arcsec or 0) for fit in all_fits
+                ),
+                "max_holdout_median_arcsec": max(
+                    float(fit.holdout_median_radial_arcsec or 0) for fit in all_fits
+                ),
+                "covariance_propagation_examples": len(all_products),
+                "propagated_reference_rows": sum(
+                    len(product.reference_rows) for product in all_products
+                ),
+                "second_night_local_reference_set": second_night_local_reference,
+            },
+            "pixel_path": {
+                "static_source_raw_snr": original_search.static_raw_snr,
+                "static_source_difference_snr": original_search.static_difference_snr,
+                "static_source_rejected": abs(original_search.static_difference_snr) < 5.0,
+                "leave_one_out_minimum_support_frames": 4,
+                "stage1_mover_member_support": len(
+                    stage1_searches[selected_date].links[0]["member_frames"]
+                )
+                if selected_links
+                else 0,
+                "mask_hole_censored_exposures": list(hole_search.censored_exposures),
+            },
+        },
+        "negative_variants": {
+            "translated_control_mode": "implemented_by_geometry_selector_on_narrow_corridor",
+            "translated_control_end_to_end": {
+                "mode": translated_mode.mode.value,
+                "feasible_count": translated_mode.translated_feasible_count,
+                "trials_executed": len(translated_trials),
+                "valid_completions": sum(row["complete"] for row in translated_trials),
+                "comparable_links": sum(row["links"] > 0 for row in translated_trials),
+                "nights_replayed_per_trial": sorted(translated_trials[0]["all_night_links"])
+                if translated_trials
+                else [],
+                "total_linkage_hypotheses": sum(row["hypotheses"] for row in translated_trials),
+                "first_qualifying_date_selection_replayed": all(
+                    row["selected_first_qualifying_date"] is None
+                    or row["selected_first_qualifying_date"] in row["all_night_links"]
+                    for row in translated_trials
+                ),
+                "target_link_retained": bool(selected_links),
+                "passes": translated_mode.mode is NullMode.TRANSLATED
+                and sum(row["complete"] for row in translated_trials) >= 10
+                and sum(row["links"] > 0 for row in translated_trials) == 0,
+                "control_mask_hole_censored": bool(
+                    control_mask_hole is not None and control_mask_hole.censored_exposures
+                ),
+            },
+            "permutation_fallback": mode.mode is NullMode.TIME_PERMUTATION
+            and len(valid_nulls) >= 10,
+            "fewer_than_ten_both_modes": {
+                "mode": stop_mode.mode.value,
+                "translated_count": stop_mode.translated_feasible_count,
+                "permutation_count": stop_mode.valid_permutation_count,
+                "strengthened_withheld": stop_mode.mode is NullMode.STOP,
+            },
+            "no_common_support_fails_before_acquisition": no_support,
+            "static_contaminant": {
+                "link_count": len(artifact_search.links),
+                "rejected": len(artifact_search.links) == 0,
+                "passes": artifact_search.complete and len(artifact_search.links) == 0,
+            },
+            "k_overflow": {
+                "synthetic_search_hypotheses": len(k_hypotheses),
+                "selected_links": k_fixture_links,
+                "status": k_overflow_state,
+                "selected_first_qualifying_date": k_all_night["selected_date"],
+                "all_night_qualifying_dates": k_all_night["qualifying_dates"],
+                "stage2_opened": False,
+                "passes": k_fixture_links > 2 and k_overflow_state == "ambiguous_overflow",
+            },
+            "reference_starvation": {
+                "passed": starved.passed,
+                "failure": starved.failure,
+                "stopped": not starved.passed,
+                "passes": not starved.passed and starved.failure == "reference_starvation",
+            },
+            "heldback_decoy": {
+                "status": "rejected_without_common_link",
+                "link_count": len(heldback_decoy_search.links),
+                "passes": len(heldback_decoy_search.links) == 0,
+            },
+            "maxima_overflow": {
+                "complete": clutter_search.complete,
+                "overflow_exposures": list(clutter_search.overflow_exposures),
+                "maxima_per_exposure": list(clutter_search.maxima_per_exposure),
+                "passes": not clutter_search.complete and bool(clutter_search.overflow_exposures),
+            },
+            "premature_heldback_access": {"denied": premature_denied},
+            "mask_hole": {
+                "censored_exposure_count": len(hole_search.censored_exposures),
+                "no_product_replacement": True,
+            },
+        },
+        "resource": {
+            "candidate_network_requests": 0,
+            "maximum_image_stack_bytes": max(
+                fixture.night.images.nbytes + fixture.night.masks.nbytes
+                for fixture in (original, *stage1, stage2_fixture)
+            ),
+            "candidate_process_tree_rss_bytes": None,
+            "resource_cap_enforced_by_outer_package0_runner": True,
+        },
+        "full_approved_gate_demonstrated": bool(positivity),
+        "review_disposition": "PASS_PACKAGE_0_FEASIBILITY"
+        if positivity
+        else "HOLD_PACKAGE_0_FEASIBILITY",
+    }
+
+
+def _run_legacy_tangent_plane_diagnostic_fixture() -> dict[str, Any]:
+    """Regression guard: the previously accepted pixel/geometry/null/chronology gates, run on the
+    retired tangent-plane mover. Diagnostic only; it never counts toward physical evidence."""
 
     origin = (359.9999, 5.0)
     origin_time = datetime(2020, 1, 10, 12, tzinfo=UTC)
     local = tuple(7.5 + 15.0 * index for index in range(6))
     absolute_orig = tuple(value - 37.5 for value in local)
-    latent_orig = tuple(_trajectory(value) for value in absolute_orig)
+    latent_orig = tuple(_legacy_tangent_plane_trajectory(value) for value in absolute_orig)
     original_handoff = _simulate_phase05_measurements(
         absolute_orig, latent_orig, seed=6005, sigma_arcsec=0.25
     )
@@ -1261,7 +2646,7 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
     stage1_abs_times: dict[str, tuple[float, ...]] = {}
     for day_offset, date in stage_dates:
         times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
-        latent_positions = tuple(_trajectory(value) for value in times_abs)
+        latent_positions = tuple(_legacy_tangent_plane_trajectory(value) for value in times_abs)
         nominal_positions = tuple(
             (
                 float(original_fit[0][0] + original_fit[0][1] * t),
@@ -1542,7 +2927,7 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
         }
     )
     # Only after this seal are held-back products, reference rows and pixels built.
-    stage2_positions = tuple(_trajectory(value) for value in stage2_abs_times)
+    stage2_positions = tuple(_legacy_tangent_plane_trajectory(value) for value in stage2_abs_times)
     stage2_generated = _make_night_products(
         date=stage2_date,
         day_offset=stage2_day,
@@ -1714,7 +3099,9 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
     # Negative: disjoint mosaic cannot pass common support before any acquisition.
     no_support = _realistic_common_support_failure(origin)
     # Negative: no real mover, only a one-exposure artifact, cannot form a link.
-    artifact_positions = tuple(_trajectory(value) for value in (1440 + v - 37.5 for v in local))
+    artifact_positions = tuple(
+        _legacy_tangent_plane_trajectory(value) for value in (1440 + v - 37.5 for v in local)
+    )
     artifact_measurements = _simulate_phase05_measurements(
         tuple(1440 + v - 37.5 for v in local), artifact_positions, seed=6006
     )
@@ -1745,7 +3132,7 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
     )
     # Exercise K overflow through the same pixel and linkage path, with three
     # coherent injected tracks and three predeclared hypotheses.
-    k_positions = tuple(_trajectory(-1440 + value - 37.5) for value in local)
+    k_positions = tuple(_legacy_tangent_plane_trajectory(-1440 + value - 37.5) for value in local)
     k_generated = _make_night_products(
         date="2020-01-09",
         day_offset=-1,
@@ -1753,7 +3140,10 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
         origin_ra_dec=origin,
         nominal_center_arcsec=tuple(
             np.mean(
-                np.asarray(tuple(_trajectory(-1440 + value - 37.5) for value in local)), axis=0
+                np.asarray(
+                    tuple(_legacy_tangent_plane_trajectory(-1440 + value - 37.5) for value in local)
+                ),
+                axis=0,
             ).tolist()
         ),
         latent_positions_arcsec=k_positions,
@@ -1780,7 +3170,9 @@ def run_full_sequential_feasibility() -> dict[str, Any]:
     )
     k_overflow_state = k_all_night["status"]
     # A mask hole is recorded as censored without product replacement.
-    hole_positions = tuple(_trajectory(value) for value in (1440 + v - 37.5 for v in local))
+    hole_positions = tuple(
+        _legacy_tangent_plane_trajectory(value) for value in (1440 + v - 37.5 for v in local)
+    )
     hole_generated = _make_night_products(
         date="2020-01-11",
         day_offset=1,
