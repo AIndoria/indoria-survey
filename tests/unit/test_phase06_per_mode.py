@@ -462,7 +462,19 @@ def test_per_mode_propagation_matches_finite_differences_and_union_frame(origina
         ensemble.constants,
     )
     one = original_family_slot_union(single, epochs, assets, _chart)
-    for slot in range(len(epochs)):
-        assert np.allclose(
-            one["slots"][slot]["center_arcsec"], prediction.centers_arcsec[0, slot], atol=1e-6
-        )
+    # A one-cell subset has no two-axis grid neighborhood and cannot certify interpolation or
+    # boundary uncertainty. It must fail closed instead of presenting the mode centre as a
+    # complete search union.
+    assert one["status"] == "insufficient"
+    assert not one["within_two_degree_corridor"]
+    assert all(slot["status"] == "insufficient" for slot in one["slots"])
+    # The per-mode propagation itself remains in the same tangent chart.
+    from indoria.phase06.physical_ensemble import _central_directions
+
+    centers = np.asarray(
+        [
+            _chart(float(ra), float(dec))
+            for ra, dec in _central_directions(ordered[0].state, epochs, assets)
+        ]
+    )
+    assert np.allclose(centers, prediction.centers_arcsec[0], atol=1e-6)

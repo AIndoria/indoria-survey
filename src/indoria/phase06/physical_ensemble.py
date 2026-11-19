@@ -24,7 +24,6 @@ from typing import Any
 
 import numpy as np
 from astropy.time import Time
-from scipy.spatial import cKDTree
 
 from indoria.phase06.batched_fit import (
     _chart_seed_parameters,
@@ -32,6 +31,7 @@ from indoria.phase06.batched_fit import (
     fit_stage1_batch,
 )
 from indoria.phase06.contracts import canonical_sha256
+from indoria.phase06.envelope import grid_discreteness_margin
 from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.physical import (
     ARCSEC_RAD,
@@ -136,6 +136,13 @@ class ResolutionScreen:
     cpu_seconds: float
     numerical_floor_converged_cells: int
     covariance_sha256: str = ""
+    # Row-major compact cell diagnostics for exact adjacent-boundary accounting. These avoid
+    # retaining per-cell state/Jacobian objects while preserving resolved exclusions.
+    diagnostic_statuses: tuple[str, ...] = ()
+    diagnostic_failures: tuple[str | None, ...] = ()
+    diagnostic_chi2: np.ndarray | None = None
+    diagnostic_ranks: np.ndarray | None = None
+    retained_mask: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -218,6 +225,10 @@ def screen_original(
         digest = hashlib.sha256()
         admissible: list[tuple[float, int, int, FitRecord]] = []
         supported: list[tuple[int, int, FitRecord]] = []
+        cell_statuses: list[str] = []
+        cell_failures: list[str | None] = []
+        cell_chi2: list[float] = []
+        cell_ranks: list[int] = []
         floor_cells = 0
         for range_index, range_au in enumerate(ranges):
             work = fit_initial_range_row(
@@ -231,6 +242,10 @@ def screen_original(
                 numerical_floor_objective_margin=constants["m_chi_initial"],
             )
             for rate_index, record in enumerate(work.records):
+                cell_statuses.append(str(record.status))
+                cell_failures.append(record.failure)
+                cell_chi2.append(math.nan if record.chi2 is None else float(record.chi2))
+                cell_ranks.append(int(record.rank))
                 key = f"{record.status}:{record.failure}"
                 counts[key] = counts.get(key, 0) + 1
                 floor_cells += int(record.convergence == "converged_numerical_floor")
@@ -272,6 +287,14 @@ def screen_original(
             for range_index, rate_index, record in supported
             if record.chi2 - chi2_min <= ORIGINAL_CHI2_WINDOW
         )
+        retained_mask = np.zeros((n, n), dtype=bool)
+        for cell in retained:
+            retained_mask[cell.range_index, cell.rate_index] = True
+        diagnostic_chi2 = np.asarray(cell_chi2, dtype=np.float64).reshape((n, n))
+        diagnostic_ranks = np.asarray(cell_ranks, dtype=np.int16).reshape((n, n))
+        retained_mask.setflags(write=False)
+        diagnostic_chi2.setflags(write=False)
+        diagnostic_ranks.setflags(write=False)
         screens[n] = ResolutionScreen(
             n,
             n * n,
@@ -283,6 +306,11 @@ def screen_original(
             time.process_time() - start,
             floor_cells,
             covariance_digest(retained),
+            tuple(cell_statuses),
+            tuple(cell_failures),
+            diagnostic_chi2,
+            diagnostic_ranks,
+            retained_mask,
         )
     return OriginalEnsemble(attributable, batch_sha256(batch), screens, constants)
 
@@ -309,48 +337,329 @@ def original_family_slot_union(
     epochs_tai: tuple[Time, ...],
     assets: DynamicsAssets,
     offsets_to_tangent,
+    *,
+    prediction=None,
 ) -> dict[str, Any]:
-    """Outward union of the retained fine-resolution original family at each slot epoch.
+    """Certified outward union of every retained mode's 3-sigma region at each slot.
 
-    ``offsets_to_tangent(ra_rad, dec_rad) -> (east_arcsec, north_arcsec)`` is the fixture's
-    tangent-plane chart. The union is the bounding disc of every retained cell's central
-    prediction, grown by the largest neighbouring-cell spacing (grid discreteness) and the
-    measurement floor; it is never squeezed or recentred toward any later measurement.
+    ``initial_modes.propagate_initial_modes`` supplies each retained mode's own propagated
+    centre, conditional covariance, and validated nonlinear outward augmentation. The union
+    encloses a disk of radius 3*sqrt(lambda_max) around every mode, so it contains the complete
+    per-mode ellipse (with a conservative chart-distortion factor). Grid interpolation and
+    retained-family boundary terms are calculated from adjacent grid cells and recorded
+    separately. This is search geometry only; it never changes the per-mode scientific gates.
     """
     cells = ensemble.fine.retained
     if not cells:
         raise RuntimeError("no retained original physical family")
-    tracks = np.zeros((len(cells), len(epochs_tai), 2))
-    for index, cell in enumerate(cells):
-        directions = _central_directions(cell.state, epochs_tai, assets)
-        for slot, (ra, dec) in enumerate(directions):
-            tracks[index, slot] = offsets_to_tangent(float(ra), float(dec))
-    slots = []
-    for slot in range(len(epochs_tai)):
-        points = tracks[:, slot, :]
-        lower, upper = points.min(axis=0), points.max(axis=0)
-        center = (lower + upper) / 2.0
-        distance = np.linalg.norm(points - center[None, :], axis=1)
-        spacing = 0.0
-        if len(points) > 1:
-            neighbours, _ = cKDTree(points).query(points, k=2)
-            spacing = float(np.max(neighbours[:, 1]))
-        radius = float(distance.max() + 2.0 * spacing + 3.0 * 0.25)
-        slots.append(
-            {
-                "center_arcsec": [float(center[0]), float(center[1])],
-                "radius_arcsec": radius,
-                "grid_discreteness_margin_arcsec": 2.0 * spacing,
-                "member_cells": len(cells),
-            }
+    # ``initial_modes`` imports the retained-cell record from this module, so keep this import
+    # local to avoid a module initialization cycle.
+    from indoria.phase06.initial_modes import propagate_initial_modes
+
+    if prediction is None:
+        prediction = propagate_initial_modes(
+            cells, ensemble.attributable, epochs_tai, assets, offsets_to_tangent
         )
-    return {
+    elif tuple(prediction.epochs_tai) != tuple(epochs_tai):
+        raise ValueError("original_family_prediction_epoch_mismatch")
+    return _original_family_slot_union_from_prediction(ensemble, prediction)
+
+
+def _original_family_slot_union_from_prediction(
+    ensemble: OriginalEnsemble, prediction
+) -> dict[str, Any]:
+    """Pure union/certificate builder, split out for adversarial geometry regressions."""
+    cells = tuple(sorted(ensemble.fine.retained, key=lambda c: (c.range_index, c.rate_index)))
+    if not cells or prediction.mode_ids != tuple(cell.mode_id for cell in cells):
+        return {
+            "status": "insufficient",
+            "reason": "retained_mode_identity_mismatch_or_empty",
+            "slots": [],
+            "max_diameter_arcsec": None,
+            "within_two_degree_corridor": False,
+        }
+    n = ensemble.fine.resolution
+    cell_by_index = {(cell.range_index, cell.rate_index): i for i, cell in enumerate(cells)}
+    slots: list[dict[str, Any]] = []
+    for slot_index in range(len(prediction.epochs_tai)):
+        available = np.asarray(prediction.available[:, slot_index], dtype=bool)
+        points = np.asarray(prediction.centers_arcsec[:, slot_index], dtype=np.float64)
+        covariances = np.asarray(prediction.covariance_arcsec2[:, slot_index], dtype=np.float64)
+        linear_covariances = np.asarray(
+            prediction.linear_covariance_arcsec2[:, slot_index], dtype=np.float64
+        )
+        outward_scales = np.asarray(prediction.outward_scale[:, slot_index], dtype=np.float64)
+        reasons: list[str] = []
+        if not available.all():
+            reasons.append("retained_mode_prediction_unavailable")
+        if (
+            points.shape != (len(cells), 2)
+            or not np.isfinite(points).all()
+            or covariances.shape != (len(cells), 2, 2)
+            or not np.isfinite(covariances).all()
+            or not np.isfinite(linear_covariances).all()
+            or not np.isfinite(outward_scales).all()
+            or np.any(outward_scales < 1.0)
+        ):
+            reasons.append("per_mode_covariance_or_centre_uncertifiable")
+        elif not np.allclose(
+            covariances,
+            linear_covariances * outward_scales[:, None, None] ** 2,
+            rtol=1e-12,
+            atol=1e-12,
+        ):
+            reasons.append("nonlinear_covariance_augmentation_mismatch")
+
+        eigenvalues = np.full((len(cells), 2), np.nan)
+        semimajor = np.full(len(cells), np.nan)
+        if not reasons:
+            for mode_index, covariance in enumerate(covariances):
+                symmetric = (covariance + covariance.T) / 2.0
+                eigenvalues[mode_index] = np.linalg.eigvalsh(symmetric)
+                if eigenvalues[mode_index, 0] <= 0.0:
+                    reasons.append("per_mode_covariance_not_positive_definite")
+                    break
+                semimajor[mode_index] = 3.0 * math.sqrt(float(eigenvalues[mode_index, 1]))
+
+        # Use the approved grid primitive independently on each parameter axis. Only direct
+        # adjacent retained fine-grid cells contribute interpolation differences.
+        axis_differences: dict[str, list[tuple[tuple[int, int], int, float]]] = {
+            "range": [],
+            "rate": [],
+        }
+        for cell in cells:
+            here = (cell.range_index, cell.rate_index)
+            here_index = cell_by_index[here]
+            for axis, neighbor in (
+                ("range", (cell.range_index + 1, cell.rate_index)),
+                ("rate", (cell.range_index, cell.rate_index + 1)),
+            ):
+                there_index = cell_by_index.get(neighbor)
+                if there_index is not None:
+                    difference = float(np.linalg.norm(points[there_index] - points[here_index]))
+                    line = cell.rate_index if axis == "range" else cell.range_index
+                    axis_differences[axis].append((here, line, difference))
+
+        grid_margins: dict[str, float] = {}
+        boundary_margins: dict[str, float] = {"range": 0.0, "rate": 0.0}
+        physical_boundary_mode_ids: set[str] = set()
+        physical_boundary_faces: dict[str, set[str]] = {"range": set(), "rate": set()}
+        for axis, step in (("range", (1, 0)), ("rate", (0, 1))):
+            differences = axis_differences[axis]
+            if not differences:
+                reasons.append(f"grid_{axis}_neighbors_uncertifiable")
+                continue
+            lines: dict[int, list[tuple[int, float]]] = {}
+            for index, line, value in differences:
+                coordinate = index[0] if axis == "range" else index[1]
+                lines.setdefault(line, []).append((coordinate, value))
+            line_margins = []
+            for values in lines.values():
+                ordered = [value for _, value in sorted(values)]
+                margin = grid_discreteness_margin(np.asarray(ordered) * ARCSEC_RAD)
+                if margin.boundary_uncertainty_unresolved or not math.isfinite(margin.margin_rad):
+                    reasons.extend(margin.reasons or (f"grid_{axis}_margin_uncertifiable",))
+                else:
+                    line_margins.append(margin.margin_rad / ARCSEC_RAD)
+            if not line_margins:
+                reasons.append(f"grid_{axis}_margin_uncertifiable")
+                continue
+            grid_margins[axis] = max(line_margins)
+
+            di, dj = step
+            boundary_differences: list[float] = []
+            for cell in cells:
+                index = (cell.range_index, cell.rate_index)
+                coordinate = cell.range_index if axis == "range" else cell.rate_index
+                if coordinate == 0:
+                    physical_boundary_mode_ids.add(cell.mode_id)
+                    physical_boundary_faces[axis].add("low")
+                    neighbor = (index[0] + di, index[1] + dj)
+                    if neighbor in cell_by_index:
+                        boundary_differences.append(
+                            float(
+                                np.linalg.norm(
+                                    points[cell_by_index[neighbor]] - points[cell_by_index[index]]
+                                )
+                            )
+                        )
+                    else:
+                        reasons.append(f"grid_{axis}_physical_low_boundary_unresolved")
+                    continue
+                if coordinate == n - 1:
+                    physical_boundary_mode_ids.add(cell.mode_id)
+                    physical_boundary_faces[axis].add("high")
+                    neighbor = (index[0] - di, index[1] - dj)
+                    if neighbor in cell_by_index:
+                        boundary_differences.append(
+                            float(
+                                np.linalg.norm(
+                                    points[cell_by_index[neighbor]] - points[cell_by_index[index]]
+                                )
+                            )
+                        )
+                    else:
+                        reasons.append(f"grid_{axis}_physical_high_boundary_unresolved")
+                    continue
+                minus = (index[0] - di, index[1] - dj)
+                plus = (index[0] + di, index[1] + dj)
+                has_minus, has_plus = minus in cell_by_index, plus in cell_by_index
+                if has_minus != has_plus:
+                    neighbor = minus if has_minus else plus
+                    delta = float(
+                        np.linalg.norm(
+                            points[cell_by_index[neighbor]] - points[cell_by_index[index]]
+                        )
+                    )
+                    boundary_differences.append(delta)
+                elif not has_minus and not has_plus:
+                    reasons.append(f"grid_{axis}_boundary_has_no_resolved_neighbor")
+            if boundary_differences:
+                # A full one-sided adjacent-cell displacement is added at the retained-family
+                # edge. This is independent of the covariance ellipse and interior grid term.
+                boundary_margins[axis] = max(boundary_differences)
+
+        grid_margin_arcsec = sum(grid_margins.values())
+        boundary_margin_arcsec = sum(boundary_margins.values())
+        measurement_padding_arcsec = 3.0 * 0.25
+        center = None
+        radius = None
+        minimum_diameter_lower_bound = None
+        certificates: list[dict[str, Any]] = []
+        known_cap_exceeded = False
+        if not reasons:
+            lower, upper = points.min(axis=0), points.max(axis=0)
+            center_array = (lower + upper) / 2.0
+            center = [float(center_array[0]), float(center_array[1])]
+            uninflated_reaches = np.linalg.norm(points - center_array[None, :], axis=1) + semimajor
+            minimum_radius = (
+                float(uninflated_reaches.max())
+                + grid_margin_arcsec
+                + boundary_margin_arcsec
+                + measurement_padding_arcsec
+            )
+            minimum_diameter_lower_bound = 2.0 * minimum_radius
+            if minimum_diameter_lower_bound > CORRIDOR_LIMIT_ARCSEC:
+                known_cap_exceeded = True
+                reasons.append("minimum_outward_union_diameter_exceeds_two_degree_corridor")
+            # The propagated covariance is in each mode's local east/north basis. The fixture
+            # chart uses spherical offsets; over a ≤2 degree certified chart footprint its
+            # coordinate distortion is bounded by sec(latitude extent). Apply the factor to the
+            # covariance radii only; grid and boundary terms already live in the chart.
+            north_extent = (
+                float(np.max(np.abs(points[:, 1])))
+                + float(np.max(semimajor))
+                + grid_margin_arcsec
+                + boundary_margin_arcsec
+                + measurement_padding_arcsec
+            ) * ARCSEC_RAD
+            if not known_cap_exceeded and north_extent >= math.radians(2.0):
+                reasons.append("tangent_chart_extent_exceeds_certified_two_degree_domain")
+            elif not known_cap_exceeded:
+                chart_factor = 1.0 / math.cos(north_extent)
+                reaches = (
+                    np.linalg.norm(points - center_array[None, :], axis=1)
+                    + semimajor * chart_factor
+                )
+                base_radius = float(reaches.max())
+                radius = (
+                    base_radius
+                    + grid_margin_arcsec
+                    + boundary_margin_arcsec
+                    + measurement_padding_arcsec
+                )
+                signed_margins = radius - reaches
+                binding_index = int(np.argmin(signed_margins))
+                for mode_index, cell in enumerate(cells):
+                    certificates.append(
+                        {
+                            "mode_id": prediction.mode_ids[mode_index],
+                            "center_arcsec": [float(v) for v in points[mode_index]],
+                            "linear_covariance_arcsec2": linear_covariances[mode_index].tolist(),
+                            "outward_covariance_arcsec2": covariances[mode_index].tolist(),
+                            "nonlinear_outward_scale": float(outward_scales[mode_index]),
+                            "three_sigma_semimajor_arcsec": float(semimajor[mode_index]),
+                            "chart_expansion_arcsec": float(
+                                reaches[mode_index]
+                                - np.linalg.norm(points[mode_index] - center_array)
+                                - semimajor[mode_index]
+                            ),
+                            "signed_containment_margin_arcsec": float(signed_margins[mode_index]),
+                            "fine_grid_index": [cell.range_index, cell.rate_index],
+                        }
+                    )
+        slot_status = (
+            "unavailable"
+            if known_cap_exceeded
+            else ("certified" if not reasons else "insufficient")
+        )
+        slot = {
+            "slot_index": slot_index,
+            "status": slot_status,
+            "reasons": sorted(set(reasons)),
+            "center_arcsec": center,
+            "radius_arcsec": radius,
+            "minimum_diameter_lower_bound_arcsec": minimum_diameter_lower_bound,
+            "member_cells": len(cells),
+            "per_mode_certificates": certificates,
+            "per_mode_certificate_sha256": canonical_sha256(certificates) if certificates else None,
+            "grid_discreteness_components_arcsec": grid_margins,
+            "grid_discreteness_margin_arcsec": grid_margin_arcsec if grid_margins else None,
+            "boundary_uncertainty_components_arcsec": boundary_margins,
+            "boundary_uncertainty_margin_arcsec": boundary_margin_arcsec,
+            "measurement_padding_arcsec": measurement_padding_arcsec,
+            "chart_distortion_factor": (
+                None
+                if center is None or known_cap_exceeded
+                else float(1.0 / math.cos(north_extent))
+            ),
+            "containment_min_margin_arcsec": (
+                None
+                if not certificates
+                else min(c["signed_containment_margin_arcsec"] for c in certificates)
+            ),
+            "containment_binding_mode_id": (
+                None if not certificates else certificates[binding_index]["mode_id"]
+            ),
+            "physical_grid_boundary_cells": len(physical_boundary_mode_ids),
+            "physical_grid_boundary_mode_ids": sorted(physical_boundary_mode_ids),
+            "physical_grid_boundary_faces": {
+                axis: sorted(faces) for axis, faces in physical_boundary_faces.items()
+            },
+        }
+        slots.append(slot)
+
+    certified = bool(slots) and all(slot["status"] == "certified" for slot in slots)
+    unavailable = any(slot["status"] == "unavailable" for slot in slots)
+    max_diameter = (
+        None if not certified else 2.0 * max(float(slot["radius_arcsec"]) for slot in slots)
+    )
+    within = bool(certified and max_diameter is not None and max_diameter <= CORRIDOR_LIMIT_ARCSEC)
+    if certified and not within:
+        for slot in slots:
+            slot["status"] = "unavailable"
+            slot["reasons"] = ["original_family_union_exceeds_two_degree_corridor"]
+    result = {
+        "status": "certified"
+        if within
+        else ("unavailable" if certified or unavailable else "insufficient"),
         "slots": slots,
-        "max_diameter_arcsec": 2.0 * max(slot["radius_arcsec"] for slot in slots),
-        "within_two_degree_corridor": 2.0 * max(slot["radius_arcsec"] for slot in slots)
-        <= CORRIDOR_LIMIT_ARCSEC,
-        "digest": canonical_sha256(slots),
+        "max_diameter_arcsec": max_diameter,
+        "within_two_degree_corridor": within,
+        "diagnostics": {
+            "retained_modes": len(cells),
+            "initial_mode_prediction_digest": prediction.digest,
+            "mode_ids_sha256": canonical_sha256(list(prediction.mode_ids)),
+            "grid_resolution": n,
+            "grid_margin_rule": "approved_envelope.grid_discreteness_margin_per_axis",
+            "boundary_rule": "one_sided_full_adjacent_displacement; physical-domain-edge-mode-is-unavailable",
+            "covariance_rule": "outward_three_sigma_semimajor_disk_per_mode",
+            "measurement_padding_arcsec": 0.75,
+            "corridor_limit_arcsec": CORRIDOR_LIMIT_ARCSEC,
+        },
     }
+    result["digest"] = canonical_sha256(result)
+    return result
 
 
 @dataclass(frozen=True)

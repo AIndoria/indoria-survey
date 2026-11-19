@@ -239,6 +239,57 @@ def _make_detector_wcs(center_ra_dec: tuple[float, float]) -> WCS:
     return wcs
 
 
+def _fixture_footprint_alternatives(
+    date: str,
+    origin_ra_dec: tuple[float, float],
+    nominal_center_arcsec: tuple[float, float],
+    *,
+    local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
+) -> tuple[FootprintAlternative, ...]:
+    """Sealed 24-product synthetic ZTF metadata roster shared by fixture/study paths."""
+    if len(local_times) != 6 or not all(math.isfinite(value) for value in local_times):
+        raise ValueError("fixture footprint roster requires six finite shutter midpoints")
+    alternatives: list[FootprintAlternative] = []
+    quad_offsets = ((-0.06, 0.0), (0.06, 0.0), (0.0, -0.06), (0.0, 0.06))
+    for shutter, local_time in enumerate(local_times):
+        for q in range(1, 5):
+            mapped_dx, mapped_dy = quad_offsets[(q - 1 + shutter) % 4]
+            drift_x = ((shutter % 3) - 1) * 0.002
+            drift_y = (((shutter + 1) % 3) - 1) * 0.002
+            center_east = nominal_center_arcsec[0] + (mapped_dx + drift_x) * 3600.0
+            center_north = nominal_center_arcsec[1] + (mapped_dy + drift_y) * 3600.0
+            ra, dec = _world_at_offset(origin_ra_dec, center_east, center_north)
+            wcs = _make_detector_wcs((ra, dec))
+            footprint_local = _wcs_footprint(wcs, DETECTOR_SHAPE_YX)
+            corners = (
+                (footprint_local.x_min_deg, footprint_local.y_min_deg),
+                (footprint_local.x_min_deg, footprint_local.y_max_deg),
+                (footprint_local.x_max_deg, footprint_local.y_min_deg),
+                (footprint_local.x_max_deg, footprint_local.y_max_deg),
+            )
+            rel_corners = []
+            for ex, ny in corners:
+                corner_world = _world_at_offset((ra, dec), ex * 3600.0, ny * 3600.0)
+                rel_corners.append(_offset_from_origin(origin_ra_dec, *corner_world))
+            rect = Rect(
+                min(point[0] for point in rel_corners) / 3600.0 - nominal_center_arcsec[0] / 3600.0,
+                max(point[0] for point in rel_corners) / 3600.0 - nominal_center_arcsec[0] / 3600.0,
+                min(point[1] for point in rel_corners) / 3600.0 - nominal_center_arcsec[1] / 3600.0,
+                max(point[1] for point in rel_corners) / 3600.0 - nominal_center_arcsec[1] / 3600.0,
+            )
+            alternatives.append(
+                FootprintAlternative(
+                    shutter_id=f"{date}-s{shutter}",
+                    product_id=f"{date}-f{200 + ((shutter + q) % 5)}-q{q}-s{shutter}",
+                    utc_midpoint_minutes=local_time,
+                    field_id=200 + ((shutter + q) % 5),
+                    quadrant=q,
+                    footprint=rect,
+                )
+            )
+    return tuple(alternatives)
+
+
 def _slice_wcs(
     detector_wcs: WCS, target_ra_dec: tuple[float, float]
 ) -> tuple[WCS, tuple[float, float]]:
@@ -315,6 +366,67 @@ def _propagated_reference(
     )
     covariance = propagate_reference_covariance(covariance_5, dt_years)
     return source_id, obs_ra, obs_dec, random_index, covariance
+
+
+def _reference_rows_for_product(
+    *,
+    origin_ra_dec: tuple[float, float],
+    calibration_center_arcsec: tuple[float, float],
+    product_id: str,
+    midpoint_utc: datetime,
+    crop_wcs: WCS,
+    seed: int,
+) -> tuple[tuple[dict[str, Any], tuple[float, float]], ...]:
+    """Build the fixture's deterministic propagated reference rows without image pixels."""
+    result = []
+    for source_id, ra, dec, random_index in _reference_grid(
+        origin_ra_dec, calibration_center_arcsec, product_id
+    ):
+        propagated = _propagated_reference(
+            (source_id, ra, dec, random_index), midpoint_utc, origin_ra_dec
+        )
+        _, ref_ra, ref_dec, _, propagated_covariance = propagated
+        x, y = crop_wcs.world_to_pixel_values(ref_ra, ref_dec)
+        if not (8 <= x < LOCAL_SIZE - 8 and 8 <= y < LOCAL_SIZE - 8):
+            continue
+        quadrant_bin = f"q{(0 if x < LOCAL_SIZE / 2 else 1) + (0 if y < LOCAL_SIZE / 2 else 2)}"
+        rng_xy = np.random.default_rng(seed ^ random_index)
+        measured_x = float(x + rng_xy.normal(0, 0.025))
+        measured_y = float(y + rng_xy.normal(0, 0.025))
+        expected_east, expected_north = _offset_from_origin(origin_ra_dec, ref_ra, ref_dec)
+        covariance_5 = np.diag([0.035**2, 0.035**2, 0.08**2, 0.08**2, 0.1**2])
+        row = {
+            "source_id": source_id,
+            "random_index": random_index,
+            "x": measured_x,
+            "y": measured_y,
+            "east_arcsec": expected_east - calibration_center_arcsec[0],
+            "north_arcsec": expected_north - calibration_center_arcsec[1],
+            "quadrant_bin": quadrant_bin,
+            "propagated_covariance_arcsec2": propagated_covariance
+            + np.eye(2) * (0.025 * DETECTOR_SCALE_ARCSEC) ** 2,
+            "position_proper_motion_parallax_covariance_5x5": covariance_5,
+            "proper_motion_mas_yr": [0.0, 0.0],
+            "parallax_mas": 1.0,
+        }
+        result.append((row, (float(x), float(y))))
+    return tuple(result)
+
+
+def _json_compatible(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(key): _json_compatible(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_compatible(item) for item in value]
+    return value
+
+
+def _canonical_reference_rows(rows: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    return _json_compatible(rows)
 
 
 def propagate_reference_covariance(covariance_5x5: np.ndarray, delta_years: float) -> np.ndarray:
@@ -520,39 +632,17 @@ def _make_product(
     if mask_target:
         x, y = map(int, map(round, target_xy))
         mask[max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] = True
-    refs = []
-    grid = _reference_grid(origin_ra_dec, calibration_center_arcsec, alternative.product_id)
-    for source_id, ra, dec, random_index in grid:
-        propagated = _propagated_reference(
-            (source_id, ra, dec, random_index), midpoint_utc, origin_ra_dec
-        )
-        _, ref_ra, ref_dec, _, propagated_covariance = propagated
-        x, y = crop_wcs.world_to_pixel_values(ref_ra, ref_dec)
-        if not (8 <= x < LOCAL_SIZE - 8 and 8 <= y < LOCAL_SIZE - 8):
-            continue
-        _add_gaussian(image, float(x), float(y), 28.0, sigma=1.1)
-        quadrant_bin = f"q{(0 if x < LOCAL_SIZE / 2 else 1) + (0 if y < LOCAL_SIZE / 2 else 2)}"
-        rng_xy = np.random.default_rng(seed ^ random_index)
-        measured_x = float(x + rng_xy.normal(0, 0.025))
-        measured_y = float(y + rng_xy.normal(0, 0.025))
-        expected_east, expected_north = _offset_from_origin(origin_ra_dec, ref_ra, ref_dec)
-        # Local detector coordinates centered on the propagated calibration field.
-        covariance_5 = np.diag([0.035**2, 0.035**2, 0.08**2, 0.08**2, 0.1**2])
-        rows = {
-            "source_id": source_id,
-            "random_index": random_index,
-            "x": measured_x,
-            "y": measured_y,
-            "east_arcsec": expected_east - calibration_center_arcsec[0],
-            "north_arcsec": expected_north - calibration_center_arcsec[1],
-            "quadrant_bin": quadrant_bin,
-            "propagated_covariance_arcsec2": propagated_covariance
-            + np.eye(2) * (0.025 * DETECTOR_SCALE_ARCSEC) ** 2,
-            "position_proper_motion_parallax_covariance_5x5": covariance_5,
-            "proper_motion_mas_yr": [0.0, 0.0],
-            "parallax_mas": 1.0,
-        }
-        refs.append(rows)
+    reference_records = _reference_rows_for_product(
+        origin_ra_dec=origin_ra_dec,
+        calibration_center_arcsec=calibration_center_arcsec,
+        product_id=alternative.product_id,
+        midpoint_utc=midpoint_utc,
+        crop_wcs=crop_wcs,
+        seed=seed,
+    )
+    for _, (x, y) in reference_records:
+        _add_gaussian(image, x, y, 28.0, sigma=1.1)
+    refs = tuple(row for row, _ in reference_records)
     return (
         SyntheticQuadrantProduct(
             alternative.product_id,
@@ -566,7 +656,7 @@ def _make_product(
             crop_wcs,
             image,
             mask,
-            tuple(refs),
+            refs,
             first_static_xy,
         ),
         target_xy,
@@ -905,59 +995,21 @@ def _make_night_products(
     plant_mover: bool = True,
     static_contaminant: bool = False,
     additional_track_offsets: tuple[tuple[float, float], ...] = (),
+    local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
 ) -> GeneratedNight:
     if len(latent_positions_arcsec) != 6 or len(search_seed_positions_arcsec) != 6:
         raise ValueError("synthetic night requires six latent and six search-visible positions")
+    if len(local_times) != 6 or not all(math.isfinite(value) for value in local_times):
+        raise ValueError("synthetic night requires six finite shutter midpoints")
     date_time = origin_time + timedelta(days=day_offset)
-    local_times = tuple(7.5 + 15.0 * index for index in range(6))
-    alternatives: list[FootprintAlternative] = []
-    # Four distinct real-footprint alternatives per shutter (24 exact pairs).
-    quad_offsets = ((-0.06, 0.0), (0.06, 0.0), (0.0, -0.06), (0.0, 0.06))
-    for shutter, local_time in enumerate(local_times):
-        for q in range(1, 5):
-            # Small per-shutter drift ensures the best mosaic is not six copies
-            # of one fictitious footprint; q/field identities are independent.
-            mapped_dx, mapped_dy = quad_offsets[(q - 1 + shutter) % 4]
-            drift_x = ((shutter % 3) - 1) * 0.002
-            drift_y = (((shutter + 1) % 3) - 1) * 0.002
-            center_east = nominal_center_arcsec[0] + (mapped_dx + drift_x) * 3600.0
-            center_north = nominal_center_arcsec[1] + (mapped_dy + drift_y) * 3600.0
-            ra, dec = _world_at_offset(origin_ra_dec, center_east, center_north)
-            wcs = _make_detector_wcs((ra, dec))
-            footprint_local = _wcs_footprint(wcs, DETECTOR_SHAPE_YX)
-            # Express the footprint in the local tangent plane of the nominal
-            # prediction center, as the frozen metadata selector requires.
-            corners = [
-                (footprint_local.x_min_deg, footprint_local.y_min_deg),
-                (footprint_local.x_min_deg, footprint_local.y_max_deg),
-                (footprint_local.x_max_deg, footprint_local.y_min_deg),
-                (footprint_local.x_max_deg, footprint_local.y_max_deg),
-            ]
-            rel_corners = []
-            for ex, ny in corners:
-                corner_world = _world_at_offset((ra, dec), ex * 3600.0, ny * 3600.0)
-                rel_corners.append(_offset_from_origin(origin_ra_dec, *corner_world))
-            rect = Rect(
-                min(point[0] for point in rel_corners) / 3600.0 - nominal_center_arcsec[0] / 3600.0,
-                max(point[0] for point in rel_corners) / 3600.0 - nominal_center_arcsec[0] / 3600.0,
-                min(point[1] for point in rel_corners) / 3600.0 - nominal_center_arcsec[1] / 3600.0,
-                max(point[1] for point in rel_corners) / 3600.0 - nominal_center_arcsec[1] / 3600.0,
-            )
-            alternatives.append(
-                FootprintAlternative(
-                    shutter_id=f"{date}-s{shutter}",
-                    product_id=f"{date}-f{200 + ((shutter + q) % 5)}-q{q}-s{shutter}",
-                    utc_midpoint_minutes=local_time,
-                    field_id=200 + ((shutter + q) % 5),
-                    quadrant=q,
-                    footprint=rect,
-                )
-            )
+    alternatives = _fixture_footprint_alternatives(
+        date, origin_ra_dec, nominal_center_arcsec, local_times=local_times
+    )
     corridor_by_shutter = {f"{date}-s{i}": Rect(-1.0, 1.0, -1.0, 1.0) for i in range(6)}
     selection = select_joint_product_set(
         tuple(alternatives),
         corridor_by_shutter,
-        reference_midpoint_minutes=45.0,
+        reference_midpoint_minutes=float(np.median(local_times)),
         first_pair_cap=24,
         retained_core_cap=8,
         extra_shutters=2,
@@ -1010,11 +1062,10 @@ def _make_night_products(
     stage_center = tuple(
         np.mean(np.asarray(search_seed_positions_arcsec, dtype=np.float64), axis=0).tolist()
     )
-    times_local = tuple(7.5 + 15.0 * index for index in range(6))
     night = _registered_night(
         date,
         tuple(products),
-        midpoint_offsets_minute=times_local,
+        midpoint_offsets_minute=local_times,
         search_seed_positions_arcsec=search_seed_positions_arcsec,
         origin_ra_dec=origin_ra_dec,
         stage_center_arcsec=stage_center,
@@ -1341,6 +1392,215 @@ def _stage1_ensemble_bundle(
         prediction.available,
         tuple(item.search_support for item in predictions),
     )
+
+
+def geometry_only_stage1_metadata(
+    *,
+    date: str,
+    day_offset: int,
+    origin_time: datetime,
+    origin_ra_dec: tuple[float, float],
+    nominal_center_arcsec: tuple[float, float],
+    search_seed_positions_arcsec: tuple[tuple[float, float], ...],
+    family_union: dict[str, Any],
+    mode_prediction: InitialModePrediction,
+    local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
+) -> dict[str, Any]:
+    """Build fixture-equivalent Stage-I metadata/support inputs without science pixels.
+
+    This uses the same WCS, footprint, product selector, reference propagation/calibration,
+    common-stack WCS, mask resampling, slot prediction and mode-bundle helpers as the pixel-backed
+    fixture. It intentionally creates only zero-valued mask arrays; no target or background image
+    arrays are opened or generated.
+    """
+    if len(search_seed_positions_arcsec) != len(local_times):
+        raise ValueError("geometry-only stage1 prediction slot count mismatch")
+    alternatives = _fixture_footprint_alternatives(
+        date, origin_ra_dec, nominal_center_arcsec, local_times=local_times
+    )
+    corridor_by_shutter = {f"{date}-s{i}": Rect(-1.0, 1.0, -1.0, 1.0) for i in range(6)}
+    selection = select_joint_product_set(
+        alternatives,
+        corridor_by_shutter,
+        reference_midpoint_minutes=float(np.median(local_times)),
+        first_pair_cap=24,
+        retained_core_cap=8,
+        extra_shutters=2,
+    )
+    if selection is None:
+        raise RuntimeError("geometry_only_no_four_frame_common_support")
+    selected = tuple(sorted(selection.products, key=lambda item: item.utc_midpoint_minutes))
+    date_time = origin_time + timedelta(days=day_offset)
+    products = []
+    calibration = []
+    product_rows = []
+    for alternative in selected:
+        shutter = int(alternative.shutter_id.rsplit("s", 1)[1])
+        midpoint_utc = date_time + timedelta(minutes=local_times[shutter])
+        center_ra_dec = _world_at_offset(
+            origin_ra_dec,
+            nominal_center_arcsec[0]
+            + (alternative.footprint.x_min_deg + alternative.footprint.x_max_deg) * 1800.0,
+            nominal_center_arcsec[1]
+            + (alternative.footprint.y_min_deg + alternative.footprint.y_max_deg) * 1800.0,
+        )
+        detector_wcs = _make_detector_wcs(center_ra_dec)
+        footprint = _wcs_footprint(detector_wcs, DETECTOR_SHAPE_YX)
+        crop_anchor = _world_at_offset(origin_ra_dec, *nominal_center_arcsec)
+        crop_wcs, _ = _slice_wcs(detector_wcs, crop_anchor)
+        seed = int(hashlib.sha256(f"{alternative.product_id}:{date}".encode()).hexdigest()[:8], 16)
+        references = _reference_rows_for_product(
+            origin_ra_dec=origin_ra_dec,
+            calibration_center_arcsec=nominal_center_arcsec,
+            product_id=alternative.product_id,
+            midpoint_utc=midpoint_utc,
+            crop_wcs=crop_wcs,
+            seed=seed,
+        )
+        rows = tuple(row for row, _ in references)
+        fit = fit_gaia_affine(
+            rows,
+            evaluation_xy=((-45.0, -45.0), (-45.0, 45.0), (45.0, -45.0), (45.0, 45.0), (0.0, 0.0)),
+        )
+        calibration.append(fit)
+        products.append((alternative, midpoint_utc, detector_wcs, footprint, crop_wcs, rows))
+        product_rows.append(
+            {
+                "product_id": alternative.product_id,
+                "shutter_id": alternative.shutter_id,
+                "field_id": alternative.field_id,
+                "quadrant": alternative.quadrant,
+                "midpoint_utc": midpoint_utc.isoformat(),
+                "detector_wcs": detector_wcs.to_header(relax=True).tostring(),
+                "detector_footprint": footprint.as_json(),
+                "crop_wcs": crop_wcs.to_header(relax=True).tostring(),
+                "reference_source_ids": [row["source_id"] for row in rows],
+                "reference_rows_sha256": canonical_sha256(_canonical_reference_rows(rows)),
+                "calibration": _json_compatible(fit.__dict__),
+            }
+        )
+
+    stage_center = tuple(
+        np.mean(np.asarray(search_seed_positions_arcsec, dtype=np.float64), axis=0).tolist()
+    )
+    center_world = _world_at_offset(origin_ra_dec, *stage_center)
+    common = WCS(naxis=2)
+    common.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    common.wcs.crpix = [(LOCAL_SIZE + 1) / 2, (LOCAL_SIZE + 1) / 2]
+    common.wcs.crval = list(center_world)
+    cosine = math.cos(math.radians(center_world[1]))
+    scale = LOCAL_SCALE_ARCSEC / 3600.0
+    common.wcs.cd = np.array([[-scale / cosine, 0.0], [0.0, scale]])
+    common.wcs.radesys = "ICRS"
+    support = _wcs_footprint(common, (LOCAL_SIZE, LOCAL_SIZE))
+
+    # Match the fixture's nearest-neighbour mask registration and outside-footprint mask rule.
+    yy, xx = np.indices((LOCAL_SIZE, LOCAL_SIZE), dtype=np.float64)
+    ra_grid, dec_grid = common.pixel_to_world_values(xx, yy)
+    registered_masks = []
+    for _, _, _, _, crop_wcs, _ in products:
+        source_x, source_y = crop_wcs.world_to_pixel_values(ra_grid, dec_grid)
+        registered_masks.append(
+            map_coordinates(
+                np.zeros((LOCAL_SIZE, LOCAL_SIZE), dtype=np.uint8),
+                [source_y, source_x],
+                order=0,
+                mode="constant",
+                cval=1,
+                prefilter=False,
+            ).astype(bool)
+        )
+    slot_predictions, nominal = _slot_predictions_from_union(
+        date, local_times, family_union, support
+    )
+    bundle = _stage1_ensemble_bundle(date, mode_prediction, nominal, slot_predictions)
+    support_by_exposure = {
+        slot.slot_id: slot.search_support for slot in slot_predictions if slot.search_support
+    }
+    sealed_slots = {
+        date: tuple(
+            SlotPrediction(
+                slot.slot_id,
+                slot.utc_minutes,
+                slot.x_arcsec,
+                slot.y_arcsec,
+                slot.sigma_arcsec,
+                slot.trail_x_arcsec,
+                slot.trail_y_arcsec,
+                support_by_exposure[slot.slot_id],
+            )
+            for slot in slot_predictions
+        )
+    }
+    selected_ids = [alternative.product_id for alternative in selected]
+    queue_digest = canonical_sha256([selected_ids])
+    selector = select_stage1_null_mode(
+        target_corridor=Rect(-1.0, 1.0, -1.0, 1.0),
+        support_by_exposure=support_by_exposure,
+        slots_by_date=sealed_slots,
+        queue_digest=queue_digest,
+        psf_fwhm_arcsec=2.5,
+        ensembles={date: bundle},
+    )
+    selector_record = {
+        "mode": selector.mode.value,
+        "translated_offsets_arcsec": [list(value) for value in selector.translated_offsets_arcsec],
+        "permutation_trial_ids": [trial.trial_id for trial in selector.permutation_trials],
+        "decision_sha256": selector.decision_sha256,
+        "translated_feasible_count": selector.translated_feasible_count,
+        "valid_permutation_count": selector.valid_permutation_count,
+        "stop_reason": selector.stop_reason,
+    }
+    return {
+        "date": date,
+        "candidate_alternatives": [
+            {
+                "product_id": item.product_id,
+                "shutter_id": item.shutter_id,
+                "field_id": item.field_id,
+                "quadrant": item.quadrant,
+                "utc_midpoint_minutes": item.utc_midpoint_minutes,
+                "footprint": item.footprint.as_json(),
+            }
+            for item in alternatives
+        ],
+        "selected_product_ids": selected_ids,
+        "selection_core_count": selection.core_count,
+        "ranked_core_ids": [list(item) for item in selection.ranked_core_ids],
+        "candidate_pairs_considered": selection.candidate_pairs_considered,
+        "expanded_set_count": len(selection.expanded_sets),
+        "products": product_rows,
+        "calibration_passed": all(item.passed for item in calibration),
+        "common_wcs": common.to_header(relax=True).tostring(),
+        "mask_sha256": hashlib.sha256(
+            np.ascontiguousarray(registered_masks, dtype=np.bool_).tobytes()
+        ).hexdigest(),
+        "mask_shape": list(np.asarray(registered_masks).shape),
+        "support": support.as_json(),
+        "slot_predictions": [row.canonical() for row in slot_predictions],
+        "mode_bundle_sha256": bundle.digest(),
+        "queue_digest": queue_digest,
+        "null_selector": selector_record,
+        "metadata_sha256": canonical_sha256(
+            {
+                "selected_product_ids": selected_ids,
+                "products": product_rows,
+                "common_wcs": common.to_header(relax=True).tostring(),
+                "mask_sha256": hashlib.sha256(
+                    np.ascontiguousarray(registered_masks, dtype=np.bool_).tobytes()
+                ).hexdigest(),
+                "support": support.as_json(),
+                "slots": [row.canonical() for row in slot_predictions],
+                "mode_bundle": bundle.digest(),
+                "selector": selector_record,
+            }
+        ),
+        # In-memory-only production objects consumed by the truth-only study coordinator. They
+        # are deliberately excluded from all serialized metadata and digests.
+        "_slots_by_date": sealed_slots,
+        "_bundle": bundle,
+        "_support_by_exposure": support_by_exposure,
+    }
 
 
 def _apply_common_mode_screen(
@@ -1684,11 +1944,20 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     for day_offset, date in stage_dates:
         times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
         latent_positions = tuple(trajectory(value) for value in times_abs)
-        family_union = original_family_slot_union(
-            original_ensemble,
-            tuple(physical_epoch(origin_time, value) for value in times_abs),
+        stage_epochs = tuple(physical_epoch(origin_time, value) for value in times_abs)
+        mode_prediction = propagate_initial_modes(
+            original_ensemble.fine.retained,
+            original_ensemble.attributable,
+            stage_epochs,
             assets,
             tangent_chart,
+        )
+        family_union = original_family_slot_union(
+            original_ensemble,
+            stage_epochs,
+            assets,
+            tangent_chart,
+            prediction=mode_prediction,
         )
         if not family_union["within_two_degree_corridor"]:
             raise PhysicalRefitHold(
@@ -1716,13 +1985,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             date, local, family_union, local_support
         )
         stage1_nominals[date] = slot_nominal
-        stage1_mode_predictions[date] = propagate_initial_modes(
-            original_ensemble.fine.retained,
-            original_ensemble.attributable,
-            tuple(physical_epoch(origin_time, value) for value in times_abs),
-            assets,
-            tangent_chart,
-        )
+        stage1_mode_predictions[date] = mode_prediction
         stage1_ensembles[date] = _stage1_ensemble_bundle(
             date, stage1_mode_predictions[date], slot_nominal, predictions
         )

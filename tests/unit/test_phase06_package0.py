@@ -565,7 +565,12 @@ def test_full_phase06_sequential_fixture_physical_path_holds_only_on_stage1_cont
     for per_date in geometry_diagnosis["per_date"].values():
         for support in per_date.values():
             counts = support["derangement_classification"]
-            assert counts["valid"] == 0 and counts["support_only"] == 0 and counts["both"] == 0
+            # The corrected per-mode uncertainty union changes which counterfactual
+            # derangements fit qualified support. Null effectiveness and the required valid
+            # control count remain unchanged; impossible mappings may now fall in either
+            # non-valid category rather than only "both".
+            assert counts["valid"] == 0 and counts["support_only"] == 0
+            assert sum(counts.values()) == support["derangement_count"]
     assert any("null controls infeasible" in item for item in suite["full_gate_blockers"])
     assert suite["positive"]["strengthened_eligibility"] is False
     assert suite["positive"]["stage2_unique_common_link_under_approved_physics"] is True
