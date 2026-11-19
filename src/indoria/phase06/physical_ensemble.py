@@ -74,6 +74,9 @@ ADMISSIBLE_INITIAL_FAILURES = (
     "original_member_standardized_radial_gate",
 )
 STATUS_CODES = {"supported": 0, "rejected": 1, "excluded": 2, "insufficient": 3}
+_INITIAL_PARAMETER_SCALE = np.asarray(
+    [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0]
+)
 _STAGE1_PARAMETER_SCALE = np.asarray(
     [ARCSEC_RAD, ARCSEC_RAD, ARCSEC_RAD / 3600.0, ARCSEC_RAD / 3600.0, 1.0, 1.0]
 )
@@ -88,6 +91,37 @@ class RetainedCell:
     chi2: float
     rank: int
     state: PhysicalState
+    # Per-mode fit evidence (never part of the frozen ledger digest). ``covariance`` is the
+    # conditional 4x4 covariance C=(J^T J)^-1 of the fixed-cell fit in the physical units of
+    # the fitted chart (rad, rad, rad/h, rad/h); ``chart_parameters`` are the fitted chart
+    # coordinates. A missing or non-finite covariance is kept and flagged, never invented.
+    covariance: np.ndarray | None = None
+    chart_parameters: np.ndarray | None = None
+    covariance_status: str = "covariance_unavailable"
+
+    @property
+    def mode_id(self) -> str:
+        return f"i:{self.range_index:03d}:{self.rate_index:03d}"
+
+
+def _covariance_status(covariance: np.ndarray | None) -> str:
+    if covariance is None:
+        return "covariance_unavailable"
+    values = np.asarray(covariance, dtype=np.float64)
+    if values.shape != (4, 4) or not np.isfinite(values).all():
+        return "covariance_unavailable"
+    return "ok"
+
+
+def covariance_digest(cells: tuple[RetainedCell, ...]) -> str:
+    """Digest of the per-mode initial covariances (separate from the frozen ledger digest)."""
+    digest = hashlib.sha256()
+    for cell in cells:
+        digest.update(np.asarray([cell.range_index, cell.rate_index], dtype=np.int64).tobytes())
+        digest.update(cell.covariance_status.encode())
+        if cell.covariance is not None and cell.covariance_status == "ok":
+            digest.update(np.ascontiguousarray(cell.covariance, dtype=np.float64).tobytes())
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -101,6 +135,7 @@ class ResolutionScreen:
     ledger_sha256: str
     cpu_seconds: float
     numerical_floor_converged_cells: int
+    covariance_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -126,6 +161,10 @@ class OriginalEnsemble:
                     "retained_cells": len(screen.retained),
                     "numerical_floor_converged_cells": screen.numerical_floor_converged_cells,
                     "ledger_sha256": screen.ledger_sha256,
+                    "covariance_sha256": screen.covariance_sha256,
+                    "covariance_unavailable_retained_cells": sum(
+                        c.covariance_status != "ok" for c in screen.retained
+                    ),
                     "retained_range_au": [
                         min((c.range_au for c in screen.retained), default=None),
                         max((c.range_au for c in screen.retained), default=None),
@@ -225,6 +264,10 @@ def screen_original(
                 float(record.chi2),
                 int(record.rank),
                 record.state,
+                None if record.covariance is None else np.array(record.covariance, dtype=float),
+                attributable.chart_parameters
+                + np.asarray(record.parameters_scaled, dtype=float) * _INITIAL_PARAMETER_SCALE,
+                _covariance_status(record.covariance),
             )
             for range_index, rate_index, record in supported
             if record.chi2 - chi2_min <= ORIGINAL_CHI2_WINDOW
@@ -239,6 +282,7 @@ def screen_original(
             digest.hexdigest(),
             time.process_time() - start,
             floor_cells,
+            covariance_digest(retained),
         )
     return OriginalEnsemble(attributable, batch_sha256(batch), screens, constants)
 

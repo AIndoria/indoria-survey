@@ -37,6 +37,7 @@ from indoria.phase06.feasibility import (
     select_first_qualifying_stage1_night,
 )
 from indoria.phase06.geometry import (
+    EnsembleBundle,
     FootprintAlternative,
     NullMode,
     Rect,
@@ -44,6 +45,12 @@ from indoria.phase06.geometry import (
     choose_stage2_date,
     select_joint_product_set,
     select_stage1_null_mode,
+)
+from indoria.phase06.initial_modes import (
+    InitialModePrediction,
+    common_mode_compatibility,
+    mode_summary,
+    propagate_initial_modes,
 )
 from indoria.phase06.null_geometry import diagnose_stage1_null_geometry
 from indoria.phase06.physical import AstrometryBatch
@@ -61,6 +68,11 @@ from indoria.phase06.physical_truth import (
     PhysicalMoverTruth,
     physical_epoch,
 )
+
+# Diagnostic hook: when set, called as ``probe(name, payload)`` at fixed points of the Stage-I
+# section of the full sequential fixture; a truthy return stops the run early. Never set by
+# production code.
+_STAGE_PROBE: Any = None
 
 DETECTOR_SHAPE_YX = (3072, 3080)
 DETECTOR_SCALE_ARCSEC = 1.0124
@@ -1310,6 +1322,110 @@ def _full_product_support(
     return Rect(float(east.min()), float(east.max()), float(north.min()), float(north.max()))
 
 
+def _stage1_ensemble_bundle(
+    date: str,
+    prediction: InitialModePrediction,
+    nominal: tuple[float, float],
+    predictions: tuple[SlotPrediction, ...],
+    *,
+    linear: bool = False,
+) -> EnsembleBundle:
+    """Per-mode bundle in the same nominal-shifted frame as the union ``SlotPrediction``s."""
+    shift = np.asarray(nominal, dtype=np.float64)
+    return EnsembleBundle(
+        prediction.mode_ids,
+        tuple(item.slot_id for item in predictions),
+        tuple(item.utc_minutes for item in predictions),
+        prediction.centers_arcsec - shift[None, None, :],
+        prediction.linear_covariance_arcsec2 if linear else prediction.covariance_arcsec2,
+        prediction.available,
+        tuple(item.search_support for item in predictions),
+    )
+
+
+def _apply_common_mode_screen(
+    searches: dict[str, SearchResult],
+    fixtures: list[NightFixture],
+    search_predictions: dict[str, tuple[SlotPrediction, ...]],
+    mode_predictions: dict[str, InitialModePrediction],
+    abs_times: dict[str, tuple[float, ...]],
+    origin: tuple[float, float],
+    *,
+    mappings: dict[str, tuple[int, ...]] | None = None,
+    persist_mode_ids: bool = True,
+) -> tuple[dict[str, SearchResult], dict[str, Any]]:
+    """Pre-refit common-mode screen: a link qualifies only if one retained mode is compatible
+    with every member (Mahalanobis <= 3 under the mode's own covariance plus the measurement
+    term). In null replay the member in image i is gated against the mode's prediction from
+    slot mapping[i]. A link failing the screen does not qualify."""
+    screened: dict[str, SearchResult] = {}
+    evidence: dict[str, Any] = {}
+    for fixture in fixtures:
+        date = fixture.date
+        result = searches[date]
+        prediction = mode_predictions[date]
+        rows: list[dict[str, Any]] = []
+        kept = []
+        if result.links:
+            _, east, north, sigma, frames = _measure_peaks(
+                result,
+                search_predictions[date],
+                fixture.night,
+                times_absolute=abs_times[date],
+                origin_ra_dec=origin,
+                return_frames=True,
+            )
+            frame_row = {int(frame): row for row, frame in enumerate(frames)}
+        for link in result.links:
+            members = [int(frame) for frame in link["member_frames"]]
+            if any(frame not in frame_row for frame in members):
+                rows.append(
+                    {
+                        "hypothesis_id": link["hypothesis_id"],
+                        "members": members,
+                        "passes": False,
+                        "reason": "member_peak_not_measurable",
+                    }
+                )
+                continue
+            index = [frame_row[frame] for frame in members]
+            sources = tuple(
+                (mappings[date][frame] if mappings is not None else frame) for frame in members
+            )
+            member_pass, compatible = common_mode_compatibility(
+                prediction.centers_arcsec,
+                prediction.covariance_arcsec2,
+                prediction.available,
+                sources,
+                np.column_stack((east[index], north[index])),
+                sigma[index],
+            )
+            ids = [prediction.mode_ids[i] for i in np.flatnonzero(compatible)]
+            row = {
+                "hypothesis_id": link["hypothesis_id"],
+                "members": members,
+                "member_count": len(members),
+                "prediction_source_slots": list(sources),
+                "per_member_compatible_mode_counts": [int(v) for v in member_pass.sum(axis=0)],
+                "compatible_mode_count": len(ids),
+                "compatible_mode_ids_sha256": canonical_sha256(ids),
+                "retained_mode_count": len(prediction.mode_ids),
+                "passes": bool(ids),
+            }
+            if persist_mode_ids:
+                row["compatible_mode_ids"] = ids
+            rows.append(row)
+            if ids:
+                kept.append(link)
+        screened[date] = replace(result, links=tuple(kept))
+        evidence[date] = {
+            "links_before": len(result.links),
+            "links_after": len(kept),
+            "links": rows,
+        }
+    return screened, evidence
+
+
 def _stage1_null_geometry_diagnosis(
     stage1: list[NightFixture],
     slots_by_date: dict[str, tuple[SlotPrediction, ...]],
@@ -1563,6 +1679,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     stage1_abs_times: dict[str, tuple[float, ...]] = {}
     stage1_family_unions: dict[str, dict[str, Any]] = {}
     stage1_nominals: dict[str, tuple[float, float]] = {}
+    stage1_mode_predictions: dict[str, InitialModePrediction] = {}
+    stage1_ensembles: dict[str, EnsembleBundle] = {}
     for day_offset, date in stage_dates:
         times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
         latent_positions = tuple(trajectory(value) for value in times_abs)
@@ -1598,6 +1716,16 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             date, local, family_union, local_support
         )
         stage1_nominals[date] = slot_nominal
+        stage1_mode_predictions[date] = propagate_initial_modes(
+            original_ensemble.fine.retained,
+            original_ensemble.attributable,
+            tuple(physical_epoch(origin_time, value) for value in times_abs),
+            assets,
+            tangent_chart,
+        )
+        stage1_ensembles[date] = _stage1_ensemble_bundle(
+            date, stage1_mode_predictions[date], slot_nominal, predictions
+        )
         stage1.append(fixture)
         stage1_generated.append(generated)
         stage1_predictions[date] = predictions
@@ -1633,6 +1761,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         slots_by_date=slots_by_date,
         queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
         psf_fwhm_arcsec=2.5,
+        ensembles=stage1_ensembles,
     )
     # The approved control rule is applied as written. Under physically honest predictions the
     # search disc exceeds the motion across the night, so the time-permutation controls are
@@ -1667,10 +1796,43 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         "local_support_half_width_arcsec": round(
             0.5 * 3600.0 * next(iter(support_by_exposure.values())).width_deg, 3
         ),
-        "permutation_effectiveness_rule": "displacement > max(2, PSF) and > 3 sigma of the reassigned slot",
+        "permutation_effectiveness_rule": (
+            "per retained mode: displacement > max(2, PSF) and Mahalanobis > 3 under "
+            "A_m = Sigma_m(reassigned slot) + (0.25 arcsec)^2 I, for at least two slots "
+            ">= 15 min apart; a mapping is effective only if effective for every mode"
+        ),
         "controls_feasible": stage1_controls_feasible,
-        "null_geometry_diagnosis": stage1_null_geometry,
+        "null_geometry_diagnosis": stage1_null_geometry,  # union-radius rows (legacy, search geometry)
+        "per_mode_ensemble": {
+            date: {
+                "mode_set": "retained fine (n=256) initial modes",
+                "propagation": mode_summary(stage1_mode_predictions[date]),
+                "bundle_sha256": stage1_ensembles[date].digest(),
+                "mode_ids_sha256": canonical_sha256(list(stage1_ensembles[date].mode_ids)),
+            }
+            for date in sorted(stage1_ensembles)
+        },
+        "initial_covariance_sha256": original_ensemble.fine.covariance_sha256,
     }
+    if _STAGE_PROBE is not None and _STAGE_PROBE(
+        "null_mode",
+        {
+            "original_ensemble": original_ensemble,
+            "slots_by_date": slots_by_date,
+            "support_by_exposure": support_by_exposure,
+            "mode_predictions": stage1_mode_predictions,
+            "ensembles": stage1_ensembles,
+            "mode": mode,
+            "nominals": stage1_nominals,
+            "family_unions": stage1_family_unions,
+            "assets": assets,
+            "tangent_chart": tangent_chart,
+            "times_abs": stage1_abs_times,
+            "origin_time": origin_time,
+            "control_decision": stage1_control_decision,
+        },
+    ):
+        return {"stage_probe_stopped": "null_mode"}
     # Target pixels are searched only after the geometry/reference-only mode and
     # trial list have been fixed. The same sealed leave-one-out maps may be
     # reused, but every target/null run repeats static rejection, peak finding,
@@ -1700,6 +1862,30 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         + (fixture.products[-1].midpoint_utc - fixture.products[0].midpoint_utc) / 2
         for fixture in stage1
     }
+    # Pre-refit common-mode screen (PlanDoc 6.2): a formed link qualifies only if one retained
+    # mode is compatible with every member. The search corridor (union) test is separate.
+    stage1_searches_unscreened = stage1_searches
+    stage1_searches, stage1_common_mode_screen = _apply_common_mode_screen(
+        stage1_searches_unscreened,
+        stage1,
+        stage1_predictions,
+        stage1_mode_predictions,
+        stage1_abs_times,
+        origin,
+    )
+    if _STAGE_PROBE is not None and _STAGE_PROBE(
+        "target_screen",
+        {
+            "searches": stage1_searches_unscreened,
+            "screened": stage1_searches,
+            "screen": stage1_common_mode_screen,
+            "mode_predictions": stage1_mode_predictions,
+            "differences": stage1_differences,
+            "predictions": stage1_predictions,
+            "fixtures": stage1,
+        },
+    ):
+        return {"stage_probe_stopped": "target_screen"}
     stage1_selection = select_first_qualifying_stage1_night(
         stage1_searches,
         stage1_midpoints,
@@ -1718,6 +1904,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     null_trials = []
     for trial in mode.permutation_trials:
         trial_links: dict[str, int] = {}
+        trial_links_unscreened: dict[str, int] = {}
+        trial_screen_evidence: dict[str, Any] = {}
         trial_searches: dict[str, SearchResult] = {}
         completed = True
         hypotheses = 0
@@ -1737,11 +1925,26 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                 )
                 for index, source in enumerate(mapping)
             )
-            replay = run_night_search(
+            replay_raw = run_night_search(
                 fixture.night,
                 permuted,
                 reused_differences=stage1_differences[fixture.date],
             )
+            # The same mapping gates each link member against the mode prediction taken from
+            # the permuted slot (member in image i vs mode m's prediction from slot mapping[i]).
+            replay_screen, replay_screen_evidence = _apply_common_mode_screen(
+                {fixture.date: replay_raw},
+                [fixture],
+                {fixture.date: permuted},
+                stage1_mode_predictions,
+                stage1_abs_times,
+                origin,
+                mappings=trial.mappings,
+                persist_mode_ids=False,
+            )
+            replay = replay_screen[fixture.date]
+            trial_screen_evidence[fixture.date] = replay_screen_evidence[fixture.date]
+            trial_links_unscreened[fixture.date] = len(replay_raw.links)
             trial_searches[fixture.date] = replay
             trial_links[fixture.date] = len(replay.links)
             hypotheses += replay.hypotheses_evaluated
@@ -1760,6 +1963,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                 "trial_id": trial.trial_id,
                 "completed": bool(completed),
                 "all_night_links": trial_links,
+                "all_night_links_before_common_mode_screen": trial_links_unscreened,
+                "common_mode_screen": trial_screen_evidence,
                 "selected_first_qualifying_date": selected_null_date,
                 "k_count": (
                     len(null_selection["links"])
@@ -1827,6 +2032,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     refit_evidence = {
         "original_family": original_ensemble.summary(),
         "stage1_link_membership": stage1_link_membership_record,
+        "stage1_common_mode_screen": stage1_common_mode_screen,
         "stage1_link": link_ensemble.summary(),
         "stage1_control_decision": stage1_control_decision,
         "synthetic_mover": MOVER_SPECIFICATION,
@@ -2402,6 +2608,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             "original_family": original_ensemble.summary(),
             "stage1_link": link_ensemble.summary(),
             "stage1_link_membership": stage1_link_membership_record,
+            "stage1_common_mode_screen": stage1_common_mode_screen,
             "stage1_control_decision": stage1_control_decision,
             "stage1_retained_mode_count": len(link_ensemble.modes),
             "stage1_statuses": link_ensemble.status_failure_counts,

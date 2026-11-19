@@ -10,6 +10,8 @@ from datetime import date as calendar_date
 from enum import StrEnum
 from typing import Any
 
+import numpy as np
+
 from indoria.phase06.contracts import ProvenanceError, SchemaError, canonical_sha256
 
 LATTICE_STEP_ARCSEC = 30.0
@@ -241,28 +243,171 @@ def _arcsec_to_deg(x_arcsec: float, y_arcsec: float) -> tuple[float, float]:
     return x_arcsec / 3600.0, y_arcsec / 3600.0
 
 
+MINIMUM_EFFECTIVE_SPAN_MINUTES = 15.0
+PERMUTATION_MEASUREMENT_FLOOR_ARCSEC = 0.25
+
+
+@dataclass(frozen=True, eq=False)
+class EnsembleBundle:
+    """Immutable per-date bundle of per-mode predictions at the sealed slot epochs.
+
+    ``centers_arcsec`` [mode, slot, 2] and ``covariances_arcsec2`` [mode, slot, 2, 2] are in
+    the same local east/north frame as the union ``SlotPrediction`` centres. ``available`` marks
+    mode-epochs whose prediction could be evaluated; an unavailable mode-epoch makes any
+    permutation touching it ineffective for that mode (conservative) and is reported.
+    """
+
+    mode_ids: tuple[str, ...]
+    slot_ids: tuple[str, ...]
+    utc_minutes: tuple[float, ...]
+    centers_arcsec: np.ndarray
+    covariances_arcsec2: np.ndarray
+    available: np.ndarray
+    supports: tuple[Rect | None, ...]
+
+    def __post_init__(self) -> None:
+        n, s = len(self.mode_ids), len(self.slot_ids)
+        if (
+            len(self.utc_minutes) != s
+            or len(self.supports) != s
+            or self.centers_arcsec.shape != (n, s, 2)
+            or self.covariances_arcsec2.shape != (n, s, 2, 2)
+            or self.available.shape != (n, s)
+            or len(set(self.mode_ids)) != n
+        ):
+            raise SchemaError("ensemble bundle shape is inconsistent")
+        for array in (self.centers_arcsec, self.covariances_arcsec2, self.available):
+            array.setflags(write=False)
+
+    def permuted_digest(self, permutation: tuple[int, ...]) -> str:
+        index = list(permutation)
+        centers = np.nan_to_num(self.centers_arcsec[:, index])
+        covariances = np.nan_to_num(self.covariances_arcsec2[:, index])
+        digest = hashlib.sha256()
+        digest.update(np.ascontiguousarray(centers, dtype=np.float64).tobytes())
+        digest.update(np.ascontiguousarray(covariances, dtype=np.float64).tobytes())
+        digest.update(np.ascontiguousarray(self.available[:, index]).tobytes())
+        return digest.hexdigest()
+
+    def digest(self) -> str:
+        return self.permuted_digest(tuple(range(len(self.slot_ids))))
+
+
+def bundle_from_slots(slots: tuple[SlotPrediction, ...]) -> EnsembleBundle:
+    """The scalar path: one isotropic mode with covariance sigma^2 I per slot."""
+    count = len(slots)
+    centers = np.asarray([[[slot.x_arcsec, slot.y_arcsec] for slot in slots]], dtype=np.float64)
+    covariances = np.zeros((1, count, 2, 2))
+    for index, slot in enumerate(slots):
+        covariances[0, index] = np.eye(2) * slot.sigma_arcsec**2
+    return EnsembleBundle(
+        ("scalar",),
+        tuple(slot.slot_id for slot in slots),
+        tuple(slot.utc_minutes for slot in slots),
+        centers,
+        covariances,
+        np.ones((1, count), dtype=bool),
+        tuple(slot.search_support for slot in slots),
+    )
+
+
+def effectiveness_table(
+    bundle: EnsembleBundle, psf_fwhm_arcsec: float, measurement_floor_arcsec: float
+) -> np.ndarray:
+    """effective[m, dest, source]: slot ``dest`` moved to ``source``'s prediction, per mode.
+
+    True iff the displacement exceeds max(2 arcsec, PSF FWHM) and the nominal position lies
+    outside the reassigned 3 sigma acceptance region A_m = Sigma_m(source) + floor^2 I
+    (Mahalanobis radius > 3).
+    """
+    centers = bundle.centers_arcsec
+    delta = centers[:, :, None, :] - centers[:, None, :, :]  # [m, dest, source, 2]
+    area = bundle.covariances_arcsec2[:, None, :, :, :] + (
+        measurement_floor_arcsec**2 * np.eye(2)
+    )  # indexed by source on axis 2
+    area = np.broadcast_to(area, delta.shape[:3] + (2, 2))
+    a, b, c = area[..., 0, 0], area[..., 0, 1], area[..., 1, 1]
+    determinant = a * c - b * b
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mahalanobis2 = (
+            c * delta[..., 0] ** 2
+            - 2.0 * b * delta[..., 0] * delta[..., 1]
+            + a * delta[..., 1] ** 2
+        ) / determinant
+        mahalanobis = np.sqrt(mahalanobis2)
+    displacement = np.hypot(delta[..., 0], delta[..., 1])
+    # A mode whose prediction cannot be evaluated at every sealed slot is never effective
+    # (conservative); it is kept in the bundle and reported, not dropped.
+    mode_ok = bundle.available.all(axis=1)
+    valid = (
+        mode_ok[:, None, None]
+        & bundle.available[:, :, None]
+        & bundle.available[:, None, :]
+        & np.isfinite(mahalanobis)
+        & (determinant > 0)
+    )
+    return valid & (displacement > max(2.0, psf_fwhm_arcsec)) & (mahalanobis > 3.0)
+
+
+def per_mode_permutation_effective(
+    table: np.ndarray, utc_minutes: tuple[float, ...], permutation: tuple[int, ...]
+) -> np.ndarray:
+    """Bool [mode]: >= 2 effective slots at least 15 minutes apart under this mapping."""
+    index = np.arange(len(permutation))
+    source = np.asarray(permutation)
+    moved = index != source
+    slot_effective = table[:, index, source] & moved[None, :]
+    times = np.asarray(utc_minutes)
+    spans = np.abs(times[:, None] - times[None, :]) >= MINIMUM_EFFECTIVE_SPAN_MINUTES
+    return np.any(slot_effective & ((slot_effective.astype(int) @ spans.astype(int)) > 0), axis=1)
+
+
+def ensemble_permutation_effective(
+    bundle: EnsembleBundle,
+    permutation: tuple[int, ...],
+    psf_fwhm_arcsec: float,
+    measurement_floor_arcsec: float = PERMUTATION_MEASUREMENT_FLOOR_ARCSEC,
+    *,
+    table: np.ndarray | None = None,
+) -> bool:
+    """Universal over retained modes: the mapping is effective only if it is for every mode."""
+    if not len(bundle.mode_ids):
+        return False
+    if table is None:
+        table = effectiveness_table(bundle, psf_fwhm_arcsec, measurement_floor_arcsec)
+    return bool(per_mode_permutation_effective(table, bundle.utc_minutes, permutation).all())
+
+
 def _permutation_is_effective(
     slots: tuple[SlotPrediction, ...], permutation: tuple[int, ...], psf_fwhm_arcsec: float
 ) -> bool:
-    effective_positions: list[tuple[float, float]] = []
-    for destination, source in enumerate(permutation):
-        if destination == source:
-            continue
-        nominal = slots[destination]
-        reassigned = slots[source]
-        displacement = math.hypot(
-            nominal.x_arcsec - reassigned.x_arcsec,
-            nominal.y_arcsec - reassigned.y_arcsec,
-        )
-        if (
-            displacement > max(2.0, psf_fwhm_arcsec)
-            and displacement > 3.0 * reassigned.sigma_arcsec
-        ):
-            effective_positions.append((nominal.utc_minutes, displacement))
-    return any(
-        abs(left_time - right_time) >= 15.0
-        for (left_time, _), (right_time, _) in itertools.combinations(effective_positions, 2)
+    """Scalar path: the n=1 isotropic special case of the ensemble rule (no measurement term)."""
+    return ensemble_permutation_effective(
+        bundle_from_slots(slots), permutation, psf_fwhm_arcsec, 0.0
     )
+
+
+def per_mode_permutation_supported(
+    bundle: EnsembleBundle,
+    permutation: tuple[int, ...],
+    measurement_floor_arcsec: float = PERMUTATION_MEASUREMENT_FLOOR_ARCSEC,
+) -> np.ndarray:
+    """Report-only: mode m's permuted 3 sigma square lies inside each image's support."""
+    result = np.ones(len(bundle.mode_ids), dtype=bool)
+    for destination, source in enumerate(permutation):
+        support = bundle.supports[destination]
+        for mode in range(len(bundle.mode_ids)):
+            if support is None or not bundle.available[mode, source]:
+                result[mode] = False
+                continue
+            area = bundle.covariances_arcsec2[mode, source] + measurement_floor_arcsec**2 * np.eye(
+                2
+            )
+            margin = 3.0 * math.sqrt(max(float(np.linalg.eigvalsh(area)[-1]), 0.0)) / 3600.0
+            x, y = bundle.centers_arcsec[mode, source] / 3600.0
+            if not support.contains(Rect(x - margin, x + margin, y - margin, y + margin)):
+                result[mode] = False
+    return result
 
 
 def _permutation_supported(slots: tuple[SlotPrediction, ...], permutation: tuple[int, ...]) -> bool:
@@ -289,6 +434,8 @@ def build_time_permutation_trials(
     queue_digest: str,
     psf_fwhm_arcsec: float,
     retain: int = 20,
+    ensembles: dict[str, EnsembleBundle] | None = None,
+    measurement_floor_arcsec: float = PERMUTATION_MEASUREMENT_FLOOR_ARCSEC,
 ) -> tuple[TimePermutationTrial, ...]:
     if len(queue_digest) != 64 or any(char not in "0123456789abcdef" for char in queue_digest):
         raise SchemaError("sealed queue digest is malformed")
@@ -317,13 +464,28 @@ def build_time_permutation_trials(
         if any(slot.search_support is None for slot in slots):
             raise ProvenanceError("time permutation lacks frozen qualified-support geometry")
         values = [tuple(item) for item in itertools.permutations(range(len(slots)))]
-        valid = [
-            permutation
-            for permutation in values
-            if all(destination != source for destination, source in enumerate(permutation))
-            and _permutation_supported(slots, permutation)
-            and _permutation_is_effective(slots, permutation, psf_fwhm_arcsec)
-        ]
+        if ensembles is None:
+            valid = [
+                permutation
+                for permutation in values
+                if all(destination != source for destination, source in enumerate(permutation))
+                and _permutation_supported(slots, permutation)
+                and _permutation_is_effective(slots, permutation, psf_fwhm_arcsec)
+            ]
+        else:
+            bundle = ensembles.get(date)
+            if bundle is None or bundle.slot_ids != tuple(slot.slot_id for slot in slots):
+                raise ProvenanceError("ensemble bundle does not match the sealed date slots")
+            table = effectiveness_table(bundle, psf_fwhm_arcsec, measurement_floor_arcsec)
+            valid = [
+                permutation
+                for permutation in values
+                if all(destination != source for destination, source in enumerate(permutation))
+                and _permutation_supported(slots, permutation)
+                and ensemble_permutation_effective(
+                    bundle, permutation, psf_fwhm_arcsec, measurement_floor_arcsec, table=table
+                )
+            ]
         per_date_perms.append(valid)
 
     ranked: list[tuple[str, dict[str, tuple[int, ...]], tuple[Any, ...]]] = []
@@ -332,10 +494,16 @@ def build_time_permutation_trials(
         mappings = {
             date: tuple(permutation) for date, permutation in zip(dates, combined, strict=True)
         }
-        result_bundle = {
+        result_bundle: dict[str, Any] = {
             date: [slots_by_date[date][index].canonical() for index in mappings[date]]
             for date in dates
         }
+        if ensembles is not None:
+            for date in dates:
+                result_bundle[date] = [
+                    result_bundle[date],
+                    ensembles[date].permuted_digest(mappings[date]),
+                ]
         dedupe = canonical_sha256(result_bundle)
         if dedupe in seen_result_bundles:
             continue
@@ -368,6 +536,8 @@ def select_stage1_null_mode(
     psf_fwhm_arcsec: float,
     already_used_arcsec: tuple[tuple[float, float], ...] = (),
     minimum_separation_arcsec: float = 0.0,
+    ensembles: dict[str, EnsembleBundle] | None = None,
+    measurement_floor_arcsec: float = PERMUTATION_MEASUREMENT_FLOOR_ARCSEC,
 ) -> NullModeDecision:
     translated, translated_count = _enumerate_translated_offsets(
         target_corridor,
@@ -386,6 +556,8 @@ def select_stage1_null_mode(
             queue_digest=queue_digest,
             psf_fwhm_arcsec=psf_fwhm_arcsec,
             retain=20,
+            ensembles=ensembles,
+            measurement_floor_arcsec=measurement_floor_arcsec,
         )
         if len(permutation_trials) >= 10:
             mode = NullMode.TIME_PERMUTATION
@@ -404,6 +576,13 @@ def select_stage1_null_mode(
         "valid_permutation_count": len(permutation_trials),
         "stop_reason": stop_reason,
     }
+    if ensembles is not None:
+        payload["ensemble_digests"] = {
+            key: value.digest() for key, value in sorted(ensembles.items())
+        }
+        payload["ensemble_mode_ids_sha256"] = canonical_sha256(
+            {key: list(value.mode_ids) for key, value in sorted(ensembles.items())}
+        )
     return NullModeDecision(
         mode=mode,
         translated_offsets_arcsec=translated,
