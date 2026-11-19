@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import math
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -44,6 +45,7 @@ from indoria.phase06.geometry import (
     select_joint_product_set,
     select_stage1_null_mode,
 )
+from indoria.phase06.null_geometry import diagnose_stage1_null_geometry
 from indoria.phase06.physical import AstrometryBatch
 from indoria.phase06.physical_ensemble import (
     FROZEN_NUMERICAL_CONSTANTS,
@@ -1031,8 +1033,10 @@ def _measure_peaks(
     *,
     times_absolute: tuple[float, ...],
     origin_ra_dec: tuple[float, float],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    return_frames: bool = False,
+) -> tuple[np.ndarray, ...]:
     times, east, north, sigma = [], [], [], []
+    frames: list[int] = []
     for index, prediction in enumerate(predictions):
         px, py = _prediction_pixel(night.wcs, prediction.x_arcsec, prediction.y_arcsec)
         candidates = result.peaks_per_exposure[index]
@@ -1051,7 +1055,11 @@ def _measure_peaks(
         east.append(e)
         north.append(n)
         sigma.append(max(0.25, 1.0 / max(peak.snr, 1.0)))
-    return tuple(np.asarray(values, dtype=np.float64) for values in (times, east, north, sigma))
+        frames.append(index)
+    arrays = tuple(np.asarray(values, dtype=np.float64) for values in (times, east, north, sigma))
+    if return_frames:
+        return (*arrays, np.asarray(frames, dtype=int))
+    return arrays
 
 
 def _realistic_common_support_failure(origin: tuple[float, float]) -> dict[str, Any]:
@@ -1278,6 +1286,108 @@ def _astrometry_batch(
     )
 
 
+def _full_product_support(
+    product: SyntheticQuadrantProduct,
+    origin: tuple[float, float],
+    nominal: tuple[float, float],
+) -> Rect:
+    """Actual synthetic detector footprint in slot coordinates (edge-sampled, WCS only)."""
+
+    height, width = product.detector_shape_yx
+    ramp = np.linspace(0.0, 1.0, 17)
+    xs = np.concatenate(
+        [ramp * (width - 1), ramp * (width - 1), np.zeros(17), np.full(17, width - 1.0)]
+    )
+    ys = np.concatenate(
+        [np.zeros(17), np.full(17, height - 1.0), ramp * (height - 1), ramp * (height - 1)]
+    )
+    ra, dec = product.detector_wcs.pixel_to_world_values(xs, ys)
+    offsets = np.asarray(
+        [_offset_from_origin(origin, float(r), float(d)) for r, d in zip(ra, dec, strict=True)]
+    )
+    east = (offsets[:, 0] - nominal[0]) / 3600.0
+    north = (offsets[:, 1] - nominal[1]) / 3600.0
+    return Rect(float(east.min()), float(east.max()), float(north.min()), float(north.max()))
+
+
+def _stage1_null_geometry_diagnosis(
+    stage1: list[NightFixture],
+    slots_by_date: dict[str, tuple[SlotPrediction, ...]],
+    local_support_by_exposure: dict[str, Rect],
+    nominals: dict[str, tuple[float, float]],
+    origin: tuple[float, float],
+) -> dict[str, Any]:
+    """Geometry-only classification of why the Stage-I controls are or are not feasible."""
+
+    full_support: dict[str, Rect] = {}
+    for fixture in stage1:
+        slots = slots_by_date[fixture.date]
+        if len(fixture.products) != len(slots):
+            return {"status": "unavailable_product_slot_count_mismatch"}
+        for slot, product in zip(slots, fixture.products, strict=True):
+            full_support[slot.slot_id] = _full_product_support(
+                product, origin, nominals[fixture.date]
+            )
+    corridors = [_prediction_corridor(slots) for slots in slots_by_date.values()]
+    narrow = Rect(
+        min(rect.x_min_deg for rect in corridors),
+        max(rect.x_max_deg for rect in corridors),
+        min(rect.y_min_deg for rect in corridors),
+        max(rect.y_max_deg for rect in corridors),
+    )
+    return diagnose_stage1_null_geometry(
+        slots_by_date,
+        psf_fwhm_arcsec=2.5,
+        target_corridor_as_used=Rect(-1.0, 1.0, -1.0, 1.0),
+        narrow_prediction_corridor=narrow,
+        local_support_by_exposure=local_support_by_exposure,
+        full_support_by_exposure=full_support,
+    )
+
+
+def _stage1_link_membership(
+    searches: dict[str, SearchResult],
+    selected_date: str,
+    selected_member_frames: tuple[int, ...],
+    stage1: list[NightFixture],
+    fit_measurement_count: int,
+) -> dict[str, Any]:
+    """Before/after record of link membership for every searched Stage-I night."""
+
+    def retired_two_member_rule(link: dict[str, Any]) -> list[int]:
+        # The retired rule kept only the lexicographically first pair spanning >= 15 minutes.
+        frames, times = link["member_frames"], link["times_minutes"]
+        for (i, a), (j, b) in itertools.combinations(list(zip(frames, times, strict=True)), 2):
+            if abs(a - b) >= 15.0:
+                return [i, j]
+        return []
+
+    return {
+        "rule": "all compatible shutters of one coherent hypothesis; at most one peak per shutter",
+        "per_date": {
+            date: [
+                {
+                    "hypothesis_id": link["hypothesis_id"],
+                    "member_frames_after": link["member_frames"],
+                    "member_shutter_ids_after": link["member_shutter_ids"],
+                    "member_count_after": len(link["member_frames"]),
+                    "member_frames_retired_rule": retired_two_member_rule(link),
+                    "member_count_retired_rule": len(retired_two_member_rule(link)),
+                }
+                for link in result.links
+            ]
+            for date, result in searches.items()
+        },
+        "selected_date": selected_date,
+        "selected_link_member_frames": list(selected_member_frames),
+        "selected_link_member_count": len(selected_member_frames),
+        "stage1_fit_measurement_count": fit_measurement_count,
+        "stage1_fit_original_member_count": 4,
+        "stage1_fit_observation_dimension": 2 * fit_measurement_count,
+        "stage1_products_per_date": {fixture.date: len(fixture.products) for fixture in stage1},
+    }
+
+
 def _slot_predictions_from_union(
     date: str,
     local_times: tuple[float, ...],
@@ -1327,6 +1437,7 @@ def run_full_sequential_feasibility(assets: DynamicsAssets | None = None) -> dic
         physical["regression_guard_legacy_tangent_plane_fixture"] = {
             "diagnostic_only": True,
             "status": legacy_guard["status"],
+            "positive": legacy_guard["positive"],
             "negative_variants": legacy_guard["negative_variants"],
             "synthetic_truth_firewall": legacy_guard["synthetic_truth_firewall"],
             "detector_geometry": legacy_guard["detector_geometry"],
@@ -1451,6 +1562,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     stage1_predictions: dict[str, tuple[SlotPrediction, ...]] = {}
     stage1_abs_times: dict[str, tuple[float, ...]] = {}
     stage1_family_unions: dict[str, dict[str, Any]] = {}
+    stage1_nominals: dict[str, tuple[float, float]] = {}
     for day_offset, date in stage_dates:
         times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
         latent_positions = tuple(trajectory(value) for value in times_abs)
@@ -1482,9 +1594,10 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         local_support = _wcs_footprint(
             fixture.night.wcs, tuple(map(int, fixture.night.images.shape[1:]))
         )
-        predictions, _nominal = _slot_predictions_from_union(
+        predictions, slot_nominal = _slot_predictions_from_union(
             date, local, family_union, local_support
         )
+        stage1_nominals[date] = slot_nominal
         stage1.append(fixture)
         stage1_generated.append(generated)
         stage1_predictions[date] = predictions
@@ -1529,6 +1642,9 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     stage1_controls_feasible = (
         mode.mode is NullMode.TIME_PERMUTATION and mode.valid_permutation_count >= 10
     )
+    stage1_null_geometry = _stage1_null_geometry_diagnosis(
+        stage1, slots_by_date, support_by_exposure, stage1_nominals, origin
+    )
     stage1_control_decision = {
         "mode": mode.mode.value,
         "translated_feasible_count": mode.translated_feasible_count,
@@ -1553,6 +1669,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         ),
         "permutation_effectiveness_rule": "displacement > max(2, PSF) and > 3 sigma of the reassigned slot",
         "controls_feasible": stage1_controls_feasible,
+        "null_geometry_diagnosis": stage1_null_geometry,
     }
     # Target pixels are searched only after the geometry/reference-only mode and
     # trial list have been fixed. The same sealed leave-one-out maps may be
@@ -1661,15 +1778,20 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     chosen_search = stage1_searches[selected_date]
     selected_prediction = stage1_predictions[selected_date]
     chosen_times = stage1_abs_times[selected_date]
-    mt, me, mn, ms = _measure_peaks(
+    mt, me, mn, ms, measured_frames = _measure_peaks(
         chosen_search,
         selected_prediction,
         selected_stage1.night,
         times_absolute=chosen_times,
         origin_ra_dec=origin,
+        return_frames=True,
     )
     selected_member_frames = tuple(selected_links[0]["member_frames"])
-    stage1_member_indexes = np.asarray(selected_member_frames, dtype=int)
+    # Measurements are returned only for shutters with a close peak; map members by shutter.
+    frame_to_row = {int(frame): row for row, frame in enumerate(measured_frames)}
+    stage1_member_indexes = np.asarray(
+        [frame_to_row[frame] for frame in selected_member_frames], dtype=int
+    )
     measured_times = np.concatenate([ot[original_member_indexes], mt[stage1_member_indexes]])
     measured_east = np.concatenate([oe[original_member_indexes], me[stage1_member_indexes]])
     measured_north = np.concatenate([on[original_member_indexes], mn[stage1_member_indexes]])
@@ -1699,8 +1821,12 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         label="original+stage1",
     )
     link_ensemble = refit_link(original_ensemble, full_batch, assets)
+    stage1_link_membership_record = _stage1_link_membership(
+        stage1_searches, selected_date, selected_member_frames, stage1, len(measured_times)
+    )
     refit_evidence = {
         "original_family": original_ensemble.summary(),
+        "stage1_link_membership": stage1_link_membership_record,
         "stage1_link": link_ensemble.summary(),
         "stage1_control_decision": stage1_control_decision,
         "synthetic_mover": MOVER_SPECIFICATION,
@@ -1730,6 +1856,12 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         assets,
         tangent_chart,
         reference_epoch_tai=original_ensemble.attributable.t0_tai,
+    )
+    original_family_at_stage2 = original_family_slot_union(
+        original_ensemble,
+        tuple(physical_epoch(origin_time, value) for value in stage2_abs_times),
+        assets,
+        tangent_chart,
     )
     if not physical_prediction.union["within_two_degree_corridor"]:
         raise PhysicalRefitHold(
@@ -2269,6 +2401,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             },
             "original_family": original_ensemble.summary(),
             "stage1_link": link_ensemble.summary(),
+            "stage1_link_membership": stage1_link_membership_record,
+            "stage1_control_decision": stage1_control_decision,
             "stage1_retained_mode_count": len(link_ensemble.modes),
             "stage1_statuses": link_ensemble.status_failure_counts,
             "stage2_prediction": {
@@ -2283,6 +2417,13 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                     for status in sorted(set(physical_prediction.envelope_status))
                 },
                 "cpu_seconds": physical_prediction.cpu_seconds,
+                "union_diagnostics": physical_prediction.union["diagnostics"],
+                "original_family_union_max_diameter_arcsec_at_same_epochs": (
+                    original_family_at_stage2["max_diameter_arcsec"]
+                ),
+                "original_family_within_two_degree_corridor_at_same_epochs": (
+                    original_family_at_stage2["within_two_degree_corridor"]
+                ),
             },
             "stage2_common_physical_modes": {
                 "count": len(stage2_common_mode_ids),
@@ -2335,7 +2476,17 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         },
         "full_gate_blockers": []
         if positivity
-        else ["one or more approved Package-0 gate conditions is unmet; see per-gate fields"],
+        else (
+            (
+                [
+                    "Stage-I null controls infeasible under the unchanged approved rule: "
+                    + str(stage1_control_decision["stop_reason"])
+                ]
+                if not stage1_controls_feasible
+                else []
+            )
+            + ["one or more approved Package-0 gate conditions is unmet; see per-gate fields"]
+        ),
         "detector_geometry": {
             "shape_yx": list(DETECTOR_SHAPE_YX),
             "native_scale_arcsec_pixel": DETECTOR_SCALE_ARCSEC,

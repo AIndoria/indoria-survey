@@ -424,16 +424,18 @@ def run_night_search(
 
     links = []
     for hypothesis_id, matches in sigma_by_hypothesis.items():
-        distinct = sorted({frame for frame, _ in matches})
-        best_pair = None
-        for first, second in itertools.combinations(distinct, 2):
-            if abs(night.times_minutes[first] - night.times_minutes[second]) < 15.0:
-                continue
-            pair = (first, second)
-            if best_pair is None or pair < best_pair:
-                best_pair = pair
-        if best_pair is not None:
-            chosen = [(frame, peak) for frame, peak in matches if frame in best_pair]
+        # One coherent hypothesis is one link. A link needs at least two
+        # distinct shutters spanning >= 15 minutes (a minimum, not a maximum);
+        # every compatible shutter of that hypothesis is retained, in sealed
+        # shutter order, with at most one peak per shutter.
+        by_frame = {frame: peak for frame, peak in matches}
+        distinct = sorted(by_frame)
+        spans_fifteen = any(
+            abs(night.times_minutes[first] - night.times_minutes[second]) >= 15.0
+            for first, second in itertools.combinations(distinct, 2)
+        )
+        if spans_fifteen:
+            chosen = [(frame, by_frame[frame]) for frame in distinct]
             links.append(
                 {
                     "hypothesis_id": hypothesis_id,

@@ -531,7 +531,7 @@ def test_stage1_all_night_order_keeps_every_link_and_stops_at_k_overflow():
     assert selected["status"] == "ambiguous_overflow"
 
 
-def test_full_phase06_sequential_fixture_holds_with_the_approved_physical_path_blocked():
+def test_full_phase06_sequential_fixture_physical_path_holds_only_on_stage1_controls():
     suite = run_package0_feasibility_suite()
     assert suite["status"] == "HOLD"
     assert suite["full_approved_gate_demonstrated"] is False
@@ -540,60 +540,49 @@ def test_full_phase06_sequential_fixture_holds_with_the_approved_physical_path_b
     assert suite["network_requests"] == 0
     assert suite["candidate_data_access"] is False
     refit = suite["approved_seeded_physical_refit"]
-    assert refit["status"] == "blocked"
-    assert refit["reason"] == "stage2_prediction_envelope_exceeds_two_degree_corridor"
-    # Real structured physical evidence, not a placeholder.
+    # All-member Stage-I links: the physical refit completes with no unresolved seed.
+    assert refit["status"] == "passed"
+    membership = refit["stage1_link_membership"]
+    assert membership["selected_link_member_count"] == 6
+    assert membership["stage1_fit_measurement_count"] == 10
+    assert all(
+        link["member_count_after"] == 6 and link["member_count_retired_rule"] == 2
+        for links in membership["per_date"].values()
+        for link in links
+    )
     assert refit["original_family"]["resolutions"]["128"]["cells"] == 128 * 128
     assert refit["original_family"]["resolutions"]["256"]["cells"] == 256 * 256
-    assert refit["original_family"]["resolutions"]["256"]["retained_cells"] > 0
-    assert refit["stage1_link"]["retained_supported_modes"] > 0
     assert refit["stage1_link"]["ranks"] == [6]
-    assert refit["stage2_union"]["within_two_degree_corridor"] is False
-    assert refit["stage2_union"]["max_diameter_arcsec"] > 7200.0
-    # The approved Stage-I control rule was applied as written and could not be satisfied.
+    assert refit["stage1_link"]["unresolved_seeds"] == 0
+    assert refit["stage1_link"]["retained_supported_modes"] > 0
+    assert refit["stage2_prediction"]["within_two_degree_corridor"] is True
+    assert refit["post_seal_truth_firewall"]["passed"] is True
+    assert refit["stage2_common_physical_modes"]["count"] > 0
+    # The approved Stage-I control rule is applied unchanged and cannot be satisfied.
     control = refit["stage1_control_decision"]
     assert control["controls_feasible"] is False and control["mode"] == "stop"
-    assert refit["synthetic_mover"]["name"].startswith("physical_bound")
-    assert (
-        suite["approved_seeded_physical_refit"]["counts_toward_strengthened_eligibility"] is False
-    )
-    assert suite["synthetic_truth_firewall"]["passed"] is True
-    assert (
-        suite["synthetic_truth_firewall"][
-            "search_visible_digest_unchanged_after_latent_metadata_perturbation"
-        ]
-        is True
-    )
-    assert (
-        suite["synthetic_truth_firewall"][
-            "search_result_digest_unchanged_after_latent_metadata_perturbation"
-        ]
-        is True
-    )
-    assert (
-        suite["synthetic_truth_firewall"][
-            "queue_identity_unchanged_after_latent_metadata_perturbation"
-        ]
-        is True
-    )
-    assert (
-        suite["synthetic_truth_firewall"][
-            "predictions_unchanged_after_latent_metadata_perturbation"
-        ]
-        is True
-    )
-    assert (
-        suite["synthetic_truth_firewall"][
-            "generated_image_bytes_unchanged_after_latent_metadata_perturbation"
-        ]
-        is True
-    )
-    assert any("physical refit" in item for item in suite["full_gate_blockers"])
-    assert suite["positive"]["stage2_unique_common_link_under_approved_physics"] is False
+    geometry_diagnosis = control["null_geometry_diagnosis"]
+    for per_date in geometry_diagnosis["per_date"].values():
+        for support in per_date.values():
+            counts = support["derangement_classification"]
+            assert counts["valid"] == 0 and counts["support_only"] == 0 and counts["both"] == 0
+    assert any("null controls infeasible" in item for item in suite["full_gate_blockers"])
     assert suite["positive"]["strengthened_eligibility"] is False
+    assert suite["positive"]["stage2_unique_common_link_under_approved_physics"] is True
+    assert refit["synthetic_mover"]["name"].startswith("physical_bound")
+    assert suite["synthetic_truth_firewall"]["passed"] is True
+    for key in (
+        "search_visible_digest_unchanged_after_latent_metadata_perturbation",
+        "search_result_digest_unchanged_after_latent_metadata_perturbation",
+        "queue_identity_unchanged_after_latent_metadata_perturbation",
+        "predictions_unchanged_after_latent_metadata_perturbation",
+        "generated_image_bytes_unchanged_after_latent_metadata_perturbation",
+    ):
+        assert suite["synthetic_truth_firewall"][key] is True
     # The retired tangent-plane fixture is a regression guard only and never counts.
-    assert "regression guard" in suite["legacy_tangent_plane_fixture_role"]
-    geometry = suite["detector_geometry"]
+    guard = suite["regression_guard_legacy_tangent_plane_fixture"]
+    assert guard["diagnostic_only"] is True
+    geometry = guard["detector_geometry"]
     assert geometry["shape_yx"] == [3072, 3080]
     assert geometry["native_scale_arcsec_pixel"] == pytest.approx(1.0124)
     assert 0.882 <= geometry["tangent_footprint_width_deg"] <= 0.912
@@ -601,7 +590,7 @@ def test_full_phase06_sequential_fixture_holds_with_the_approved_physical_path_b
     assert geometry["local_pixel_backed_cutout_shape"] == [512, 512]
     assert geometry["products_have_independent_wcs_masks_times_fields_quadrants"] is True
     assert all(value > 1 for value in geometry["distinct_footprint_count_by_date"].values())
-    positive = suite["positive"]
+    positive = guard["positive"]
     assert positive["original_measured_member_count"] == 4
     assert positive["original_nonmember_diagnostic_measurement_count"] == 2
     assert positive["stage1_candidate_dates"] == ["2020-01-09", "2020-01-11"]
@@ -650,7 +639,7 @@ def test_full_phase06_sequential_fixture_holds_with_the_approved_physical_path_b
     assert gaia["all_holdout_hulls_contain_evaluation"] is True
     assert gaia["minimum_fit_count_by_quadrant"] >= 3
     assert gaia["minimum_holdout_count_by_quadrant"] >= 2
-    negative = suite["negative_variants"]
+    negative = guard["negative_variants"]
     assert negative["translated_control_end_to_end"]["passes"] is True
     assert negative["translated_control_end_to_end"]["control_mask_hole_censored"] is True
     assert negative["translated_control_end_to_end"]["nights_replayed_per_trial"] == [
