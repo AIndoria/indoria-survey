@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .accounting import campaign_accounting
 from .common import (
     NULL_REASON,
     PRESERVED_INDICES,
@@ -106,6 +107,7 @@ def merge(
             "reserved_original_grid_states": 0,
             "attempt_count": 0,
             "attempt": None,
+            "grid_job_stop": False,
         }
         record = None
         resource: dict[str, Any] = {}
@@ -157,6 +159,7 @@ def merge(
                 charged_original_grid_states=status["charged_original_grid_states"],
                 attempt_count=status["attempt"],
                 attempt=status["attempt"],
+                grid_job_stop=bool(status.get("grid_job_stop")),
             )
             if is_terminal(status["status"]):
                 worker_dir = Path(status["_worker_dir"])
@@ -220,8 +223,8 @@ def merge(
             }
         )
 
-    terminal = [is_terminal(r["status"]) for r in rows]
-    all_terminal = all(terminal)
+    accounting = campaign_accounting(rows, records, merged, roster)
+    execution_accounted_complete = accounting["execution_accounted_complete"]
     scientific_rows = [
         [
             r["execution_index"],
@@ -262,15 +265,16 @@ def merge(
     frozen.atomic_json(merged / "resource-ledger.json", {"rows": resource_rows})
 
     executed = [r for r in rows if r["status"] != "unexecuted"]
-    complete = len(executed) == len(rows) and all(
-        r["status"] in {"complete", "truth_invalid"} for r in rows
-    )
+    # The frozen _final_disposition receives the reviewed execution-accounting verdict, never
+    # the legacy serial predicate. Cell-level robust/structural predicates, the strict negative
+    # complete_valid rule and the noise veto are applied unchanged inside it.
     disposition = None
     partial_disposition = None
-    if all_terminal:
-        disposition = frozen.final_disposition(merged, rows, complete)
+    if execution_accounted_complete:
+        disposition = frozen.final_disposition(merged, rows, True)
     else:
         partial_disposition = "NULL PROTOCOL FEASIBILITY INCONCLUSIVE"
+    frozen.atomic_json(merged / "execution-accounting.json", accounting)
     prior = manifest["resource_limits"]["prior_charges"]
     campaign = {
         "schema": "phase06-package0-null-feasibility-campaign-v1",
@@ -279,7 +283,13 @@ def merge(
         "frozen_input_digests": frozen.verify_frozen_inputs(),
         "execution_count": len(rows),
         "executed_count": len(executed),
-        "complete": complete,
+        "execution_accounted_complete": execution_accounted_complete,
+        "all_required_executions_terminal": accounting["all_required_executions_terminal"],
+        "terminal_status_counts": accounting["terminal_status_counts"],
+        "legacy_serial_complete_predicate": accounting["legacy_serial_complete_predicate"],
+        "legacy_serial_predicate_note": accounting["legacy_serial_predicate_note"],
+        "disposition_completeness_contract": accounting["contract_version"],
+        "unaccounted_executions": accounting["unaccounted_executions"],
         "stop_reason": coordinator_report.get("stop_reason"),
         "ordered_execution_ledger_sha256": sha256_file(ledger_path),
         "scientific_ledger_sha256": scientific_ledger_sha,

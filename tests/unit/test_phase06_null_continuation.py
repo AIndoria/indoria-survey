@@ -23,6 +23,7 @@ import pytest
 import indoria
 import indoria.phase06.null_feasibility_study as study
 import indoria.phase06.null_feasibility_truth as truth
+from tools.phase06_null_continuation import accounting as acct
 from tools.phase06_null_continuation import cli
 from tools.phase06_null_continuation import coordinator as coord_mod
 from tools.phase06_null_continuation import launch_validation as lv
@@ -511,7 +512,17 @@ def test_draft_manifest_binds_frozen_evidence_and_is_not_launchable(tmp_path):
     with pytest.raises(ValueError, match="amendment_sha_missing"):
         validate_launchable(manifest)
     manifest["amendment_record_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="approval_record_sha_missing"):
+        validate_launchable(manifest)
+    manifest["continuation_approval_record_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="ruling_sha_missing"):
+        validate_launchable(manifest)
+    manifest["disposition_completeness"]["ruling_record_sha256"] = "c" * 64
     validate_launchable(manifest)
+    manifest["disposition_completeness"]["contract_version"] = "other"
+    with pytest.raises(ValueError, match="contract_mismatch"):
+        validate_launchable(manifest)
+    manifest["disposition_completeness"]["contract_version"] = acct.CONTRACT_VERSION
     verify_frozen_results(manifest, EV_RESULTS)
 
 
@@ -522,6 +533,7 @@ def test_preflight_refusals(tmp_path):
         pause_record_path=EV / "PAUSE-AT-N04-A-2026-11-19.json",
         results_dir=EV_RESULTS, roster=ROSTER, scheduler_repo="r", scheduler_commit="c" * 40,
         status="approved", amendment_record_sha256="a" * 64,
+        continuation_approval_record_sha256="b" * 64, disposition_ruling_sha256="c" * 64,
     )  # fmt: skip
     path = tmp_path / "m.json"
     path.write_text(json.dumps(manifest))
@@ -584,7 +596,9 @@ def test_scientific_hashes_invariant_under_finish_order_and_worker_count(tmp_pat
     for run in runs[1:]:
         assert run["campaign"]["scientific_ledger_sha256"] == base["scientific_ledger_sha256"]
         assert run["campaign"]["disposition_sha256"] == base["disposition_sha256"]
-    assert base["complete"] is True  # truth_invalid counts as terminal-complete in frozen logic
+    assert (
+        base["execution_accounted_complete"] is True
+    )  # truth_invalid counts as terminal-complete in frozen logic
     # launch orders genuinely differ between seeds for >1 worker
     orders = [tuple(e[1] for e in r["layer"].events if e[0] == "launch") for r in runs]
     if workers > 1:
@@ -618,7 +632,7 @@ def test_full_campaign_charging_barrier_ordering_and_no_duplicates(tmp_path):
     assert first_b >= finish_a - 5.0 - 1e-9  # barrier: B only after every A is terminal
     assert report["total_states_charged"] == 409_600 + 40 * 81_920 == 3_686_400
     assert campaign["total_charged_original_grid_states"] == 3_686_400
-    assert campaign["complete"] is True and campaign["disposition"] is not None
+    assert campaign["execution_accounted_complete"] is True and campaign["disposition"] is not None
     ledger = json.loads((run["cont"] / "merged" / "ordered-execution-ledger.json").read_text())
     idx = [r["execution_index"] for r in ledger["executions"]]
     assert idx == list(range(1, 45))  # sorted strictly by execution_index
@@ -636,7 +650,7 @@ def test_full_campaign_charging_barrier_ordering_and_no_duplicates(tmp_path):
     # frozen campaign keys are all present
     frozen_keys = {
         "schema", "manifest_sha256", "frozen_input_digests", "execution_count", "executed_count",
-        "complete", "stop_reason", "ordered_execution_ledger_sha256",
+        "execution_accounted_complete", "stop_reason", "ordered_execution_ledger_sha256",
         "total_charged_original_grid_states", "total_wall_seconds", "total_process_cpu_seconds",
         "total_process_tree_cpu_seconds", "prevalidation_charge", "executed_status_counts",
         "rss_bytes", "cgroup_memory_peak_bytes", "swap_bytes", "incremental_disk_bytes",
@@ -681,7 +695,7 @@ def test_cancellation_terminates_all_and_admits_nothing_new(tmp_path):
     assert set(statuses) == set(launched)
     assert any(v == "stopped_incomplete" for v in statuses.values())
     assert report["never_launched"] == sorted(set(range(5, 45)) - set(launched))
-    assert campaign["complete"] is False and campaign["disposition"] is None
+    assert campaign["execution_accounted_complete"] is False and campaign["disposition"] is None
     assert campaign["partial_campaign_disposition"] == "NULL PROTOCOL FEASIBILITY INCONCLUSIVE"
     ledger = json.loads((run["cont"] / "merged" / "ordered-execution-ledger.json").read_text())
     assert any(r["status"] == "stopped_incomplete" for r in ledger["executions"])
@@ -701,7 +715,7 @@ def test_execution_failure_stops_campaign_without_retry(tmp_path):
     record = json.loads(next((run["cont"] / "workers").glob("w*/cells/N07-A.json")).read_text())
     assert record["identity"]["status"] == "execution_failure"
     assert record["identity"]["failure_reason"] == "ValueError:boom"
-    assert run["campaign"]["complete"] is False
+    assert run["campaign"]["execution_accounted_complete"] is False
     assert len(report["never_launched"]) > 0
 
 
@@ -711,7 +725,10 @@ def test_infrastructure_failure_without_status_is_stopped_incomplete(tmp_path):
     assert report["stop_reason"].startswith("infrastructure_failure:execution_8")
     assert run["coordinator"].terminal[8]["status"] == "stopped_incomplete"
     assert report["launch_order"].count(8) == 1  # never retried
-    assert run["campaign"]["complete"] is False and run["campaign"]["disposition"] is None
+    assert (
+        run["campaign"]["execution_accounted_complete"] is False
+        and run["campaign"]["disposition"] is None
+    )
 
 
 # ------------------------------------------------------------ admission rule
@@ -752,7 +769,7 @@ def test_admission_refusal_waits_for_inflight_then_admits_later(tmp_path):
                  aggregate_cpu_seconds=prior + 4500.0)  # fmt: skip
     run = run_campaign(tmp_path, seed=1, limits=lim)
     report, layer = run["report"], run["layer"]
-    assert report["stop_reason"] is None and run["campaign"]["complete"] is True
+    assert report["stop_reason"] is None and run["campaign"]["execution_accounted_complete"] is True
     refused = [e for e in report["admission_log"] if e["refused"]]
     assert refused and all(e["inflight"] > 0 for e in refused)  # waited, did not stop
     assert _max_concurrency(layer) == 3  # (inflight + 1) * 1200 <= 4500 - cpu_used
@@ -773,7 +790,10 @@ def test_admission_refusal_with_nothing_inflight_stops_cleanly_leaving_unexecute
     by_index = {r["execution_index"]: r["status"] for r in ledger["executions"]}
     assert all(by_index[i] == "unexecuted" for i in range(5, 45))  # never started
     assert "stopped_incomplete" not in by_index.values()
-    assert run["campaign"]["complete"] is False and run["campaign"]["disposition"] is None
+    assert (
+        run["campaign"]["execution_accounted_complete"] is False
+        and run["campaign"]["disposition"] is None
+    )
 
 
 def test_admission_follows_preassigned_lists_strictly(tmp_path):
@@ -1072,7 +1092,7 @@ def test_max_fallback_only_when_slice_read_unavailable_and_is_flagged(tmp_path):
 def test_scope_readback_mismatch_stops_campaign(tmp_path):
     run = run_campaign(tmp_path, seed=1, bad_readback={"u-w0-e5"})
     assert run["report"]["stop_reason"].startswith("enforcement_readback_failed:execution_5")
-    assert run["campaign"]["complete"] is False
+    assert run["campaign"]["execution_accounted_complete"] is False
 
 
 def test_oom_kill_is_named_in_the_infrastructure_stop_reason(tmp_path):
@@ -1164,7 +1184,7 @@ def test_failed_launch_validation_aborts_before_any_science(tmp_path):
     report = run["report"]
     assert report["stop_reason"].startswith("launch_validation_failed:")
     assert report["launch_order"] == [] and not any(e[0] == "launch" for e in run["layer"].events)
-    assert run["campaign"]["complete"] is False
+    assert run["campaign"]["execution_accounted_complete"] is False
 
 
 def test_passing_validation_cpu_is_charged_to_the_aggregate(tmp_path):
@@ -1219,3 +1239,273 @@ def test_merged_cells_hold_exactly_44_records_with_n05_attempt_2_only(tmp_path):
 def test_smoke_payload_never_imports_indoria():
     source = (Path(cli.__file__).parent / "smoke_payload.py").read_text()
     assert "import indoria" not in source and "from indoria" not in source
+
+
+# ============================================================ disposition-completeness conformance
+
+N04_INDEX = 4
+
+
+def _geometry(sidecar_sha):
+    dates = {
+        d: {"union": {"status": "certified", "within_two_degree_corridor": True},
+            "metadata": {"calibration_passed": True}}
+        for d in ("2026-09-14", "2026-09-16")
+    }  # fmt: skip
+    return {"dates": dates, "sidecar_sha256": sidecar_sha}
+
+
+def _scientific_record(kind, cell, noise, index, sidecar_sha):
+    status = {"invalid": "truth_invalid", "n04": "geometry_uncertifiable"}.get(kind, "complete")
+    valid = kind != "invalid"
+    record = {
+        "schema": "phase06-package0-null-feasibility-cell-v2",
+        "identity": {"execution_index": index, "cell_id": cell.cell_id, "noise_id": noise,
+                     "status": status,
+                     "failure_reason": None if status == "complete" else f"reason:{status}"},
+        "truth": {"cell_id": cell.cell_id, "validity": "valid" if valid else "invalid",
+                  "reason": None if valid else "invalid_truth",
+                  "measured_input_sha256": canonical_sha256([cell.cell_id, noise])},
+        "fits": None if not valid else {
+            "128": {"cells_attempted": 16384, "cpu_seconds": 1.0},
+            "256": {"cells_attempted": 65536, "cpu_seconds": 2.0,
+                    "covariance_status_counts": {"unavailable": 0}}},
+        "geometry": None if not valid else _geometry(sidecar_sha),
+        "null": None,
+        "resources": {"charged_original_grid_states": 81920 if valid else 0},
+    }  # fmt: skip
+    if kind == "n04":
+        record["geometry"] = {"dates": {}, "failure": "geometry_uncertifiable",
+                              "sidecar_sha256": sidecar_sha}  # fmt: skip
+    if kind == "robust":
+        record["null"] = {"null_mode": truth_mode_value(), "recount_matches": True,
+                          "production_valid_time_permutation_count": 12,
+                          "translated_placement_count": 0, "support_only_combined_count": 0,
+                          "minimum_Q_m_overall": 1.2, "binding_mode": None}  # fmt: skip
+    if kind == "structural":
+        record["null"] = {
+            "null_mode": "stop", "recount_matches": True,
+            "production_valid_time_permutation_count": 0, "translated_placement_count": 0,
+            "support_only_combined_count": 12, "minimum_Q_m_overall": 0.9,
+            "binding_mode": {"binding_mode_blocks_every_supported_mapping": True,
+                             "boundary_ledger": {"status": "resolved", "boundary_class": "x",
+                                                 "exposed_faces": []}}}  # fmt: skip
+    return record
+
+
+def truth_mode_value():
+    from indoria.phase06.geometry import NullMode
+
+    return NullMode.TIME_PERMUTATION.value
+
+
+def build_scenario(tmp, default_kind, overrides=None):
+    """44 persisted, hash-bound records (kinds: robust, structural, n04, invalid)."""
+
+    overrides = overrides or {}
+    cells = {(c.cell_id, n): c for c, n in study._roster()}
+    rows = []
+    records = {}
+    for index, (cell_id, noise) in enumerate(ROSTER, start=1):
+        cell = cells[(cell_id, noise)]
+        kind = overrides.get(index, default_kind)
+        if index == N04_INDEX and index not in overrides:
+            kind = "n04"
+        side = {"k": canonical_sha256([cell_id, noise, "sidecar"])}
+        sidecar_sha = None
+        if kind != "invalid":
+            sidecar_sha = study._atomic_gzip_json(
+                tmp / "sidecars" / f"{cell_id}-{noise}.json.gz", side, accounting_root=tmp
+            )
+        record = _scientific_record(kind, cell, noise, index, sidecar_sha)
+        digest = study._atomic_json(
+            tmp / "cells" / f"{cell_id}-{noise}.json", record, accounting_root=tmp
+        )
+        rows.append({"execution_index": index, "cell_id": cell_id, "noise_id": noise,
+                     "status": record["identity"]["status"], "record_sha256": digest,
+                     "sidecar_sha256": sidecar_sha, "grid_job_stop": False})  # fmt: skip
+        records[index] = record
+    return rows, records
+
+
+def _decide(tmp, rows, records):
+    accounting = acct.campaign_accounting(rows, records, tmp, ROSTER)
+    disposition = study._final_disposition(tmp, rows, accounting["execution_accounted_complete"])
+    return accounting, disposition
+
+
+def test_n04_terminal_uncertifiable_is_execution_accounted_and_does_not_bar_positive(tmp_path):
+    rows, records = build_scenario(tmp_path, "robust")
+    assert records[N04_INDEX]["identity"]["status"] == "geometry_uncertifiable"
+    assert study._classify(records[N04_INDEX]) == "threshold/other"
+    accounting, disposition = _decide(tmp_path, rows, records)
+    assert accounting["execution_accounted_complete"] is True
+    assert accounting["all_required_executions_terminal"] is True
+    assert accounting["legacy_serial_complete_predicate"] is False  # historical diagnostic only
+    assert accounting["terminal_status_counts"] == {"complete": 43, "geometry_uncertifiable": 1}
+    assert disposition["passing_stable_block_count"] >= 1
+    assert all("N04" not in block["cell_ids"] for block in disposition["passing_stable_blocks"])
+    assert disposition["disposition"] == "PROSPECTIVE FIXTURE REGION SUPPORTED"
+    # the N04 record itself is untouched by the correction
+    assert rows[N04_INDEX - 1]["status"] == "geometry_uncertifiable"
+
+
+def test_n04_still_bars_the_negative_disposition(tmp_path):
+    rows, records = build_scenario(tmp_path, "structural")
+    accounting, disposition = _decide(tmp_path, rows, records)
+    assert accounting["execution_accounted_complete"] is True
+    assert disposition["passing_stable_block_count"] == 0
+    assert (
+        disposition["negative_template_checks"]["east"]["all_truth_valid_complete_and_certified"]
+        is False
+    )
+    assert disposition["negative_structural_rule_satisfied"] is False
+    assert disposition["disposition"] == "NULL PROTOCOL FEASIBILITY INCONCLUSIVE"
+    assert disposition["study_complete"] is True
+
+
+def test_negative_control_scenario_passes_when_n04_is_certified(tmp_path):
+    rows, records = build_scenario(tmp_path, "structural", overrides={N04_INDEX: "structural"})
+    accounting, disposition = _decide(tmp_path, rows, records)
+    assert accounting["execution_accounted_complete"] is True
+    assert disposition["disposition"].startswith("NULL PROTOCOL AMENDMENT SUPPORTED")
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["running", "started", "stopped_incomplete", "execution_failure", "unexecuted",
+     "grid_job_limit_exceeded", "timeout_incomplete", "something_new"],
+)  # fmt: skip
+def test_non_accounted_statuses_make_the_campaign_globally_incomplete(tmp_path, status):
+    rows, records = build_scenario(tmp_path, "robust")
+    rows[9]["status"] = status
+    records[10]["identity"]["status"] = status
+    accounting, disposition = _decide(tmp_path, rows, records)
+    assert accounting["execution_accounted_complete"] is False
+    assert "10" in accounting["unaccounted_executions"]
+    assert disposition["disposition"] == "NULL PROTOCOL FEASIBILITY INCONCLUSIVE"
+    assert disposition["study_complete"] is False
+
+
+def test_missing_record_or_hash_is_globally_incomplete(tmp_path):
+    rows, records = build_scenario(tmp_path, "robust")
+    records[12] = None
+    accounting = acct.campaign_accounting(rows, records, tmp_path, ROSTER)
+    assert accounting["execution_accounted_complete"] is False
+    assert "missing_record_or_hash" in accounting["unaccounted_executions"]["12"]
+    rows, records = build_scenario(tmp_path / "b", "robust")
+    rows[11]["record_sha256"] = None
+    assert (
+        acct.campaign_accounting(rows, records, tmp_path / "b", ROSTER)[
+            "execution_accounted_complete"
+        ]
+        is False
+    )
+
+
+def test_tampered_record_hash_and_sidecar_hash_are_rejected(tmp_path):
+    rows, records = build_scenario(tmp_path, "robust")
+    rows[20]["record_sha256"] = "0" * 64
+    accounting = acct.campaign_accounting(rows, records, tmp_path, ROSTER)
+    assert "record_hash_mismatch" in accounting["unaccounted_executions"]["21"]
+    rows, records = build_scenario(tmp_path / "c", "robust")
+    (tmp_path / "c" / "sidecars" / "N07-A.json.gz").write_bytes(b"tampered")
+    accounting = acct.campaign_accounting(rows, records, tmp_path / "c", ROSTER)
+    assert "sidecar_hash_mismatch" in accounting["unaccounted_executions"]["7"]
+
+
+def test_identity_mismatch_and_grid_job_stop_are_rejected(tmp_path):
+    rows, records = build_scenario(tmp_path, "robust")
+    records[6]["identity"]["cell_id"] = "N99"
+    rows[14]["grid_job_stop"] = True
+    accounting = acct.campaign_accounting(rows, records, tmp_path, ROSTER)
+    assert "record_identity_mismatch" in accounting["unaccounted_executions"]["6"]
+    assert "grid_job_resource_stop" in accounting["unaccounted_executions"]["15"]
+
+
+def test_truth_invalid_terminal_cell_counts_as_execution_complete(tmp_path):
+    rows, records = build_scenario(tmp_path, "robust", overrides={10: "invalid", 37: "invalid"})
+    accounting = acct.campaign_accounting(rows, records, tmp_path, ROSTER)
+    assert accounting["execution_accounted_complete"] is True
+    assert accounting["terminal_status_counts"]["truth_invalid"] == 2
+    # a truth_invalid record without an invalid truth row is not prospectively valid
+    records[10]["truth"]["validity"] = "valid"
+    bad = acct.campaign_accounting(rows, records, tmp_path, ROSTER)
+    assert (
+        "truth_invalid_without_prospective_invalid_truth_row" in bad["unaccounted_executions"]["10"]
+    )
+
+
+def test_status_vocabulary_is_explicit_and_covers_the_frozen_path():
+    source = inspect.getsource(study._run_execution) + inspect.getsource(study.run_study)
+    import re
+
+    emitted = set(re.findall(r'identity"\]\["status"\] = "([a-z_0-9]+)"', source))
+    emitted |= set(re.findall(r'"status": "(execution_failure|started|running)"', source))
+    assert emitted
+    for status in emitted:
+        assert (
+            status in acct.TERMINAL_SCIENTIFIC_STATUSES or status in acct.NOT_ACCOUNTED_STATUSES
+        ), status
+    assert not acct.TERMINAL_SCIENTIFIC_STATUSES & acct.NOT_ACCOUNTED_STATUSES
+    assert acct.legacy_serial_complete_predicate.__doc__ and "never used" in (
+        acct.legacy_serial_complete_predicate.__doc__
+    )
+
+
+def test_merge_persists_accounting_evidence_and_does_not_use_the_legacy_predicate(tmp_path):
+    run = run_campaign(tmp_path, seed=2, invalid={"N10"})
+    campaign = run["campaign"]
+    assert campaign["execution_accounted_complete"] is True
+    assert campaign["all_required_executions_terminal"] is True
+    assert campaign["legacy_serial_complete_predicate"] is True  # fakes have no N04 here
+    assert campaign["terminal_status_counts"]["truth_invalid"] >= 1
+    assert (
+        "not the reviewed execution-completeness contract"
+        in campaign["legacy_serial_predicate_note"]
+    )
+    assert campaign["disposition_completeness_contract"] == acct.CONTRACT_VERSION
+    (call,) = run["disposition_calls"]
+    assert call["complete"] is True
+    stored = json.loads((run["cont"] / "merged" / "execution-accounting.json").read_text())
+    assert stored["execution_accounted_complete"] is True
+
+
+# ------------------------------------------------------------ scientific hash projection
+def _hash_frozen():
+    return make_frozen()
+
+
+def test_scientific_hash_ignores_resources_and_fit_cpu_but_not_science(tmp_path):
+    _rows, records = build_scenario(tmp_path, "robust")
+    record = records[7]
+    frozen = _hash_frozen()
+    base = merge_mod.scientific_record_sha256(record, frozen)
+    other = json.loads(json.dumps(record))
+    other["resources"] = {"scheduling": "different", "wall": 123.0}
+    other["fits"]["128"]["cpu_seconds"] = 99.0
+    other["fits"]["256"]["cpu_seconds"] = 77.0
+    assert merge_mod.scientific_record_sha256(other, frozen) == base
+    for path, value in (
+        (("identity", "status"), "geometry_uncertifiable"),
+        (("identity", "failure_reason"), "changed"),
+        (("fits", "128", "cells_attempted"), 1),
+        (("fits", "256", "covariance_status_counts", "unavailable"), 5),
+        (("geometry", "dates", "2026-09-14", "union", "status"), "uncertified"),
+        (("null", "minimum_Q_m_overall"), 1.3),
+        (("null", "production_valid_time_permutation_count"), 11),
+        (("truth", "validity"), "invalid"),
+        (("geometry", "sidecar_sha256"), "f" * 64),
+    ):
+        changed = json.loads(json.dumps(record))
+        target = changed
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = value
+        assert merge_mod.scientific_record_sha256(changed, frozen) != base, path
+    # only these two things are removed
+    projected = merge_mod.scientific_projection(record)
+    assert "resources" not in projected
+    assert set(projected) == set(record) - {"resources"}
+    assert all("cpu_seconds" not in v for v in projected["fits"].values())
+    assert set(projected["fits"]["256"]) == set(record["fits"]["256"]) - {"cpu_seconds"}

@@ -69,7 +69,13 @@ def cmd_manifest_draft(args) -> int:
         roster=_roster_pairs(frozen),
         scheduler_repo=args.scheduler_repo,
         scheduler_commit=args.scheduler_commit,
+        status=args.status,
+        amendment_record_sha256=args.amendment_sha256,
+        continuation_approval_record_sha256=args.approval_sha256,
+        disposition_ruling_sha256=args.ruling_sha256,
     )
+    if args.status == "approved":
+        validate_launchable(manifest)
     print(write_manifest(args.out, manifest))
     return 0
 
@@ -166,8 +172,15 @@ def cmd_launch(args) -> int:
         frozen=frozen, manifest=manifest, original_results=args.results,
         continuation_dir=out, coordinator_report=report, manifest_path=manifest_path,
     )  # fmt: skip
-    print(json.dumps({"stop_reason": report["stop_reason"], "complete": campaign["complete"]}))
-    return 0 if campaign["complete"] else 2
+    print(
+        json.dumps(
+            {
+                "stop_reason": report["stop_reason"],
+                "execution_accounted_complete": campaign["execution_accounted_complete"],
+            }
+        )
+    )
+    return 0 if campaign["execution_accounted_complete"] else 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
     draft.add_argument("--scheduler-repo", required=True)
     draft.add_argument("--scheduler-commit", required=True)
     draft.add_argument("--out", required=True, type=Path)
+    draft.add_argument("--status", default="draft_unapproved")
+    draft.add_argument("--amendment-sha256", default=None)
+    draft.add_argument("--approval-sha256", default=None)
+    draft.add_argument("--ruling-sha256", default=None)
     draft.set_defaults(func=cmd_manifest_draft)
     launch = sub.add_parser("launch")
     launch.add_argument("--manifest", required=True, type=Path)

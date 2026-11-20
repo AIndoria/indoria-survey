@@ -7,6 +7,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .accounting import (
+    CONTRACT_VERSION,
+    LEGACY_NOTE,
+    NOT_ACCOUNTED_STATUSES,
+    TERMINAL_SCIENTIFIC_STATUSES,
+)
 from .assignment import build_assignment, verify_assignment
 from .common import (
     CONTINUATION_SCHEMA,
@@ -43,6 +49,8 @@ def build_manifest(
     scheduler_commit: str,
     scheduler_path: str = "tools/phase06_null_continuation",
     amendment_record_sha256: str | None = None,
+    continuation_approval_record_sha256: str | None = None,
+    disposition_ruling_sha256: str | None = None,
     status: str = "draft_unapproved",
 ) -> dict[str, Any]:
     original = json.loads(Path(original_manifest_path).read_text("utf-8"))
@@ -73,6 +81,24 @@ def build_manifest(
         "status": status,
         "statement": STATEMENT,
         "amendment_record_sha256": amendment_record_sha256,
+        "continuation_approval_record_sha256": continuation_approval_record_sha256,
+        "disposition_completeness": {
+            "contract_version": CONTRACT_VERSION,
+            "ruling": "GLOBAL COMPLETE BOOLEAN IS A DISPOSITION-CONFORMANCE BUG",
+            "ruling_record_sha256": disposition_ruling_sha256,
+            "campaign_completeness_argument": "execution_accounted_complete",
+            "frozen_final_disposition_modified": False,
+            "terminal_scientific_statuses": sorted(TERMINAL_SCIENTIFIC_STATUSES),
+            "not_accounted_statuses": sorted(NOT_ACCOUNTED_STATUSES),
+            "legacy_serial_predicate": LEGACY_NOTE,
+        },
+        "scientific_projection": {
+            "definition": "canonical cell record with the entire resources subtree and "
+            "fits.{128,256}.cpu_seconds removed; no other field removed",
+            "scientific_record_sha256": "projection hash per execution",
+            "scientific_ledger_sha256": "index-ordered scientific columns",
+            "resource_ledger_sha256": "persisted separately",
+        },
         "original_manifest_path": str(Path(original_manifest_path).resolve()),
         "original_manifest_sha256": sha256_file(original_manifest_path),
         "pause_record_path": str(Path(pause_record_path).resolve()),
@@ -153,6 +179,16 @@ def validate_launchable(manifest: dict[str, Any]) -> None:
         raise ValueError("continuation_manifest_science_commit_not_frozen")
     if manifest.get("statement") != STATEMENT:
         raise ValueError("continuation_manifest_statement_missing")
+    for key in ("continuation_approval_record_sha256",):
+        value = manifest.get(key)
+        if not isinstance(value, str) or len(value) != 64:
+            raise ValueError("continuation_manifest_approval_record_sha_missing")
+    completeness = manifest.get("disposition_completeness") or {}
+    if completeness.get("contract_version") != CONTRACT_VERSION:
+        raise ValueError("continuation_manifest_disposition_completeness_contract_mismatch")
+    ruling = completeness.get("ruling_record_sha256")
+    if not isinstance(ruling, str) or len(ruling) != 64:
+        raise ValueError("continuation_manifest_disposition_ruling_sha_missing")
 
 
 def verify_frozen_results(manifest: dict[str, Any], results_dir: Path) -> None:
