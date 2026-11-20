@@ -1,9 +1,8 @@
-"""Real systemd/cgroup/bwrap layer. Not exercised by tests (needs a user systemd manager)."""
+"""Real systemd/cgroup/bwrap layer (user manager; cpuset is not delegated, so pin via taskset)."""
 
 from __future__ import annotations
 
 import os
-import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -14,6 +13,7 @@ from .common import GIB
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 SCOPE_MEMORY_MAX = 4 * GIB
 SLICE_MEMORY_MAX = 12 * GIB
+ANCHOR_MEMORY_MAX = 64 * 1024**2
 THREAD_KEYS = (
     "OPENBLAS_NUM_THREADS",
     "OMP_NUM_THREADS",
@@ -21,17 +21,22 @@ THREAD_KEYS = (
     "NUMEXPR_NUM_THREADS",
     "NUMBA_NUM_THREADS",
 )
-WORKER_CPU_BASE = 1  # worker k -> CPU k+1 (CPUs 1..6); coordinator scope uses CPU 7
+WORKER_CPU_BASE = 1  # worker k -> CPU k+1 (CPUs 1..6); coordinator uses CPU 7
 COORDINATOR_CPU = 7
+EXPECTED_SCOPE = {"memory.max": SCOPE_MEMORY_MAX, "memory.swap.max": 0, "cpu.max": "100000 100000"}
+EXPECTED_SLICE = {"memory.max": SLICE_MEMORY_MAX, "memory.swap.max": 0, "cpu.max": "600000 100000"}
 
 
-def scope_properties(worker: int) -> list[str]:
+def worker_cpu(worker: int) -> int:
+    return WORKER_CPU_BASE + worker
+
+
+def scope_properties() -> list[str]:
     return [
         f"MemoryMax={SCOPE_MEMORY_MAX}",
         "MemorySwapMax=0",
         "CPUQuota=100%",
         "IPAddressDeny=any",
-        f"AllowedCPUs={WORKER_CPU_BASE + worker}",
     ]
 
 
@@ -44,13 +49,82 @@ def slice_properties() -> list[str]:
     ]
 
 
+def anchor_properties() -> list[str]:
+    return [f"MemoryMax={ANCHOR_MEMORY_MAX}", "MemorySwapMax=0", "IPAddressDeny=any"]
+
+
 def coordinator_scope_argv(unit: str, command: list[str]) -> list[str]:
     return [
         "systemd-run", "--user", "--scope", "--unit", unit,
         "--property=MemoryMax=2147483648", "--property=MemorySwapMax=0",
-        "--property=IPAddressDeny=any", f"--property=AllowedCPUs={COORDINATOR_CPU}",
-        "--", *command,
+        "--property=IPAddressDeny=any",
+        "--", "taskset", "-c", str(COORDINATOR_CPU), *command,
     ]  # fmt: skip
+
+
+def bwrap_prefix(
+    *,
+    worker_dir: Path,
+    cache: Path,
+    env: dict[str, str],
+    chdir: Path,
+    wheel_dir: Path | None = Path("/tmp/phase06-package0-wheel-sealed"),
+) -> list[str]:
+    argv = [
+        "bwrap", "--unshare-net", "--die-with-parent", "--new-session",
+        "--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--bind", str(worker_dir), str(worker_dir),
+        "--bind", str(cache), str(cache),
+    ]  # fmt: skip
+    if wheel_dir is not None:
+        argv += ["--ro-bind", str(wheel_dir), str(wheel_dir)]
+    for key, value in env.items():
+        argv += ["--setenv", key, value]
+    return [*argv, "--chdir", str(chdir), "--"]
+
+
+def science_env(scheduler_root: Path, code_repo: Path, cache: Path) -> dict[str, str]:
+    return {
+        "PYTHONPATH": f"{scheduler_root}:{code_repo / 'src'}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "NUMBA_CACHE_DIR": str(cache / "numba"),
+        "ASTROPY_CACHE_DIR": str(cache / "astropy"),
+        "XDG_CACHE_HOME": str(cache),
+        "HOME": str(cache / "home"),
+        **{key: "1" for key in THREAD_KEYS},
+    }
+
+
+def scope_spec(
+    *,
+    unit: str,
+    slice_name: str,
+    worker: int,
+    cpu: int,
+    worker_dir: Path,
+    cache: Path,
+    env: dict[str, str],
+    chdir: Path,
+    inner: list[str],
+    wheel_dir: Path | None = Path("/tmp/phase06-package0-wheel-sealed"),
+    properties: list[str] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    prefix = bwrap_prefix(
+        worker_dir=worker_dir, cache=cache, env=env, chdir=chdir, wheel_dir=wheel_dir
+    )
+    return {
+        "unit": unit,
+        "slice": slice_name,
+        "worker": worker,
+        "cpu": cpu,
+        "properties": properties if properties is not None else scope_properties(),
+        "argv": ["taskset", "-c", str(cpu), *prefix, *inner],
+        "env": env,
+        "cache_dirs": [str(cache / n) for n in ("numba", "astropy", "home")],
+        "worker_dir": str(worker_dir),
+        **extra,
+    }
 
 
 def build_worker_command(
@@ -68,43 +142,40 @@ def build_worker_command(
 ) -> dict[str, Any]:
     worker = row["worker"]
     cache = cache_root / f"w{worker}"
-    unit = f"phase06-p0-cont-{study_id}-w{worker}-e{row['execution_index']:02d}"
-    env = {
-        "PYTHONPATH": f"{scheduler_root}:{code_repo / 'src'}",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "NUMBA_CACHE_DIR": str(cache / "numba"),
-        "ASTROPY_CACHE_DIR": str(cache / "astropy"),
-        "XDG_CACHE_HOME": str(cache),
-        "HOME": str(cache / "home"),
-        **{key: "1" for key in THREAD_KEYS},
-    }
-    bwrap = [
-        "bwrap", "--unshare-net", "--die-with-parent", "--new-session",
-        "--ro-bind", "/", "/", "--dev", "/dev", "--tmpfs", "/tmp",
-        "--bind", str(worker_dir), str(worker_dir),
-        "--bind", str(cache), str(cache),
-        "--ro-bind", str(wheel_dir), str(wheel_dir),
-    ]  # fmt: skip
-    for key, value in env.items():
-        bwrap += ["--setenv", key, value]
-    bwrap += [
-        "--chdir", str(scheduler_root), "--", python, "-m",
-        "tools.phase06_null_continuation.worker_entry",
+    inner = [
+        python, "-m", "tools.phase06_null_continuation.worker_entry",
         "--continuation-manifest", str(continuation_manifest),
         "--execution-index", str(row["execution_index"]),
         "--worker", str(worker), "--worker-dir", str(worker_dir),
+        "--pinned-cpu", str(worker_cpu(worker)),
     ]  # fmt: skip
-    return {
-        "unit": unit,
-        "slice": slice_name,
-        "worker": worker,
-        "execution_index": row["execution_index"],
-        "properties": scope_properties(worker),
-        "argv": bwrap,
-        "env": env,
-        "cache_dirs": [str(cache / n) for n in ("numba", "astropy", "home")],
-        "worker_dir": str(worker_dir),
-    }
+    return scope_spec(
+        unit=f"phase06-p0-cont-{study_id}-w{worker}-e{row['execution_index']:02d}",
+        slice_name=slice_name, worker=worker, cpu=worker_cpu(worker), worker_dir=worker_dir,
+        cache=cache, env=science_env(scheduler_root, code_repo, cache), chdir=scheduler_root,
+        inner=inner, wheel_dir=wheel_dir, execution_index=row["execution_index"], kind="execution",
+    )  # fmt: skip
+
+
+def prepare_worker_dirs(spec: dict[str, Any]) -> None:
+    """Create the worker dir and its private (empty, never seeded) numba/astropy/home caches."""
+    for directory in (spec["worker_dir"], *spec["cache_dirs"]):
+        Path(directory).mkdir(parents=True, exist_ok=True)
+
+
+def verify_limits(readback: dict[str, Any] | None, expected: dict[str, Any]) -> list[str]:
+    if readback is None:
+        return ["readback_unavailable"]
+    problems = [
+        f"{key}:{readback.get(key)!r}!={value!r}"
+        for key, value in expected.items()
+        if readback.get(key) != value
+    ]
+    if not readback.get("pids"):
+        problems.append("no_pid_membership")
+    if "0.0.0.0/0" not in str(readback.get("IPAddressDeny", "")):
+        problems.append(f"IPAddressDeny:{readback.get('IPAddressDeny')!r}")
+    return problems
 
 
 class _Handle:
@@ -120,6 +191,8 @@ class SystemdLayer:
         self.slice_name = slice_name
         self._paths: dict[str, Path] = {}
         self._coord = coordinator_cgroup or self._own_cgroup()
+        self._anchor: subprocess.Popen | None = None
+        self._anchor_unit: str | None = None
 
     @staticmethod
     def _own_cgroup() -> Path:
@@ -151,9 +224,28 @@ class SystemdLayer:
         self._systemctl("start", self.slice_name)
         self._systemctl("set-property", "--runtime", self.slice_name, *slice_properties())
 
+    def start_anchor(self) -> None:
+        """Keep the study slice alive (negligible-CPU sleeper) until the final accounting read."""
+        self._anchor_unit = self.slice_name.removesuffix(".slice") + "-anchor"
+        argv = ["systemd-run", "--user", "--scope", "--slice", self.slice_name]
+        argv += ["--unit", self._anchor_unit]
+        argv += [f"--property={p}" for p in anchor_properties()] + ["--", "sleep", "infinity"]
+        self._anchor = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self._cgroup(self.slice_name) is None:
+            time.sleep(0.05)
+
+    def stop_anchor(self) -> None:
+        if self._anchor_unit:
+            self.terminate_scope(self._anchor_unit)
+        if self._anchor is not None:
+            try:
+                self._anchor.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._anchor.kill()
+
     def launch(self, spec: dict[str, Any]) -> _Handle:
-        for directory in (spec["worker_dir"], *spec["cache_dirs"]):
-            Path(directory).mkdir(parents=True, exist_ok=True)
+        prepare_worker_dirs(spec)
         argv = [
             "systemd-run",
             "--user",
@@ -168,8 +260,9 @@ class SystemdLayer:
         return _Handle(spec["unit"], proc)
 
     def terminate_scope(self, unit: str) -> None:
+        name = unit if unit.endswith(".scope") else unit + ".scope"
         subprocess.run(
-            ["systemctl", "--user", "kill", "--signal=KILL", "--kill-whom=all", unit + ".scope"],
+            ["systemctl", "--user", "kill", "--signal=KILL", "--kill-whom=all", name],
             capture_output=True, timeout=10, check=False,
         )  # fmt: skip
 
@@ -197,6 +290,41 @@ class SystemdLayer:
         except ValueError:
             return None
 
+    def _readback(self, unit: str, deadline_s: float = 5.0) -> dict[str, Any] | None:
+        deadline = time.monotonic() + deadline_s
+        path = None
+        while time.monotonic() < deadline:
+            path = self._cgroup(unit)
+            if path is not None:
+                break
+            time.sleep(0.02)
+        if path is None:
+            return None
+        out: dict[str, Any] = {}
+        for name in ("memory.max", "memory.swap.max"):
+            text = (self._read(path, name) or "").strip()
+            out[name] = int(text) if text.isdigit() else text
+        out["cpu.max"] = (self._read(path, "cpu.max") or "").strip()
+        out["pids"] = sorted(self._pids(path))
+        try:
+            shown = self._systemctl("show", unit, "--property=IPAddressDeny")
+            out["IPAddressDeny"] = shown.strip().partition("=")[2]
+        except (OSError, subprocess.SubprocessError):
+            out["IPAddressDeny"] = None
+        return out
+
+    def readback(self, unit: str) -> dict[str, Any] | None:
+        return self._readback(unit if unit.endswith(".scope") else unit + ".scope")
+
+    def readback_slice(self) -> dict[str, Any] | None:
+        return self._readback(self.slice_name)
+
+    def _pids(self, path: Path) -> set[int]:
+        pids: set[int] = set()
+        for procs in [path, *[p for p in path.rglob("*") if p.is_dir()]]:
+            pids.update(int(v) for v in (self._read(procs, "cgroup.procs") or "").split())
+        return pids
+
     def scope_cpu_seconds(self, unit: str) -> float | None:
         return self._cpu(self._cgroup(unit + ".scope"))
 
@@ -206,14 +334,30 @@ class SystemdLayer:
     def scope_swap_current(self, unit: str) -> int | None:
         return self._int(unit + ".scope", "memory.swap.current")
 
+    def scope_result(self, unit: str) -> str | None:
+        """systemd ``Result`` of a (possibly failed) scope, e.g. ``oom-kill`` or ``success``."""
+        try:
+            shown = self._systemctl("show", unit + ".scope", "--property=Result")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return shown.strip().partition("=")[2] or None
+
+    def reset_failed(self, unit: str) -> None:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", unit + ".scope"],
+            capture_output=True, timeout=10, check=False,
+        )  # fmt: skip
+
+    def scope_oom_kills(self, unit: str) -> int | None:
+        path = self._cgroup(unit + ".scope")
+        for row in ((self._read(path, "memory.events") if path else None) or "").splitlines():
+            if row.startswith("oom_kill "):
+                return int(row.split()[1])
+        return None
+
     def scope_root_pids(self, unit: str) -> set[int]:
         path = self._cgroup(unit + ".scope")
-        pids: set[int] = set()
-        if path:
-            for procs in [path, *[p for p in path.rglob("*") if p.is_dir()]]:
-                text = self._read(procs, "cgroup.procs")
-                pids.update(int(v) for v in (text or "").split())
-        return pids
+        return self._pids(path) if path else set()
 
     def slice_cpu_seconds(self) -> float | None:
         return self._cpu(self._cgroup(self.slice_name))
@@ -254,6 +398,3 @@ def mem_available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int:
         if row.startswith("MemAvailable:"):
             return int(row.split()[1]) * 1024
     raise RuntimeError("meminfo_missing_memavailable")
-
-
-__all__ = ["SystemdLayer", "build_worker_command", "shlex"]

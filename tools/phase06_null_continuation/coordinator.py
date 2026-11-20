@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .common import GIB, GRID_JOB_SECONDS, atomic_json_file
+from .systemd_layer import EXPECTED_SCOPE, verify_limits
 
 STATE_CHARGE = 128 * 128 + 256 * 256
 
@@ -37,6 +38,9 @@ class Handle(Protocol):
 
 class Layer(Protocol):
     def prepare(self) -> None: ...
+    def start_anchor(self) -> None: ...
+    def stop_anchor(self) -> None: ...
+    def readback(self, unit: str) -> dict[str, Any] | None: ...
     def launch(self, spec: dict[str, Any]) -> Handle: ...
     def terminate_scope(self, unit: str) -> None: ...
     def scope_cpu_seconds(self, unit: str) -> float | None: ...
@@ -93,6 +97,7 @@ class Coordinator:
     continuation_dir: Path
     command_builder: Callable[[dict, Path], dict[str, Any]]
     disk_size: Callable[[Path], int] = dir_size
+    validations: Callable[[Any], dict[str, Any]] | None = None
     cancelled: bool = False
     stop_reason: str | None = None
     terminal: dict[int, dict] = field(default_factory=dict)
@@ -109,18 +114,45 @@ class Coordinator:
     _slice_cpu_last: float = 0.0
     _coord_cpu_last: float = 0.0
     _disk_peak: int = 0
+    _validation_cpu: float = 0.0
+    _validation: dict | None = None
+    _readbacks: dict = field(default_factory=dict)
+    _last_refused: int | None = None
+    _final: dict = field(default_factory=dict)
 
     # ------------------------------------------------------------------ public
     def cancel(self) -> None:
         self.cancelled = True
 
     def run(self) -> dict[str, Any]:
-        layer, limits = self.layer, self.limits
+        layer = self.layer
         layer.prepare()
-        t0 = layer.now()
+        layer.start_anchor()  # keeps the study slice (and its cpu.stat) alive until final read
+        try:
+            t0 = layer.now()
+            self._run_loop(t0)
+            if self.stop_reason is not None:
+                self._stop_all()
+            wall = layer.now() - t0
+            self._final_accounting()
+        finally:
+            layer.stop_anchor()
+        return self._report(self._rows, wall)
+
+    def _run_loop(self, t0: float) -> None:
+        layer, limits = self.layer, self.limits
         queues = {int(k): list(v) for k, v in self.assignment["per_worker"].items()}
         rows = {r["execution_index"]: r for r in self.assignment["executions"]}
+        self._rows = rows
         a_indices = [i for i, r in rows.items() if r["phase"] == "A"]
+        if self.validations is not None:
+            self._validation = self.validations(layer)
+            self._validation_cpu = float(self._validation.get("validation_cpu_seconds", 0.0))
+            if not self._validation.get("passed"):
+                self.stop_reason = "launch_validation_failed:" + ";".join(
+                    str(f) for f in self._validation.get("failures", [])
+                )
+                return
         while True:
             self._sample()
             self._reap(rows)
@@ -139,35 +171,47 @@ class Coordinator:
                 if size > limits.disk_bytes:
                     self.stop_reason = "incremental_disk_limit_exceeded"
             if self.stop_reason is not None:
-                break
+                return
+            busy = {f.worker for f in self._flights.values()}
             for worker in sorted(queues):
-                if worker in {f.worker for f in self._flights.values()} or not queues[worker]:
+                if worker in busy or not queues[worker]:
                     continue
                 index = queues[worker][0]
                 if rows[index]["phase"] == "B" and not all(i in self.terminal for i in a_indices):
                     continue
                 reason = self._admission_failure(layer.now() - t0)
-                self.admission_log.append(
-                    {"execution_index": index, "inflight": len(self._flights), "refused": reason}
-                )
                 if reason is not None:
-                    self.stop_reason = f"admission_rule_refused:{reason}"
+                    # Wait for an in-flight execution to finish and re-evaluate; only stop when
+                    # nothing is in flight (the budget can then never recover).
+                    if self._last_refused != index:
+                        self._last_refused = index
+                        self.admission_log.append(
+                            {"execution_index": index, "inflight": len(self._flights),
+                             "refused": reason}
+                        )  # fmt: skip
+                    if not self._flights:
+                        self.stop_reason = "admission_budget_exhausted"
+                        return
                     break
+                self.admission_log.append(
+                    {"execution_index": index, "inflight": len(self._flights), "refused": None}
+                )
                 queues[worker].pop(0)
                 self._launch(rows[index], layer.now())
-            if self.stop_reason is not None:
-                break
+                busy.add(worker)
+                if self.stop_reason is not None:
+                    return
             if not self._flights and not any(queues.values()):
-                break
+                return
             layer.sleep(limits.poll_seconds)
-        if self.stop_reason is not None:
-            self._stop_all(rows)
-        wall = layer.now() - t0
-        return self._report(rows, wall)
 
     # ---------------------------------------------------------------- internals
     def cpu_used(self) -> float:
-        scopes = sum(self._exec_cpu.values()) + sum(f.cpu_last for f in self._flights.values())
+        scopes = (
+            sum(self._exec_cpu.values())
+            + sum(f.cpu_last for f in self._flights.values())
+            + self._validation_cpu
+        )
         return max(self._slice_cpu_last, scopes) + self._coord_cpu_last
 
     def _admission_failure(self, wall: float) -> str | None:
@@ -192,6 +236,11 @@ class Coordinator:
         handle = self.layer.launch(spec)
         self.launched.append(index)
         self._flights[index] = _Flight(index, row["worker"], spec["unit"], handle, now, row)
+        back = self.layer.readback(spec["unit"])
+        problems = verify_limits(back, EXPECTED_SCOPE)
+        self._readbacks[index] = {"readback": back, "problems": problems}
+        if problems and not (back is None and handle.poll() is not None):
+            self.stop_reason = f"enforcement_readback_failed:execution_{index}:{problems}"
 
     def _status_path(self, row: dict, kind: str) -> Path:
         worker_dir = self.continuation_dir / "workers" / f"w{row['worker']}"
@@ -247,9 +296,14 @@ class Coordinator:
             status = json.loads(final.read_text("utf-8")) if final.is_file() else None
             now = self.layer.now()
             if status is None:
-                self._finish(flight, self._stopped(flight, f"worker_exit_{returncode}"), now)
+                result = getattr(self.layer, "scope_result", lambda _unit: None)(flight.unit)
+                why = f"worker_exit_{returncode}" + (f":{result}" if result else "")
+                self._finish(flight, self._stopped(flight, why), now)
                 if self.stop_reason is None:
-                    self.stop_reason = f"infrastructure_failure:execution_{index}_exit_{returncode}"
+                    self.stop_reason = (
+                        f"infrastructure_failure:execution_{index}_exit_{returncode}"
+                        + (f":{result}" if result else "")
+                    )
                 continue
             self._finish(flight, status, now)
             if self.stop_reason is None:
@@ -280,7 +334,7 @@ class Coordinator:
         atomic_json_file(self._status_path(row, "stopped"), status)
         return status
 
-    def _stop_all(self, rows: dict) -> None:
+    def _stop_all(self) -> None:
         layer = self.layer
         for flight in list(self._flights.values()):
             layer.terminate_scope(flight.unit)
@@ -303,6 +357,30 @@ class Coordinator:
             layer.terminate_scope(flight.unit)
             self._finish(flight, self._stopped(flight, self.stop_reason), layer.now())
 
+    def _final_accounting(self) -> None:
+        """Authoritative CPU: slice cpu.stat after every scope exited, before the anchor stops."""
+        self._sample()
+        final_slice = self.layer.slice_cpu_seconds()
+        scope_sum = sum(self._exec_cpu.values()) + self._validation_cpu
+        if final_slice is not None:
+            self._final = {
+                "basis": "slice_cpu_stat_final_read",
+                "slice_cpu_seconds": final_slice,
+                "scope_cpu_seconds_sum": scope_sum,
+                "discrepancy_seconds": final_slice - scope_sum,
+                "authoritative_cpu_seconds": final_slice,
+                "fallback_flag": False,
+            }
+        else:
+            self._final = {
+                "basis": "max_fallback_slice_cpu_stat_unavailable",
+                "slice_cpu_seconds": None,
+                "scope_cpu_seconds_sum": scope_sum,
+                "discrepancy_seconds": None,
+                "authoritative_cpu_seconds": max(self._slice_cpu_last, scope_sum),
+                "fallback_flag": True,
+            }
+
     def _report(self, rows: dict, wall: float) -> dict[str, Any]:
         per_exec = {}
         for index, status in sorted(self.terminal.items()):
@@ -323,7 +401,7 @@ class Coordinator:
             )
             w["cpu_seconds"] += item["cpu_seconds"]
             w["wall_seconds"] += item["wall_seconds"]
-        slice_cpu = self._slice_cpu_last
+        slice_cpu = self._final["slice_cpu_seconds"] or 0.0
         scope_cpu = sum(self._exec_cpu.values())
         charged = sum(i["charged_original_grid_states"] for i in per_exec.values())
         report = {
@@ -340,7 +418,12 @@ class Coordinator:
             "slice_cpu_seconds": slice_cpu,
             "scope_cpu_seconds_sum": scope_cpu,
             "coordinator_cpu_seconds": self._coord_cpu_last,
-            "aggregate_cpu_seconds": max(slice_cpu, scope_cpu) + self._coord_cpu_last,
+            "aggregate_cpu_seconds": self._final["authoritative_cpu_seconds"]
+            + self._coord_cpu_last,
+            "aggregate_cpu_accounting": {**self._final, "includes_launch_validation": True},
+            "launch_validation": self._validation,
+            "validation_cpu_seconds": self._validation_cpu,
+            "enforcement_readbacks": {str(k): v for k, v in sorted(self._readbacks.items())},
             "aggregate_sampled_rss_peak_bytes": self._agg_rss_peak,
             "slice_memory_peak_bytes": self._slice_mem_peak,
             "swap_current_peak_bytes": self._swap_peak,

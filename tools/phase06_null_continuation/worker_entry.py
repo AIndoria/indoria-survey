@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -52,6 +53,8 @@ def _provenance(context: dict[str, Any]) -> dict[str, Any]:
         "continuation_manifest_sha256": context["continuation_manifest_sha256"],
         "assignment_sha256": context.get("assignment_sha256"),
         "scheduler_code_commit": context.get("scheduler_code_commit"),
+        "pinned_cpu": context.get("pinned_cpu"),
+        "cpu_affinity_readback": sorted(os.sched_getaffinity(0)),
     }
 
 
@@ -267,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execution-index", required=True, type=int)
     parser.add_argument("--worker", required=True, type=int)
     parser.add_argument("--worker-dir", required=True, type=Path)
+    parser.add_argument("--pinned-cpu", type=int, default=None)
     args = parser.parse_args(argv)
     cm = json.loads(args.continuation_manifest.read_text("utf-8"))
     frozen = load_frozen(Path(cm["science"]["code_repo"]))
@@ -281,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
         "noise_id": row["noise_id"],
         "attempt": row["attempt"],
         "worker": args.worker,
+        "pinned_cpu": args.pinned_cpu,
         "continuation_manifest_sha256": sha256_file(args.continuation_manifest),
         "assignment_sha256": cm["assignment"]["assignment_sha256"],
         "scheduler_code_commit": cm["scheduler_code"]["commit"],

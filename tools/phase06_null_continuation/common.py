@@ -78,6 +78,7 @@ class Frozen:
     final_disposition: Callable[..., dict]
     verify_frozen_inputs: Callable[[], dict]
     constants: dict
+    canonical_sha256: Callable[[Any], str] | None = None
 
 
 def assert_indoria_from(code_repo: Path) -> Path:
@@ -100,6 +101,7 @@ def load_frozen(code_repo: Path) -> Frozen:
     study = importlib.import_module("indoria.phase06.null_feasibility_study")
     truth = importlib.import_module("indoria.phase06.null_feasibility_truth")
     assets = importlib.import_module("indoria.phase06.ephemeris")
+    contracts = importlib.import_module("indoria.phase06.contracts")
     return Frozen(
         read_manifest=study._read_manifest,
         open_dynamics_assets=assets.open_dynamics_assets,
@@ -116,6 +118,7 @@ def load_frozen(code_repo: Path) -> Frozen:
         json_safe=study._json_safe,
         final_disposition=study._final_disposition,
         verify_frozen_inputs=truth.verify_frozen_inputs,
+        canonical_sha256=contracts.canonical_sha256,
         constants={
             "STUDY_SHA256": study.STUDY_SHA256,
             "RESOURCE_PROPOSAL_SHA256": study.RESOURCE_PROPOSAL_SHA256,

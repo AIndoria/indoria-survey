@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import signal
 import subprocess
 import sys
@@ -24,8 +23,6 @@ from .manifest import (
 from .systemd_layer import mem_available_bytes
 
 SCHEDULER_ROOT = Path(__file__).resolve().parents[2]
-ORIGINAL_CACHE = Path("/tmp/phase06-p0-null-feasibility-cache")
-CONTINUATION_CACHE = Path("/tmp/phase06-p0-continuation-cache")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -79,8 +76,21 @@ def cmd_manifest_draft(args) -> int:
 
 def cmd_launch(args) -> int:
     from .coordinator import Coordinator, Limits
+    from .launch_validation import (
+        NETWORK_PROBE,
+        PARITY_EVIDENCE_ENV,
+        PARITY_TEST_ID,
+        run_launch_validations,
+    )
     from .merge import merge
-    from .systemd_layer import SystemdLayer, build_worker_command, coordinator_scope_argv
+    from .systemd_layer import (
+        SystemdLayer,
+        build_worker_command,
+        coordinator_scope_argv,
+        science_env,
+        scope_spec,
+        worker_cpu,
+    )
 
     manifest_path = Path(args.manifest).resolve()
     manifest = json.loads(manifest_path.read_text("utf-8"))
@@ -99,11 +109,6 @@ def cmd_launch(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     slice_name = f"phase06-p0-cont-{study_id}.slice"
     layer = SystemdLayer(slice_name)
-    for worker in range(manifest["assignment"]["workers"]):
-        target = CONTINUATION_CACHE / f"w{worker}"
-        if ORIGINAL_CACHE.is_dir() and not (target / "numba").exists():
-            target.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(ORIGINAL_CACHE / "numba", target / "numba")  # read-only source
     limits_in = manifest["resource_limits"]
     limits = Limits(
         workers=limits_in["workers"],
@@ -121,10 +126,39 @@ def cmd_launch(args) -> int:
         return build_worker_command(
             row, worker_dir, study_id=study_id, slice_name=slice_name,
             scheduler_root=SCHEDULER_ROOT, code_repo=code_repo, python=sys.executable,
-            continuation_manifest=manifest_path, cache_root=CONTINUATION_CACHE,
+            continuation_manifest=manifest_path, cache_root=out / "caches",
         )  # fmt: skip
 
-    coordinator = Coordinator(manifest["assignment"], limits, layer, out, builder)
+    def spec_factory(kind, n):
+        cache = out / "caches" / f"val-{kind}-{n}"
+        vdir = out / "validation" / f"{kind}-{n}"
+        env = science_env(SCHEDULER_ROOT, code_repo, cache)
+        artifact = vdir / "geometry-parity.json"
+        if kind == "network_check":
+            inner, chdir = [sys.executable, "-c", NETWORK_PROBE], SCHEDULER_ROOT
+        else:
+            env[PARITY_EVIDENCE_ENV] = str(artifact)
+            inner = [
+                sys.executable, "-m", "pytest", f"{code_repo}/{PARITY_TEST_ID}",
+                "-q", "-p", "no:cacheprovider", "-c", str(code_repo / "pyproject.toml"),
+                "--rootdir", str(code_repo),
+            ]  # fmt: skip
+            chdir = code_repo
+        return scope_spec(
+            unit=f"phase06-p0-cont-{study_id}-val-{kind.replace('_', '')}-{n}",
+            slice_name=slice_name, worker=n, cpu=worker_cpu(n % 6), worker_dir=vdir,
+            cache=cache, env=env, chdir=chdir, inner=inner, kind=kind,
+            artifact_path=str(artifact),
+        )  # fmt: skip
+
+    def validations(active_layer):
+        return run_launch_validations(
+            active_layer, frozen=frozen, science=manifest["science"], spec_factory=spec_factory
+        )
+
+    coordinator = Coordinator(
+        manifest["assignment"], limits, layer, out, builder, validations=validations
+    )
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: coordinator.cancel())
     report = coordinator.run()

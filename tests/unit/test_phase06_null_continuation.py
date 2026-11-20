@@ -8,7 +8,9 @@ systemd/cgroup layer by an in-memory fake. Real frozen helpers (``_atomic_json``
 from __future__ import annotations
 
 import gzip
+import inspect
 import json
+import os
 import random
 import subprocess
 import sys
@@ -23,7 +25,9 @@ import indoria.phase06.null_feasibility_study as study
 import indoria.phase06.null_feasibility_truth as truth
 from tools.phase06_null_continuation import cli
 from tools.phase06_null_continuation import coordinator as coord_mod
+from tools.phase06_null_continuation import launch_validation as lv
 from tools.phase06_null_continuation import merge as merge_mod
+from tools.phase06_null_continuation import systemd_layer as sl
 from tools.phase06_null_continuation.assignment import build_assignment
 from tools.phase06_null_continuation.common import (
     NULL_REASON,
@@ -268,6 +272,27 @@ class FakeHandle:
         return self.rc
 
 
+class FakeValidationHandle:
+    def __init__(self, layer, spec, start):
+        self.layer, self.spec, self.unit, self.start = layer, spec, spec["unit"], start
+        self.finish = start + 5.0
+        self.rc = None
+        self.killed = False
+
+    def poll(self):
+        if self.rc is None and self.layer.clock >= self.finish:
+            if self.spec["kind"] == "geometry_replay":
+                payload = {"fake": self.spec["unit"]}
+                Path(self.spec["artifact_path"]).parent.mkdir(parents=True, exist_ok=True)
+                Path(self.spec["artifact_path"]).write_text(
+                    json.dumps({"payload": payload, "payload_sha256": self.layer.validation_sha})
+                )
+                self.rc = 0
+            else:
+                self.rc = 7 if self.layer.validation_net_reached else 0
+        return self.rc
+
+
 class FakeLayer:
     def __init__(
         self, frozen, orig_manifest, seed=0, cancel_after_launches=None, extra_slice_cpu=0.0
@@ -282,11 +307,47 @@ class FakeLayer:
         self.extra = extra_slice_cpu
         self.coordinator = None
         self.rss = 100 * 2**20
+        self.bad_readback: set[str] = set()
+        self.oom_units: set[str] = set()
+        self.slice_unavailable = False
+        self.anchor_up = False
+        self.validation_net_reached = False
+        self.validation_sha = lv.EXPECTED_PAYLOAD_SHA256
 
     def duration(self, index):
         return 20.0 + random.Random(self.seed * 1000 + index).random() * 80.0
 
-    def prepare(self): ...
+    def prepare(self):
+        self.events.append(("prepare",))
+
+    def start_anchor(self):
+        self.events.append(("anchor_start", len(self.handles)))
+        self.anchor_up = True
+
+    def stop_anchor(self):
+        self.anchor_up = False
+        self.events.append(
+            (
+                "anchor_stop",
+                len(self.handles),
+                all(h.poll() is not None for h in self.handles.values()),
+            )
+        )
+
+    def readback(self, unit):
+        if unit in self.bad_readback:
+            return {"memory.max": 1, "memory.swap.max": 0, "cpu.max": "100000 100000",
+                    "pids": [1], "IPAddressDeny": "0.0.0.0/0"}  # fmt: skip
+        return {"memory.max": 4 * 2**30, "memory.swap.max": 0, "cpu.max": "100000 100000",
+                "pids": [1], "IPAddressDeny": "::/0 0.0.0.0/0"}  # fmt: skip
+
+    def readback_slice(self):
+        return {"memory.max": 12 * 2**30, "memory.swap.max": 0, "cpu.max": "600000 100000",
+                "pids": [], "IPAddressDeny": "::/0 0.0.0.0/0"}  # fmt: skip
+
+    def scope_result(self, unit):
+        return "oom-kill" if unit in self.oom_units else "success"
+
     def now(self):
         return self.clock
 
@@ -294,6 +355,12 @@ class FakeLayer:
         self.clock += seconds
 
     def launch(self, spec):
+        if spec.get("kind") in ("network_check", "geometry_replay"):
+            handle = FakeValidationHandle(self, spec, self.clock)
+            self.handles[spec["unit"]] = handle
+            self.events.append(("validation_launch", spec["kind"], self.clock))
+            return handle
+        assert self.anchor_up, "anchor must exist before the first worker scope"
         handle = FakeHandle(self, spec, self.clock)
         self.handles[spec["unit"]] = handle
         self.events.append(("launch", spec["execution_index"], self.clock))
@@ -321,9 +388,11 @@ class FakeLayer:
         return 0
 
     def scope_root_pids(self, unit):
-        return {10_000 + self.handles[unit].spec["execution_index"]}
+        return {10_000 + abs(hash(unit)) % 10_000}
 
     def slice_cpu_seconds(self):
+        if self.slice_unavailable:
+            return None
         return sum(self._cpu(h) for h in self.handles.values()) + self.extra
 
     def slice_memory_peak(self):
@@ -342,8 +411,9 @@ class FakeLayer:
         return 20 * 2**30
 
 
-def run_campaign(tmp, *, die=(), workers=6, seed=0, fail=(), invalid=(), cancel_after=None, limits=None,
-                 extra_slice_cpu=0.0):  # fmt: skip
+def run_campaign(tmp, *, validations=None, die=(), workers=6, seed=0, fail=(), invalid=(), cancel_after=None, limits=None,
+                 extra_slice_cpu=0.0, slice_unavailable=False, bad_readback=(),
+                 tweak=None):  # fmt: skip
     tmp.mkdir(parents=True, exist_ok=True)
     orig_manifest = fake_original_manifest(tmp / "orig-manifest.json")
     results = make_original_results(tmp, orig_manifest)
@@ -358,8 +428,20 @@ def run_campaign(tmp, *, die=(), workers=6, seed=0, fail=(), invalid=(), cancel_
     manifest_path = tmp / "continuation-manifest.json"
     manifest_path.write_text(json.dumps(manifest))
     frozen = make_frozen(fail=fail, invalid=invalid, orig_manifest=orig_manifest)
+    calls = []
+    real_disposition = frozen.final_disposition
+
+    def spy(output_dir, roster, complete):
+        calls.append({"cells": sorted(p.name for p in (output_dir / "cells").glob("*.json")),
+                      "rows": len(roster), "with_record": sum(r["record_sha256"] is not None
+                      for r in roster), "complete": complete})  # fmt: skip
+        return real_disposition(output_dir, roster, complete)
+
+    frozen.final_disposition = spy
     layer = FakeLayer(frozen, orig_manifest, seed, cancel_after, extra_slice_cpu)
     layer.die = set(die)
+    layer.slice_unavailable = slice_unavailable
+    layer.bad_readback = set(bad_readback)
     layer.manifest_sha = sha256_file(manifest_path)
     cont = tmp / "continuation"
 
@@ -369,7 +451,9 @@ def run_campaign(tmp, *, die=(), workers=6, seed=0, fail=(), invalid=(), cancel_
                 "worker_dir": str(worker_dir)}  # fmt: skip
 
     lim = limits or Limits(workers=workers, poll_seconds=5.0, terminate_wait_seconds=20.0)
-    coordinator = Coordinator(assignment, lim, layer, cont, builder)
+    if tweak:
+        tweak(layer)
+    coordinator = Coordinator(assignment, lim, layer, cont, builder, validations=validations)
     layer.coordinator = coordinator
     report = coordinator.run()
     campaign = merge_mod.merge(
@@ -377,7 +461,8 @@ def run_campaign(tmp, *, die=(), workers=6, seed=0, fail=(), invalid=(), cancel_
         coordinator_report=report, manifest_path=manifest_path,
     )  # fmt: skip
     return {"layer": layer, "report": report, "campaign": campaign, "cont": cont,
-            "results": results, "manifest": manifest, "coordinator": coordinator}  # fmt: skip
+            "results": results, "manifest": manifest, "coordinator": coordinator,
+            "disposition_calls": calls, "frozen": frozen}  # fmt: skip
 
 
 # ============================================================ assignment
@@ -479,8 +564,12 @@ def test_worker_command_isolated_net_caches_and_env(tmp_path):
     argv = spec["argv"]
     assert "--unshare-net" in argv and argv.index("--ro-bind") < argv.index("--tmpfs")
     props = spec["properties"]
-    assert {"MemoryMax=4294967296", "MemorySwapMax=0", "CPUQuota=100%", "IPAddressDeny=any",
-            "AllowedCPUs=4"} <= set(props)  # fmt: skip
+    assert {"MemoryMax=4294967296", "MemorySwapMax=0", "CPUQuota=100%", "IPAddressDeny=any"} == set(
+        props
+    )  # cpuset is not delegated: no AllowedCPUs property
+    assert not any("AllowedCPUs" in p for p in props)
+    assert spec["argv"][:3] == ["taskset", "-c", "4"] and spec["cpu"] == 4  # worker 3 -> CPU 4
+    assert "--pinned-cpu" in argv and argv[argv.index("--pinned-cpu") + 1] == "4"
     assert spec["env"]["NUMBA_CACHE_DIR"] == "/cache/w3/numba"
     assert all(spec["env"][k] == "1" for k in ("OMP_NUM_THREADS", "NUMBA_NUM_THREADS"))
     assert spec["env"]["PYTHONPATH"] == f"/sched:{CODE_REPO / 'src'}"
@@ -497,7 +586,7 @@ def test_scientific_hashes_invariant_under_finish_order_and_worker_count(tmp_pat
         assert run["campaign"]["disposition_sha256"] == base["disposition_sha256"]
     assert base["complete"] is True  # truth_invalid counts as terminal-complete in frozen logic
     # launch orders genuinely differ between seeds for >1 worker
-    orders = [tuple(e[1] for e in r["layer"].events) for r in runs]
+    orders = [tuple(e[1] for e in r["layer"].events if e[0] == "launch") for r in runs]
     if workers > 1:
         assert len(set(orders)) > 1
     # resource ledger differs (timing), scientific does not
@@ -651,20 +740,58 @@ def test_admission_rule_edges():
     assert _admission(cpu=budget) == "cpu"
 
 
-def test_admission_refusal_stops_cleanly_and_terminates_inflight(tmp_path):
-    tight = Limits(workers=6, poll_seconds=5.0, terminate_wait_seconds=20.0,
-                   aggregate_cpu_seconds=7454.6085790569705 + 4000.0)  # fmt: skip
-    run = run_campaign(tmp_path, seed=1, limits=tight)
-    assert run["report"]["stop_reason"].startswith("admission_rule_refused")
-    assert run["report"]["aggregate_cpu_seconds"] <= 4000.0 + 1.0
-    assert run["campaign"]["complete"] is False
+def _max_concurrency(layer):
+    spans = [(h.start, h.finish) for h in layer.handles.values() if hasattr(h.spec, "get")
+             and "row" in h.spec]  # fmt: skip
+    return max(sum(1 for s, f in spans if s <= t < f) for t, _ in spans)
+
+
+def test_admission_refusal_waits_for_inflight_then_admits_later(tmp_path):
+    prior = 7454.6085790569705
+    lim = Limits(workers=6, poll_seconds=5.0, terminate_wait_seconds=20.0,
+                 aggregate_cpu_seconds=prior + 4500.0)  # fmt: skip
+    run = run_campaign(tmp_path, seed=1, limits=lim)
+    report, layer = run["report"], run["layer"]
+    assert report["stop_reason"] is None and run["campaign"]["complete"] is True
+    refused = [e for e in report["admission_log"] if e["refused"]]
+    assert refused and all(e["inflight"] > 0 for e in refused)  # waited, did not stop
+    assert _max_concurrency(layer) == 3  # (inflight + 1) * 1200 <= 4500 - cpu_used
+    launched_after_refusal = [i for i in report["launch_order"]
+                              if i >= refused[0]["execution_index"]]  # fmt: skip
+    assert refused[0]["execution_index"] in launched_after_refusal  # admitted after a finish
+    assert sorted(report["launch_order"]) == list(range(5, 45))
+
+
+def test_admission_refusal_with_nothing_inflight_stops_cleanly_leaving_unexecuted(tmp_path):
+    lim = Limits(workers=6, poll_seconds=5.0, terminate_wait_seconds=20.0,
+                 aggregate_cpu_seconds=7454.6085790569705 + 1000.0)  # fmt: skip
+    run = run_campaign(tmp_path, seed=1, limits=lim)
+    report = run["report"]
+    assert report["stop_reason"] == "admission_budget_exhausted"
+    assert report["launch_order"] == [] and report["never_launched"] == list(range(5, 45))
+    ledger = json.loads((run["cont"] / "merged" / "ordered-execution-ledger.json").read_text())
+    by_index = {r["execution_index"]: r["status"] for r in ledger["executions"]}
+    assert all(by_index[i] == "unexecuted" for i in range(5, 45))  # never started
+    assert "stopped_incomplete" not in by_index.values()
+    assert run["campaign"]["complete"] is False and run["campaign"]["disposition"] is None
+
+
+def test_admission_follows_preassigned_lists_strictly(tmp_path):
+    run = run_campaign(tmp_path, seed=9, workers=6)
+    assignment = run["manifest"]["assignment"]
+    order = run["report"]["launch_order"]
+    for indices in assignment["per_worker"].values():
+        assert [i for i in order if i in indices] == indices  # ascending, no stealing
+    rows = {r["execution_index"]: r["worker"] for r in assignment["executions"]}
+    assert all(rows[i] == h.spec["worker"] for h in run["layer"].handles.values()
+               for i in [h.spec["execution_index"]])  # fmt: skip
 
 
 def test_hard_backstop_on_wall_ceiling(tmp_path):
     lim = Limits(workers=1, poll_seconds=5.0, wall_seconds=300.0, terminate_wait_seconds=20.0)
     run = run_campaign(tmp_path, workers=1, seed=2, limits=lim)
     assert run["report"]["stop_reason"] in {
-        "hard_backstop_continuation_wall_ceiling", "admission_rule_refused:wall"
+        "hard_backstop_continuation_wall_ceiling", "admission_budget_exhausted"
     }  # fmt: skip
 
 
@@ -852,3 +979,243 @@ def test_primary_tree_head_and_cleanliness_unchanged():
 
     head, status = git("rev-parse", "HEAD"), git("status", "--porcelain")
     assert head == SCIENCE_COMMIT and status == ""
+
+
+# ============================================================ C2: empty, distinct caches
+def test_worker_caches_are_created_empty_distinct_and_never_seeded(tmp_path):
+    specs = []
+    for worker in range(6):
+        cache = tmp_path / "caches" / f"w{worker}"
+        specs.append(
+            sl.scope_spec(
+                unit=f"u{worker}", slice_name="s.slice", worker=worker, cpu=sl.worker_cpu(worker),
+                worker_dir=tmp_path / "workers" / f"w{worker}", cache=cache, env={}, chdir=tmp_path,
+                inner=["true"],
+            )
+        )  # fmt: skip
+    for spec in specs:
+        sl.prepare_worker_dirs(spec)
+    seen = set()
+    for spec in specs:
+        for directory in spec["cache_dirs"]:
+            path = Path(directory)
+            assert path.is_dir() and list(path.iterdir()) == []  # cold compile from frozen source
+            assert path not in seen
+            seen.add(path)
+        assert list(Path(spec["worker_dir"]).iterdir()) == []
+    assert len(seen) == 18
+    source = inspect.getsource(cli)
+    assert "copytree" not in source and "ORIGINAL_CACHE" not in source
+    assert "phase06-p0-null-feasibility-cache" not in inspect.getsource(sl)
+
+
+# ============================================================ C3: affinity, no cpuset
+def test_pinning_uses_taskset_not_allowedcpus():
+    assert not any("AllowedCPUs" in p for p in sl.scope_properties() + sl.anchor_properties())
+    argv = sl.coordinator_scope_argv("coord", ["python", "-m", "x"])
+    assert argv[argv.index("--") + 1 : argv.index("--") + 4] == ["taskset", "-c", "7"]
+    assert not any("AllowedCPUs" in a for a in argv)
+    assert [sl.worker_cpu(k) for k in range(6)] == [1, 2, 3, 4, 5, 6]
+
+
+def test_worker_records_affinity_readback_under_real_taskset(tmp_path):
+    code = (
+        "import json\nfrom tools.phase06_null_continuation.worker_entry import _provenance\n"
+        "print(json.dumps(_provenance({'attempt':1,'worker':0,'execution_index':5,"
+        "'continuation_manifest_sha256':'m','pinned_cpu':2})))"
+    )
+    root = Path(cli.__file__).resolve().parents[2]
+    out = subprocess.run(["taskset", "-c", "2", sys.executable, "-c", code], cwd=root,
+                         capture_output=True, text=True, check=False)  # fmt: skip
+    provenance = json.loads(out.stdout)
+    assert provenance["cpu_affinity_readback"] == [2] and provenance["pinned_cpu"] == 2
+    orig = fake_original_manifest(tmp_path / "m.json")
+    row = {"execution_index": 3, "cell_id": "N03", "noise_id": "A", "attempt": 1, "worker": 0}
+    ctx = {**context(row), "pinned_cpu": 1}
+    run_one(frozen=make_frozen(orig_manifest=orig), original_manifest_path=orig, context=ctx,
+            worker_dir=tmp_path / "w", cgroup_path=Path("/x"))  # fmt: skip
+    record = json.loads((tmp_path / "w" / "cells" / "N03-A.json").read_text())
+    cont = record["resources"]["continuation"]
+    assert (
+        cont["cpu_affinity_readback"] == sorted(os.sched_getaffinity(0)) and cont["pinned_cpu"] == 1
+    )
+
+
+# ============================================================ C4: slice anchor and final CPU
+def test_anchor_outlives_all_scopes_and_final_cpu_is_slice_read(tmp_path):
+    run = run_campaign(tmp_path, seed=3, extra_slice_cpu=40.0)
+    events = run["layer"].events
+    start = next(e for e in events if e[0] == "anchor_start")
+    stop = next(e for e in events if e[0] == "anchor_stop")
+    assert start[1] == 0  # anchor exists before the first worker scope
+    assert events.index(start) < next(i for i, e in enumerate(events) if e[0] == "launch")
+    assert stop == events[-1] and stop[2] is True  # stopped only after every scope has exited
+    acct = run["report"]["aggregate_cpu_accounting"]
+    assert acct["basis"] == "slice_cpu_stat_final_read" and acct["fallback_flag"] is False
+    assert acct["discrepancy_seconds"] == pytest.approx(40.0)  # slice - sum(scopes), recorded
+    assert run["report"]["aggregate_cpu_seconds"] == pytest.approx(
+        acct["slice_cpu_seconds"] + run["report"]["coordinator_cpu_seconds"]
+    )
+
+
+def test_max_fallback_only_when_slice_read_unavailable_and_is_flagged(tmp_path):
+    run = run_campaign(tmp_path, seed=3, slice_unavailable=True)
+    acct = run["report"]["aggregate_cpu_accounting"]
+    assert acct["basis"] == "max_fallback_slice_cpu_stat_unavailable" and acct["fallback_flag"]
+    assert acct["slice_cpu_seconds"] is None and acct["authoritative_cpu_seconds"] > 0
+    ledger = json.loads((run["cont"] / "merged" / "campaign-summary.json").read_text())
+    flag = ledger["resource_measurement"]["aggregate_cpu_accounting"]["fallback_flag"]
+    assert flag is True  # visible in the resource ledger / campaign summary
+
+
+# ============================================================ enforcement read-back / OOM
+def test_scope_readback_mismatch_stops_campaign(tmp_path):
+    run = run_campaign(tmp_path, seed=1, bad_readback={"u-w0-e5"})
+    assert run["report"]["stop_reason"].startswith("enforcement_readback_failed:execution_5")
+    assert run["campaign"]["complete"] is False
+
+
+def test_oom_kill_is_named_in_the_infrastructure_stop_reason(tmp_path):
+    run = run_campaign(
+        tmp_path, seed=3, die={8}, tweak=lambda layer: layer.oom_units.add("u-w3-e8")
+    )
+    assert run["report"]["stop_reason"].endswith(":oom-kill")
+    assert run["coordinator"].terminal[8]["failure_reason"] == "worker_exit_137:oom-kill"
+
+
+# ============================================================ C5: launch validations
+def _validation_factory(tmp_path):
+    def factory(kind, n):
+        vdir = tmp_path / "validation" / f"{kind}-{n}"
+        return {"unit": f"val-{kind}-{n}", "kind": kind, "worker_dir": str(vdir),
+                "artifact_path": str(vdir / "geometry-parity.json")}  # fmt: skip
+
+    return factory
+
+
+SCIENCE = {"assets_manifest_path": "/a/m.json", "assets_root": "/a"}
+
+
+def _validate(tmp_path, *, frozen=None, **layer_flags):
+    layer = FakeLayer(frozen or make_frozen(), None)
+    layer.anchor_up = True
+    for key, value in layer_flags.items():
+        setattr(layer, key, value)
+    report = lv.run_launch_validations(
+        layer, frozen=frozen or make_frozen(), science=SCIENCE,
+        spec_factory=_validation_factory(tmp_path), poll_seconds=1.0,
+    )  # fmt: skip
+    return report, layer
+
+
+def test_launch_validations_pass_with_six_concurrent_identical_replays(tmp_path):
+    report, layer = _validate(tmp_path)
+    assert report["passed"] and report["failures"] == []
+    replays = [s for s in report["scopes"].values() if s["kind"] == "geometry_replay"]
+    assert len(replays) == 6 and all(
+        r["payload_sha256"] == lv.EXPECTED_PAYLOAD_SHA256 for r in replays
+    )
+    launches = [
+        e for e in layer.events if e[0] == "validation_launch" and e[1] == "geometry_replay"
+    ]
+    assert len(launches) == 6 and len({e[2] for e in launches}) == 1  # launched concurrently
+    assert report["asset_verification"] == "open_dynamics_assets_ok"
+    assert (
+        report["validation_cpu_seconds"] > 0
+        and report["slice_readback"]["memory.max"] == 12 * 2**30
+    )
+
+
+@pytest.mark.parametrize(
+    ("flags", "needle"),
+    [
+        ({"validation_sha": "0" * 64}, "parity_payload_sha_mismatch"),
+        ({"validation_net_reached": True}, "network_not_blocked_inside_bwrap"),
+        ({"bad_readback": {"val-geometry_replay-2"}}, "scope_enforcement_readback_failed"),
+    ],
+)
+def test_launch_validation_failures_are_reported(tmp_path, flags, needle):
+    report, _ = _validate(tmp_path, **flags)
+    assert not report["passed"] and any(needle in f for f in report["failures"])
+
+
+def test_launch_validation_asset_failure(tmp_path):
+    frozen = make_frozen()
+
+    def boom(*args):
+        raise RuntimeError("asset_digest_mismatch")
+
+    frozen.open_dynamics_assets = boom
+    report, _ = _validate(tmp_path, frozen=frozen)
+    assert not report["passed"] and "asset_verification_failed" in report["failures"]
+
+
+def test_failed_launch_validation_aborts_before_any_science(tmp_path):
+    def validations(layer):
+        layer.anchor_up = True
+        return lv.run_launch_validations(
+            layer, frozen=make_frozen(), science=SCIENCE, spec_factory=_validation_factory(tmp_path),
+            poll_seconds=1.0,
+        )  # fmt: skip
+
+    run = run_campaign(
+        tmp_path, validations=validations, tweak=lambda l: setattr(l, "validation_sha", "1" * 64)
+    )
+    report = run["report"]
+    assert report["stop_reason"].startswith("launch_validation_failed:")
+    assert report["launch_order"] == [] and not any(e[0] == "launch" for e in run["layer"].events)
+    assert run["campaign"]["complete"] is False
+
+
+def test_passing_validation_cpu_is_charged_to_the_aggregate(tmp_path):
+    def validations(layer):
+        return lv.run_launch_validations(
+            layer, frozen=make_frozen(), science=SCIENCE, spec_factory=_validation_factory(tmp_path),
+            poll_seconds=1.0,
+        )  # fmt: skip
+
+    run = run_campaign(tmp_path, validations=validations, seed=2)
+    report = run["report"]
+    assert report["launch_validation"]["passed"] and report["validation_cpu_seconds"] > 0
+    assert report["aggregate_cpu_accounting"]["includes_launch_validation"] is True
+    assert report["aggregate_cpu_seconds"] >= report["validation_cpu_seconds"]  # slice includes it
+
+
+def test_geometry_parity_replay_cites_the_frozen_regression_entry():
+    assert lv.EXPECTED_PAYLOAD_SHA256 == (
+        "e3a1a35671c5ef2b6ad78ca388b97773896bcdb84f3aa144da1e3f9c93853ecc"
+    )
+    path, _, name = lv.PARITY_TEST_ID.partition("::")
+    source = (CODE_REPO / path).read_text() if (CODE_REPO / path).exists() else ""
+    if source:
+        assert f"def {name}" in source and lv.PARITY_EVIDENCE_ENV in source
+
+
+# ============================================================ C7: merged holds exactly 44
+def test_merged_cells_hold_exactly_44_records_with_n05_attempt_2_only(tmp_path):
+    run = run_campaign(tmp_path, seed=4)
+    merged = run["cont"] / "merged"
+    names = sorted(p.name for p in (merged / "cells").glob("*.json"))
+    assert len(names) == 44 and len(set(names)) == 44
+    n05 = json.loads((merged / "cells" / "N05-A.json").read_text())
+    assert n05["identity"]["status"] != "started"
+    assert n05["resources"]["continuation"]["attempt"] == 2
+    original_attempt1 = run["results"] / "cells" / "N05-A.json"
+    assert (merged / "cells" / "N05-A.json").read_bytes() != original_attempt1.read_bytes()
+    ledger = json.loads((merged / "ordered-execution-ledger.json").read_text())
+    attempt1 = ledger["executions"][4]["attempts"][0]
+    assert attempt1["record_sha256"] == sha256_file(original_attempt1)  # path + sha only
+    assert (
+        attempt1["source"] == "original_results" and attempt1["record_path"] == "cells/N05-A.json"
+    )
+    assert not any(
+        attempt1["record_sha256"] == sha256_file(p) for p in (merged / "cells").glob("*.json")
+    )
+    (call,) = run["disposition_calls"]
+    assert call["cells"] == names and call["rows"] == 44 and call["with_record"] == 44
+    assert call["complete"] is True
+
+
+def test_smoke_payload_never_imports_indoria():
+    source = (Path(cli.__file__).parent / "smoke_payload.py").read_text()
+    assert "import indoria" not in source and "from indoria" not in source
