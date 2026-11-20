@@ -1,0 +1,164 @@
+"""Launch CLI. Refuses to run unless every precondition holds."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import signal
+import subprocess
+import sys
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .common import GIB, SCIENCE_COMMIT, load_frozen
+from .manifest import (
+    build_manifest,
+    validate_launchable,
+    verify_assignment_in_manifest,
+    verify_frozen_results,
+    write_manifest,
+)
+from .systemd_layer import mem_available_bytes
+
+SCHEDULER_ROOT = Path(__file__).resolve().parents[2]
+ORIGINAL_CACHE = Path("/tmp/phase06-p0-null-feasibility-cache")
+CONTINUATION_CACHE = Path("/tmp/phase06-p0-continuation-cache")
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def preflight(
+    manifest_path: Path,
+    output_dir: Path,
+    *,
+    results_dir: Path,
+    roster: list[tuple[str, str]],
+    mem_available: Callable[[], int] = mem_available_bytes,
+    git: Callable[..., str] = _git,
+) -> dict[str, Any]:
+    manifest = json.loads(Path(manifest_path).read_text("utf-8"))
+    validate_launchable(manifest)
+    code_repo = Path(manifest["science"]["code_repo"])
+    if git(code_repo, "rev-parse", "HEAD") != SCIENCE_COMMIT:
+        raise ValueError("primary_tree_head_is_not_the_frozen_science_commit")
+    if git(code_repo, "status", "--porcelain"):
+        raise ValueError("primary_tree_not_clean")
+    if mem_available() < manifest["host_preflight"]["mem_available_min_bytes"]:
+        raise ValueError("host_mem_available_below_14_gib")
+    if Path(output_dir).exists() and any(Path(output_dir).iterdir()):
+        raise ValueError("continuation_output_directory_must_be_new_and_empty")
+    verify_frozen_results(manifest, results_dir)
+    verify_assignment_in_manifest(manifest, roster)
+    return manifest
+
+
+def _roster_pairs(frozen) -> list[tuple[str, str]]:
+    return [(cell.cell_id, noise) for cell, noise in frozen.roster()]
+
+
+def cmd_manifest_draft(args) -> int:
+    frozen = load_frozen(Path(args.code_repo))
+    manifest = build_manifest(
+        original_manifest_path=args.original_manifest,
+        pause_record_path=args.pause_record,
+        results_dir=args.results,
+        roster=_roster_pairs(frozen),
+        scheduler_repo=args.scheduler_repo,
+        scheduler_commit=args.scheduler_commit,
+    )
+    print(write_manifest(args.out, manifest))
+    return 0
+
+
+def cmd_launch(args) -> int:
+    from .coordinator import Coordinator, Limits
+    from .merge import merge
+    from .systemd_layer import SystemdLayer, build_worker_command, coordinator_scope_argv
+
+    manifest_path = Path(args.manifest).resolve()
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    code_repo = Path(manifest["science"]["code_repo"])
+    frozen = load_frozen(code_repo)
+    roster = _roster_pairs(frozen)
+    preflight(manifest_path, args.output, results_dir=args.results, roster=roster)
+    frozen.read_manifest(Path(manifest["original_manifest_path"]))
+    study_id = uuid.uuid4().hex[:12]
+    if not args.inside_scope:
+        unit = f"phase06-p0-cont-coord-{study_id}"
+        command = [sys.executable, "-m", "tools.phase06_null_continuation.cli", *sys.argv[1:]]
+        command += ["--inside-scope"]
+        return subprocess.call(coordinator_scope_argv(unit, command), cwd=SCHEDULER_ROOT)
+    out = Path(args.output).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    slice_name = f"phase06-p0-cont-{study_id}.slice"
+    layer = SystemdLayer(slice_name)
+    for worker in range(manifest["assignment"]["workers"]):
+        target = CONTINUATION_CACHE / f"w{worker}"
+        if ORIGINAL_CACHE.is_dir() and not (target / "numba").exists():
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(ORIGINAL_CACHE / "numba", target / "numba")  # read-only source
+    limits_in = manifest["resource_limits"]
+    limits = Limits(
+        workers=limits_in["workers"],
+        aggregate_cpu_seconds=limits_in["aggregate_cpu_seconds"],
+        prior_cpu_seconds=limits_in["prior_charges"]["cpu_seconds"],
+        prior_elapsed_seconds=limits_in["prior_charges"]["elapsed_seconds"],
+        wall_seconds=limits_in["continuation_wall_seconds"],
+        disk_bytes=limits_in["incremental_disk_bytes"],
+        prior_disk_bytes=limits_in["prior_charges"]["disk_bytes"],
+        total_states=limits_in["synthetic_original_grid_states"],
+        prior_states=limits_in["prior_charges"]["states"],
+    )
+
+    def builder(row, worker_dir):
+        return build_worker_command(
+            row, worker_dir, study_id=study_id, slice_name=slice_name,
+            scheduler_root=SCHEDULER_ROOT, code_repo=code_repo, python=sys.executable,
+            continuation_manifest=manifest_path, cache_root=CONTINUATION_CACHE,
+        )  # fmt: skip
+
+    coordinator = Coordinator(manifest["assignment"], limits, layer, out, builder)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: coordinator.cancel())
+    report = coordinator.run()
+    campaign = merge(
+        frozen=frozen, manifest=manifest, original_results=args.results,
+        continuation_dir=out, coordinator_report=report, manifest_path=manifest_path,
+    )  # fmt: skip
+    print(json.dumps({"stop_reason": report["stop_reason"], "complete": campaign["complete"]}))
+    return 0 if campaign["complete"] else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    draft = sub.add_parser("manifest-draft")
+    draft.add_argument("--code-repo", required=True, type=Path)
+    draft.add_argument("--original-manifest", required=True, type=Path)
+    draft.add_argument("--pause-record", required=True, type=Path)
+    draft.add_argument("--results", required=True, type=Path)
+    draft.add_argument("--scheduler-repo", required=True)
+    draft.add_argument("--scheduler-commit", required=True)
+    draft.add_argument("--out", required=True, type=Path)
+    draft.set_defaults(func=cmd_manifest_draft)
+    launch = sub.add_parser("launch")
+    launch.add_argument("--manifest", required=True, type=Path)
+    launch.add_argument("--results", required=True, type=Path)
+    launch.add_argument("--output", required=True, type=Path)
+    launch.add_argument("--inside-scope", action="store_true")
+    launch.set_defaults(func=cmd_launch)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+__all__ = ["GIB", "main", "preflight"]
+
+if __name__ == "__main__":
+    raise SystemExit(main())
