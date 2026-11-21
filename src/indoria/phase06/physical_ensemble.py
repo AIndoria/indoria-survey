@@ -31,7 +31,11 @@ from indoria.phase06.batched_fit import (
     fit_stage1_batch,
 )
 from indoria.phase06.contracts import canonical_sha256
-from indoria.phase06.envelope import chart_displacement_arcsec, grid_discreteness_margin
+from indoria.phase06.envelope import (
+    chart_displacement_arcsec,
+    grid_discreteness_margin,
+    unwrap_chart_branch,
+)
 from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.physical import (
     ARCSEC_RAD,
@@ -381,9 +385,17 @@ def _original_family_slot_union_from_prediction(
     n = ensemble.fine.resolution
     cell_by_index = {(cell.range_index, cell.rate_index): i for i, cell in enumerate(cells)}
     slots: list[dict[str, Any]] = []
+    # The chart east coordinate lives on a branch. Place every mode centre of this date on one
+    # canonical continuous branch (smallest enclosing arc, shared by all slots) before any
+    # centre/extent arithmetic, so the union is invariant to full-turn coordinate representation.
+    branch_centers = np.asarray(prediction.centers_arcsec, dtype=np.float64).copy()
+    if branch_centers.ndim == 3 and branch_centers.shape[-1] == 2:
+        branch_centers[..., 0] = unwrap_chart_branch(branch_centers[..., 0].reshape(-1)).reshape(
+            branch_centers.shape[:-1]
+        )
     for slot_index in range(len(prediction.epochs_tai)):
         available = np.asarray(prediction.available[:, slot_index], dtype=bool)
-        points = np.asarray(prediction.centers_arcsec[:, slot_index], dtype=np.float64)
+        points = branch_centers[:, slot_index]
         covariances = np.asarray(prediction.covariance_arcsec2[:, slot_index], dtype=np.float64)
         linear_covariances = np.asarray(
             prediction.linear_covariance_arcsec2[:, slot_index], dtype=np.float64
