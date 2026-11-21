@@ -3507,8 +3507,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             "latent_truth_separate_from_search_fixture": True,
             "target_pixel_coordinates_absent_from_search_product_records": True,
             "search_visible_digest_unchanged_after_latent_metadata_perturbation": (
-                _search_visible_digest(original_truth_perturbed.search_fixture)
-                == original_search_input_digest
+                original_perturbed_input_digest == original_search_input_digest
             ),
             "search_result_digest_unchanged_after_latent_metadata_perturbation": (
                 _search_result_digest(original_perturbed_search)
