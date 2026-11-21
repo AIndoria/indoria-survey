@@ -326,7 +326,7 @@ def _leave_one_out(
 
 
 def _find_peaks(diff: np.ndarray, supported: np.ndarray) -> tuple[tuple[Peak, ...], int, bool]:
-    maps = []
+    best: np.ndarray | None = None
     for template in _templates():
         score = convolve(diff, template, mode="constant", cval=0.0) / NOISE_SIGMA
         footprint = (template > 1e-4).astype(np.float32)
@@ -335,8 +335,9 @@ def _find_peaks(diff: np.ndarray, supported: np.ndarray) -> tuple[tuple[Peak, ..
         )
         complete_support = support_pixels >= float(np.sum(footprint)) - 1e-5
         score = np.where(complete_support, score, -np.inf)
-        maps.append(score)
-    best = np.maximum.reduce(maps)
+        # running maximum over the templates (identical to maximum.reduce; one map resident)
+        best = score if best is None else np.maximum(best, score)
+    assert best is not None
     local = (best == maximum_filter(best, size=5, mode="constant", cval=-np.inf)) & (best >= 5.0)
     ys, xs = np.nonzero(local)
     peaks = [Peak(float(x), float(y), float(best[y, x])) for x, y in zip(xs, ys, strict=True)]

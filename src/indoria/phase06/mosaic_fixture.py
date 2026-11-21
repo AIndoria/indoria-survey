@@ -1275,7 +1275,9 @@ def _make_full_product(
     if plant_target and not mask_target:
         plant_gaussian(image, target_xy[0], target_xy[1], 36.0, sigma=1.15)
     for east_offset, north_offset in additional_track_offsets:
-        x, y = pixel_of(target_offset_arcsec[0] + east_offset, target_offset_arcsec[1] + north_offset)
+        x, y = pixel_of(
+            target_offset_arcsec[0] + east_offset, target_offset_arcsec[1] + north_offset
+        )
         plant_gaussian(image, x, y, 34.0, sigma=1.15)
     if static_contaminant:
         x, y = pixel_of(*calibration_center_arcsec)
@@ -1326,7 +1328,9 @@ def _registered_full_night(
     sigma_arcsec: float,
 ) -> tuple[SyntheticNight, tuple[QualifiedSupport, ...]]:
     if not (
-        len(products) == len(midpoint_offsets_minute) == len(search_seed_positions_arcsec)
+        len(products)
+        == len(midpoint_offsets_minute)
+        == len(search_seed_positions_arcsec)
         == len(calibrations)
     ):
         raise ValueError("registered mosaic products must map to every shutter")
@@ -1417,10 +1421,11 @@ def _registered_full_night(
 
 
 def _materialize_full_mover_after_seal(generated: GeneratedNight) -> NightFixture:
-    """Generator-only: plant the sealed latent mover in native pixels and re-register images.
+    """Generator-only: plant the sealed latent mover and re-register the image planes.
 
-    The registered mask and the qualified support were sealed before this call and cannot depend
-    on pixel values, so only the image planes are resampled.
+    Native products are never mutated (one transient native copy at a time), so the same sealed
+    fixture can be materialised for any number of generator-only truths. The registered mask and
+    the qualified support were sealed before this call and cannot depend on pixel values.
     """
 
     fixture = generated.search_fixture
@@ -1428,21 +1433,79 @@ def _materialize_full_mover_after_seal(generated: GeneratedNight) -> NightFixtur
     height, width = night.images.shape[1:]
     images = np.zeros_like(night.images)
     for index, product in enumerate(fixture.products):
+        planted = np.array(product.image, copy=True)
         plant_gaussian(
-            product.image,
+            planted,
             *generated.latent_truth.target_pixel_by_product[product.product_id],
             36.0,
             sigma=1.15,
         )
         images[index], _ = register_to_common_grid(
-            product.image,
+            planted,
             product.mask,
             product.crop_wcs,
             night.wcs,
             (height, width),
             compute_mask=False,
         )
+        del planted
     return replace(fixture, night=replace(night, images=images, mover_count=1))
+
+
+def _pixel_ledger(fixture: NightFixture) -> dict[str, Any]:
+    """Compact, pixel-free record of a night's arrays (kept after the arrays are released)."""
+
+    night = fixture.night
+    return {
+        "date": fixture.date,
+        "registered_shape": list(night.images.shape[1:]),
+        "registered_stack_bytes": int(night.images.nbytes + night.masks.nbytes),
+        "native_shapes": [list(product.image.shape) for product in fixture.products],
+        "native_mask_shapes": [list(product.mask.shape) for product in fixture.products],
+        "native_arrays_distinct": (
+            len({id(product.image) for product in fixture.products}) == len(fixture.products)
+            and len({id(product.mask) for product in fixture.products}) == len(fixture.products)
+        ),
+        "full_quadrant": all(
+            product.image.shape == DETECTOR_SHAPE_YX and product.mask.shape == DETECTOR_SHAPE_YX
+            for product in fixture.products
+        ),
+    }
+
+
+def _release_night(night: SyntheticNight) -> SyntheticNight:
+    count = night.images.shape[0]
+    return replace(
+        night,
+        images=np.empty((count, 0, 0), dtype=np.float32),
+        masks=np.empty((count, 0, 0), dtype=bool),
+    )
+
+
+def _release_pixels(
+    fixture: NightFixture, *, native: bool = True, registered: bool = False
+) -> NightFixture:
+    """Drop large arrays no later stage reads (bounded buffer lifetimes); metadata is kept."""
+
+    products = fixture.products
+    if native:
+        products = tuple(
+            replace(
+                product,
+                image=np.empty((0, 0), dtype=np.float32),
+                mask=np.empty((0, 0), dtype=bool),
+            )
+            for product in products
+        )
+    night = fixture.night
+    if registered:
+        count = night.images.shape[0]
+        night = replace(
+            night,
+            images=np.empty((count, 0, 0), dtype=np.float32),
+            masks=np.empty((count, 0, 0), dtype=bool),
+        )
+    return replace(fixture, products=products, night=night)
 
 
 def _make_full_night_products(
@@ -1504,7 +1567,9 @@ def _make_full_night_products(
         )
         target_pixel_by_product[product.product_id] = target_pixel_xy
         eval_points = ((-45.0, -45.0), (-45.0, 45.0), (45.0, -45.0), (45.0, 45.0), (0.0, 0.0))
-        fits[product.product_id] = fit_gaia_affine(product.reference_rows, evaluation_xy=eval_points)
+        fits[product.product_id] = fit_gaia_affine(
+            product.reference_rows, evaluation_xy=eval_points
+        )
         products.append(product)
     products.sort(key=lambda product: product.midpoint_utc)
     ordered_alternatives = tuple(
@@ -2235,7 +2300,7 @@ def _slot_predictions_from_union(
     date: str,
     local_times: tuple[float, ...],
     union: dict[str, Any],
-    support: Rect,
+    support: Rect | tuple[Rect, ...],
 ) -> tuple[tuple[SlotPrediction, ...], tuple[float, float]]:
     """Search slots from an outward physical union: 3 sigma equals the union radius."""
     centers = np.asarray([slot["center_arcsec"] for slot in union["slots"]], dtype=np.float64)
@@ -2251,7 +2316,7 @@ def _slot_predictions_from_union(
                 max(0.65, slot["radius_arcsec"] / 3.0),
                 2.0,
                 0.4,
-                support,
+                support[index] if isinstance(support, tuple) else support,
             )
         )
     return tuple(rows), nominal
@@ -2339,7 +2404,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     # Original pixels and the Phase-05-equivalent measurement table are
     # generated from latent truth, but only the measurement table is exposed to
     # the Phase-06 search fixture.
-    original_generated = _make_night_products(
+    original_generated = _make_full_night_products(
         date=day_zero,
         day_offset=0,
         origin_time=origin_time,
@@ -2378,6 +2443,23 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     )
     if len(ot) < 4:
         raise RuntimeError("synthetic original measurements did not recover four members")
+    # Pixel-free records of the original night, then release its arrays (bounded lifetimes).
+    original_pixel_ledger = _pixel_ledger(original)
+    original_image_sha256 = hashlib.sha256(
+        np.ascontiguousarray(original.night.images).tobytes()
+    ).hexdigest()
+    original_perturbed_image_sha256 = hashlib.sha256(
+        np.ascontiguousarray(original_truth_perturbed.search_fixture.night.images).tobytes()
+    ).hexdigest()
+    original_perturbed_input_digest = _search_visible_digest(
+        original_truth_perturbed.search_fixture
+    )
+    original = _release_pixels(original, registered=True)
+    original_truth_perturbed = replace(
+        original_truth_perturbed,
+        search_fixture=_release_pixels(original_truth_perturbed.search_fixture, registered=True),
+    )
+    original_generated = None
     original_member_indexes = np.asarray((0, 1, 4, 5), dtype=int)
     # Approved physical path, original arc only: the four predeclared members (measured
     # pixels only; latent truth never reaches this code) establish the attributable and the
@@ -2434,7 +2516,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         stage1_family_unions[date] = family_union
         nominal_positions = tuple(tuple(slot["center_arcsec"]) for slot in family_union["slots"])
         nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
-        generated = _make_night_products(
+        generated = _make_full_night_products(
             date=date,
             day_offset=day_offset,
             origin_time=origin_time,
@@ -2445,11 +2527,9 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             plant_mover=False,
         )
         fixture = generated.search_fixture
-        local_support = _wcs_footprint(
-            fixture.night.wcs, tuple(map(int, fixture.night.images.shape[1:]))
-        )
+        # Per-exposure support is derived from the pixels actually registered and searched.
         predictions, slot_nominal = _slot_predictions_from_union(
-            date, local, family_union, local_support
+            date, local, family_union, fixture_slot_supports(fixture)
         )
         stage1_nominals[date] = slot_nominal
         stage1_mode_predictions[date] = mode_prediction
@@ -2524,7 +2604,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             for date, slots in slots_by_date.items()
         },
         "local_support_half_width_arcsec": round(
-            0.5 * 3600.0 * next(iter(support_by_exposure.values())).width_deg, 3
+            0.5 * 3600.0 * min(rect.width_deg for rect in support_by_exposure.values()), 3
         ),
         "permutation_effectiveness_rule": (
             "per retained mode: displacement > max(2, PSF) and Mahalanobis > 3 under "
@@ -2571,7 +2651,14 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         raise RuntimeError("Stage-I Gaia/reference calibration failed before search")
     # The source pixels are planted only after the geometry-only null decision,
     # its ordered trial roster and reference calibration have been sealed.
-    stage1 = [_materialize_generated_mover_after_seal(generated) for generated in stage1_generated]
+    generated = fixture = None  # release the last pre-materialisation night
+    stage1_pixel_ledgers = {
+        g.search_fixture.date: _pixel_ledger(g.search_fixture) for g in stage1_generated
+    }
+    stage1 = [
+        _release_pixels(_materialize_full_mover_after_seal(g)) for g in stage1_generated
+    ]  # natives are not read again
+    stage1_generated = None
     # Leave-one-out images are immutable pixel-derived intermediates for each
     # Stage-I date. Every null trial re-runs static rejection, matched filtering,
     # peak caps and linkage against these exact sealed difference maps.
@@ -2812,7 +2899,9 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
     ]
     stage2_center = tuple(np.mean(np.asarray(stage2_predictions_origin), axis=0).tolist())
-    stage2_search_support = _legacy_crop_support_rect()
+    # The Stage-II product queue seals before pixels exist; qualified support is derived from the
+    # processed pixels after generation. The sealed commitment carries the derivation rule.
+    stage2_support_rule = "full_product_qualified_pixel_support_v1"
 
     def compute_sealed_digest() -> str:
         return canonical_sha256(
@@ -2835,7 +2924,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                 ),
                 "stage2_prediction": [list(value) for value in stage2_predictions_origin],
                 "stage2_sigma_arcsec": stage2_sigma,
-                "stage2_search_support": stage2_search_support.as_json(),
+                "stage2_support_rule": stage2_support_rule,
                 "stage2_center": list(stage2_center),
             }
         )
@@ -2844,7 +2933,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     full_mode_digest_at_seal = link_ensemble.mode_digest
     # Only after this seal are held-back products, reference rows and pixels built.
     stage2_positions = tuple(trajectory(value) for value in stage2_abs_times)
-    stage2_generated = _make_night_products(
+    stage2_generated = _make_full_night_products(
         date=stage2_date,
         day_offset=stage2_day,
         origin_time=origin_time,
@@ -2854,6 +2943,13 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         search_seed_positions_arcsec=stage2_predictions_origin,
         plant_mover=False,
     )
+    stage2_pixel_ledger = _pixel_ledger(stage2_generated.search_fixture)
+
+    def _ledger_for(fixture: NightFixture) -> dict[str, Any]:
+        if fixture.date == original.date:
+            return original_pixel_ledger
+        return stage1_pixel_ledgers.get(fixture.date, stage2_pixel_ledger)
+
     stage2_prediction_before_truth_perturbation = sealed_prediction_digest
     stage2_perturbed_truth = _shift_generated_latent_truth(
         stage2_generated,
@@ -2864,13 +2960,12 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     stage2_search_input_digest = _search_visible_digest(stage2_generated.search_fixture)
     if _search_visible_digest(stage2_perturbed_truth.search_fixture) != stage2_search_input_digest:
         raise RuntimeError("latent Stage-II truth changed search-visible fixture state")
-    stage2_perturbed_truth = replace(
-        stage2_perturbed_truth,
-        search_fixture=copy.deepcopy(stage2_perturbed_truth.search_fixture),
-    )
+    # Materialisation never mutates the sealed native products, so the perturbed-truth run needs no
+    # deep copy of the fixture (the two runs plant onto separate transient copies).
     # Stage-II pixels are created only after the measured-position prediction
     # digest and exact product queue are fixed above.
-    stage2_fixture = _materialize_generated_mover_after_seal(stage2_generated)
+    stage2_fixture = _materialize_full_mover_after_seal(stage2_generated)
+    stage2_supports = fixture_slot_supports(stage2_fixture)
     stage2_predictions = tuple(
         SlotPrediction(
             f"{stage2_date}-{index:02d}",
@@ -2880,18 +2975,28 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             stage2_sigma[index],
             2.0,
             0.4,
-            stage2_search_support,
+            stage2_supports[index],
         )
         for index in range(6)
     )
     stage2_search_night = replace(stage2_fixture.night, predictions=stage2_predictions)
     stage2_search = run_night_search(stage2_search_night, stage2_predictions)
-    perturbed_stage2_fixture = _materialize_generated_mover_after_seal(stage2_perturbed_truth)
+    perturbed_stage2_fixture = _materialize_full_mover_after_seal(stage2_perturbed_truth)
     perturbed_stage2_search_night = replace(
         perturbed_stage2_fixture.night,
         predictions=stage2_predictions,
     )
     perturbed_stage2_search = run_night_search(perturbed_stage2_search_night, stage2_predictions)
+    perturbed_stage2_fixture = perturbed_stage2_search_night = None
+    stage2_generated = replace(
+        stage2_generated,
+        search_fixture=_release_pixels(stage2_generated.search_fixture, registered=True),
+    )
+    stage2_perturbed_truth = replace(
+        stage2_perturbed_truth,
+        search_fixture=_release_pixels(stage2_perturbed_truth.search_fixture, registered=True),
+    )
+    stage2_fixture = _release_pixels(stage2_fixture)
     # Post-seal firewall: the latent Stage-II truth was perturbed (and Stage-II pixels were
     # rendered from it) after the physical prediction was sealed. Re-derive every sealed
     # artifact from the sealed objects and require them unchanged.
@@ -2930,6 +3035,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     stage2_controls, stage2_valid_controls, stage2_censored = _stage2_translated_nulls(
         stage2_search_night
     )
+    stage2_search_night = _release_night(stage2_search_night)
+    stage2_fixture = _release_pixels(stage2_fixture, native=False, registered=True)
 
     stage1_corridors = tuple(
         _prediction_corridor(predictions) for predictions in stage1_predictions.values()
@@ -2981,9 +3088,13 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         )
         control_mask_hole = run_night_search(control_hole_night, control_hole_predictions)
 
+    stage1_differences = None
+    stage1 = [_release_pixels(fixture, native=False, registered=True) for fixture in stage1]
+    selected_stage1 = next(fixture for fixture in stage1 if fixture.date == selected_date)
+    control_hole_night = None
     # The held-back decoy uses the actual Stage-II products/references/WCS and
     # static scene, but contains no planted moving source.
-    heldback_decoy_generated = _make_night_products(
+    heldback_decoy_generated = _make_full_night_products(
         date=stage2_date,
         day_offset=stage2_day,
         origin_time=origin_time,
@@ -3002,17 +3113,21 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
 
     # Exercise fail-closed maxima overflow through the actual pixel search.
     clutter_images = np.array(heldback_decoy_fixture.night.images, copy=True)
+    clutter_height, clutter_width = clutter_images.shape[1:]
     for row in range(9):
         for column in range(9):
-            _add_gaussian(
+            plant_gaussian(
                 clutter_images[0],
-                55.0 + 48.0 * column,
-                55.0 + 48.0 * row,
+                clutter_width / 2.0 + 48.0 * (column - 4),
+                clutter_height / 2.0 + 48.0 * (row - 4),
                 32.0,
                 sigma=1.1,
             )
     clutter_night = replace(heldback_decoy_fixture.night, images=clutter_images)
     clutter_search = run_night_search(clutter_night, stage2_predictions)
+    clutter_night = clutter_images = None
+    heldback_decoy_fixture = _release_pixels(heldback_decoy_fixture, registered=True)
+    heldback_decoy_generated = None
 
     # Execute controls through calibration rather than manufacturing a result.
     all_products = [
@@ -3059,7 +3174,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             strict=True,
         )
     )
-    artifact_generated = _make_night_products(
+    artifact_generated = _make_full_night_products(
         date=day_plus,
         day_offset=1,
         origin_time=origin_time,
@@ -3077,10 +3192,12 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     starved = fit_gaia_affine(
         artifact_fixture.products[0].reference_rows[:12], evaluation_xy=((0.0, 0.0),)
     )
+    artifact_fixture = _release_pixels(artifact_fixture, registered=True)
+    artifact_generated = None
     # Exercise K overflow through the same pixel and linkage path, with three
     # coherent injected tracks and three predeclared hypotheses.
     k_positions = tuple(trajectory(-1440 + value - 37.5) for value in local)
-    k_generated = _make_night_products(
+    k_generated = _make_full_night_products(
         date=day_minus,
         day_offset=-1,
         origin_time=origin_time,
@@ -3104,6 +3221,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         hypothesis_offsets_arcsec=k_hypotheses,
     )
     k_fixture_links = len(k_search.links)
+    k_fixture = _release_pixels(k_fixture, registered=True)
+    k_generated = None
     k_all_night = select_first_qualifying_stage1_night(
         {day_minus: k_search, day_plus: artifact_search},
         {
@@ -3115,7 +3234,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     k_overflow_state = k_all_night["status"]
     # A mask hole is recorded as censored without product replacement.
     hole_positions = tuple(trajectory(value) for value in (1440 + v - 37.5 for v in local))
-    hole_generated = _make_night_products(
+    hole_generated = _make_full_night_products(
         date=day_plus,
         day_offset=1,
         origin_time=origin_time,
@@ -3127,6 +3246,8 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     )
     hole_fixture = hole_generated.search_fixture
     hole_search = run_night_search(hole_fixture.night, hole_fixture.night.predictions)
+    hole_fixture = _release_pixels(hole_fixture, registered=True)
+    hole_generated = None
     # Premature held-back access is denied by the production chronology ledger.
     ledger = Phase06StageLedger("phase06-fixture", "a" * 64, "b" * 40)
     start = datetime(2020, 1, 1, tzinfo=UTC)
@@ -3398,16 +3519,10 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                 == original_truth_perturbed.search_fixture.selected_product_ids
             ),
             "predictions_unchanged_after_latent_metadata_perturbation": (
-                _search_visible_digest(original)
-                == _search_visible_digest(original_truth_perturbed.search_fixture)
+                original_search_input_digest == original_perturbed_input_digest
             ),
             "generated_image_bytes_unchanged_after_latent_metadata_perturbation": (
-                hashlib.sha256(np.ascontiguousarray(original.night.images).tobytes()).hexdigest()
-                == hashlib.sha256(
-                    np.ascontiguousarray(
-                        original_truth_perturbed.search_fixture.night.images
-                    ).tobytes()
-                ).hexdigest()
+                original_image_sha256 == original_perturbed_image_sha256
             ),
             "passed": latent_firewall_passed,
         },
@@ -3433,10 +3548,22 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             "tangent_footprint_height_deg": _wcs_footprint(
                 original.products[0].detector_wcs, DETECTOR_SHAPE_YX
             ).height_deg,
-            "local_pixel_backed_cutout_shape": [LOCAL_SIZE, LOCAL_SIZE],
+            "native_pixel_backed_product_shape": list(DETECTOR_SHAPE_YX),
+            "registered_search_grid_shape": original_pixel_ledger["registered_shape"],
+            "full_quadrant_pixel_backed": all(
+                ledger["full_quadrant"]
+                for ledger in (
+                    original_pixel_ledger,
+                    *stage1_pixel_ledgers.values(),
+                    stage2_pixel_ledger,
+                )
+            ),
+            "qualified_support_by_date": {
+                fixture.date: [support.evidence() for support in fixture.qualified_supports]
+                for fixture in (original, *stage1, stage2_fixture)
+            },
             "products_have_independent_wcs_masks_times_fields_quadrants": all(
-                len({id(item.image) for item in fixture.products}) == len(fixture.products)
-                and len({id(item.mask) for item in fixture.products}) == len(fixture.products)
+                _ledger_for(fixture)["native_arrays_distinct"]
                 and len({id(item.detector_wcs) for item in fixture.products})
                 == len(fixture.products)
                 and len({id(item.crop_wcs) for item in fixture.products}) == len(fixture.products)
@@ -3645,8 +3772,12 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         "resource": {
             "candidate_network_requests": 0,
             "maximum_image_stack_bytes": max(
-                fixture.night.images.nbytes + fixture.night.masks.nbytes
-                for fixture in (original, *stage1, stage2_fixture)
+                ledger["registered_stack_bytes"]
+                for ledger in (
+                    original_pixel_ledger,
+                    *stage1_pixel_ledgers.values(),
+                    stage2_pixel_ledger,
+                )
             ),
             "candidate_process_tree_rss_bytes": None,
             "resource_cap_enforced_by_outer_package0_runner": True,

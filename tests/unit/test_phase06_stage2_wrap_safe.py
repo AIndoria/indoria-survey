@@ -96,9 +96,7 @@ def test_branch_crossing_union_equals_the_same_family_away_from_the_branch(monke
         assert sb["center_arcsec"][1] == pytest.approx(sa["center_arcsec"][1], abs=1e-9)
         delta = sb["center_arcsec"][0] - sa["center_arcsec"][0] - (half - 17.0)
         assert abs((delta + half) % FULL_TURN - half) < 1e-6
-    assert a.union["max_diameter_arcsec"] == pytest.approx(
-        b.union["max_diameter_arcsec"], abs=1e-6
-    )
+    assert a.union["max_diameter_arcsec"] == pytest.approx(b.union["max_diameter_arcsec"], abs=1e-6)
 
 
 def test_ordinary_non_branch_geometry_is_bit_identical_to_the_raw_arithmetic(monkeypatch):
