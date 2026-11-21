@@ -11,7 +11,7 @@ import copy
 import hashlib
 import itertools
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -35,6 +35,22 @@ from indoria.phase06.feasibility import (
     _wcs_footprint,
     run_night_search,
     select_first_qualifying_stage1_night,
+)
+from indoria.phase06.full_product import (
+    DETECTOR_SHAPE_YX as FULL_DETECTOR_SHAPE_YX,
+)
+from indoria.phase06.full_product import (
+    EDGE_EROSION_PX,
+    LegacyCropSupportError,
+    QualifiedSupport,
+    derive_qualified_support,
+    hull_inside_band,
+    interpolate_band,
+    knot_mapping,
+    native_noise_image,
+    plant_gaussian,
+    register_to_common_grid,
+    require_pixel_derived_support,
 )
 from indoria.phase06.geometry import (
     EnsembleBundle,
@@ -81,7 +97,12 @@ LOCAL_SCALE_ARCSEC = 1.0124
 REFERENCE_COUNT = 48
 
 
-def _local_tangent_support_rect() -> Rect:
+def _legacy_crop_support_rect() -> Rect:
+    """512-pixel crop rectangle of the LEGACY diagnostic fixtures only.
+
+    It is not support for a detector-sized product: the acceptance path derives support from
+    processed pixels (``full_product.QualifiedSupport``) and never calls this function.
+    """
     half_width_deg = ((LOCAL_SIZE - 1) / 2.0) * LOCAL_SCALE_ARCSEC / 3600.0
     return Rect(-half_width_deg, half_width_deg, -half_width_deg, half_width_deg)
 
@@ -101,6 +122,10 @@ class GaiaFit:
     covariance_aware: bool
     source_ids: tuple[str, ...]
     failure: str | None
+    # Chart offsets (arcsec, relative to the calibration centre) of the fit / holdout reference
+    # sets; the validated reference hulls used by pixel qualification. None when not evaluated.
+    fit_points: np.ndarray | None = field(default=None, compare=False, repr=False)
+    hold_points: np.ndarray | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -144,6 +169,7 @@ class NightFixture:
     metadata_corridor: Rect
     candidate_pairs_considered: int
     expanded_set_count: int
+    qualified_supports: tuple[QualifiedSupport, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -559,6 +585,8 @@ def fit_gaia_affine(
         True,
         tuple(row["source_id"] for row in rows),
         None if passed else "spatial_or_holdout_gate",
+        fit_points,
+        hold_points,
     )
 
 
@@ -1087,6 +1115,445 @@ def _make_night_products(
         ),
         LatentInjectionTruth(tuple(latent_positions_arcsec), target_pixel_by_product),
     )
+
+
+# =====================================================================================
+# Full-quadrant (acceptance) product path. Native 3072 x 3080 arrays; support is derived from the
+# pixels actually registered and searched (``full_product.QualifiedSupport``). The 512-pixel crop
+# path above is retained only for the legacy diagnostic fixtures and the frozen closed study.
+# =====================================================================================
+FULL_REFERENCE_LATTICE = (16, 16)
+FULL_REFERENCE_SPACING_ARCSEC = 200.0
+FULL_REFERENCE_JITTER_ARCSEC = 40.0
+FULL_STATIC_LATTICE = (14, 14)
+FULL_STATIC_SPACING_ARCSEC = 220.0
+
+
+def _offsets_array(
+    origin: tuple[float, float], ra: np.ndarray, dec: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Array form of ``_offset_from_origin`` (same chart, arcsec)."""
+
+    center = SkyCoord(ra=origin[0] * u.deg, dec=origin[1] * u.deg, frame="icrs")
+    points = SkyCoord(ra=np.asarray(ra) * u.deg, dec=np.asarray(dec) * u.deg, frame="icrs")
+    east, north = center.spherical_offsets_to(points)
+    return np.asarray(east.to_value(u.arcsec)), np.asarray(north.to_value(u.arcsec))
+
+
+def _full_static_offsets() -> tuple[tuple[float, float], ...]:
+    """Static-star sky lattice (arcsec, relative to the calibration centre); nearest-centre first."""
+
+    nx, ny = FULL_STATIC_LATTICE
+    rows = [
+        (
+            (ix - (nx - 1) / 2.0) * FULL_STATIC_SPACING_ARCSEC + 37.0,
+            (iy - (ny - 1) / 2.0) * FULL_STATIC_SPACING_ARCSEC + 29.0,
+        )
+        for iy in range(ny)
+        for ix in range(nx)
+    ]
+    return tuple(sorted(rows, key=lambda item: (math.hypot(*item), item)))
+
+
+def _full_reference_grid(
+    origin: tuple[float, float], center_offset_arcsec: tuple[float, float], product_id: str
+) -> tuple[tuple[str, float, float, int], ...]:
+    """Detector-wide reference lattice (catalogue epoch). Sky positions are static across the
+    products of one UTC date (the date prefix of the product id seeds the jitter); source ids
+    remain unique per product."""
+
+    nx, ny = FULL_REFERENCE_LATTICE
+    tag = hashlib.sha256(product_id.encode()).hexdigest()
+    rng = np.random.default_rng(int(hashlib.sha256(product_id[:10].encode()).hexdigest()[:12], 16))
+    jitter = rng.uniform(-1.0, 1.0, size=(nx * ny, 2)) * FULL_REFERENCE_JITTER_ARCSEC
+    rows = []
+    for iy in range(ny):
+        for ix in range(nx):
+            index = iy * nx + ix
+            east = (ix - (nx - 1) / 2.0) * FULL_REFERENCE_SPACING_ARCSEC + jitter[index, 0]
+            north = (iy - (ny - 1) / 2.0) * FULL_REFERENCE_SPACING_ARCSEC + jitter[index, 1]
+            ra, dec = _world_at_offset(
+                origin, center_offset_arcsec[0] + east, center_offset_arcsec[1] + north
+            )
+            rows.append((f"gaia-{tag[:10]}-{index:03d}", ra, dec, index))
+    return tuple(rows)
+
+
+def _full_reference_rows(
+    *,
+    origin_ra_dec: tuple[float, float],
+    calibration_center_arcsec: tuple[float, float],
+    product_id: str,
+    midpoint_utc: datetime,
+    detector_wcs: WCS,
+    seed: int,
+) -> tuple[tuple[dict[str, Any], tuple[float, float]], ...]:
+    """Detector-wide propagated reference rows. Features are SIP-corrected focal coordinates, so
+    the affine calibration models only the residual (the distortion is the frozen detector WCS)."""
+
+    height, width = FULL_DETECTOR_SHAPE_YX
+    margin = EDGE_EROSION_PX + 8
+    result = []
+    for source_id, ra, dec, random_index in _full_reference_grid(
+        origin_ra_dec, calibration_center_arcsec, product_id
+    ):
+        propagated = _propagated_reference(
+            (source_id, ra, dec, random_index), midpoint_utc, origin_ra_dec
+        )
+        _, ref_ra, ref_dec, _, propagated_covariance = propagated
+        x, y = detector_wcs.world_to_pixel_values(ref_ra, ref_dec)
+        if not (margin <= x < width - margin and margin <= y < height - margin):
+            continue
+        rng_xy = np.random.default_rng(seed ^ random_index)
+        measured_x = float(x + rng_xy.normal(0, 0.025))
+        measured_y = float(y + rng_xy.normal(0, 0.025))
+        focal_x, focal_y = detector_wcs.sip_pix2foc(
+            np.asarray([measured_x]), np.asarray([measured_y]), 0
+        )
+        expected_east, expected_north = _offset_from_origin(origin_ra_dec, ref_ra, ref_dec)
+        row = {
+            "source_id": source_id,
+            "random_index": random_index,
+            "x": float(focal_x[0]),
+            "y": float(focal_y[0]),
+            "east_arcsec": expected_east - calibration_center_arcsec[0],
+            "north_arcsec": expected_north - calibration_center_arcsec[1],
+            "quadrant_bin": f"q{(0 if x < width / 2 else 1) + (0 if y < height / 2 else 2)}",
+            "propagated_covariance_arcsec2": propagated_covariance
+            + np.eye(2) * (0.025 * DETECTOR_SCALE_ARCSEC) ** 2,
+            "position_proper_motion_parallax_covariance_5x5": np.diag(
+                [0.035**2, 0.035**2, 0.08**2, 0.08**2, 0.1**2]
+            ),
+            "proper_motion_mas_yr": [0.0, 0.0],
+            "parallax_mas": 1.0,
+        }
+        result.append((row, (float(x), float(y))))
+    return tuple(result)
+
+
+def _make_full_product(
+    alternative: FootprintAlternative,
+    *,
+    midpoint_utc: datetime,
+    origin_ra_dec: tuple[float, float],
+    pointing_center_arcsec: tuple[float, float],
+    calibration_center_arcsec: tuple[float, float],
+    target_offset_arcsec: tuple[float, float],
+    seed: int,
+    plant_target: bool = True,
+    static_contaminant: bool = False,
+    additional_track_offsets: tuple[tuple[float, float], ...] = (),
+    mask_target: bool = False,
+) -> tuple[SyntheticQuadrantProduct, tuple[float, float]]:
+    """One native-scale quadrant: image, mask, references and static sources in detector pixels."""
+
+    center_ra_dec = _world_at_offset(
+        origin_ra_dec,
+        pointing_center_arcsec[0]
+        + (alternative.footprint.x_min_deg + alternative.footprint.x_max_deg) * 1800.0,
+        pointing_center_arcsec[1]
+        + (alternative.footprint.y_min_deg + alternative.footprint.y_max_deg) * 1800.0,
+    )
+    detector_wcs = _make_detector_wcs(center_ra_dec)
+    footprint = _wcs_footprint(detector_wcs, DETECTOR_SHAPE_YX)
+    image = native_noise_image(seed)
+    mask = np.zeros(DETECTOR_SHAPE_YX, dtype=bool)
+
+    def pixel_of(east: float, north: float) -> tuple[float, float]:
+        world = _world_at_offset(origin_ra_dec, east, north)
+        x, y = detector_wcs.world_to_pixel_values(*world)
+        return float(x), float(y)
+
+    static_xy: tuple[float, float] | None = None
+    for index, (east, north) in enumerate(_full_static_offsets()):
+        x, y = pixel_of(calibration_center_arcsec[0] + east, calibration_center_arcsec[1] + north)
+        if index == 0:
+            static_xy = (x, y)
+        plant_gaussian(image, x, y, 24.0, sigma=1.25)
+    assert static_xy is not None
+    target_xy = pixel_of(*target_offset_arcsec)
+    if plant_target and not mask_target:
+        plant_gaussian(image, target_xy[0], target_xy[1], 36.0, sigma=1.15)
+    for east_offset, north_offset in additional_track_offsets:
+        x, y = pixel_of(target_offset_arcsec[0] + east_offset, target_offset_arcsec[1] + north_offset)
+        plant_gaussian(image, x, y, 34.0, sigma=1.15)
+    if static_contaminant:
+        x, y = pixel_of(*calibration_center_arcsec)
+        plant_gaussian(image, x, y, 36.0, sigma=1.15)
+    if mask_target:
+        x, y = map(int, map(round, target_xy))
+        mask[max(0, y - 3) : y + 4, max(0, x - 3) : x + 4] = True
+    reference_records = _full_reference_rows(
+        origin_ra_dec=origin_ra_dec,
+        calibration_center_arcsec=calibration_center_arcsec,
+        product_id=alternative.product_id,
+        midpoint_utc=midpoint_utc,
+        detector_wcs=detector_wcs,
+        seed=seed,
+    )
+    for _, (x, y) in reference_records:
+        plant_gaussian(image, x, y, 28.0, sigma=1.1)
+    return (
+        SyntheticQuadrantProduct(
+            alternative.product_id,
+            alternative.shutter_id,
+            alternative.field_id,
+            alternative.quadrant,
+            midpoint_utc,
+            DETECTOR_SHAPE_YX,
+            footprint,
+            detector_wcs,
+            detector_wcs,  # full product: pixel WCS == detector WCS (there is no crop)
+            image,
+            mask,
+            tuple(row for row, _ in reference_records),
+            static_xy,
+        ),
+        target_xy,
+    )
+
+
+def _registered_full_night(
+    date: str,
+    products: tuple[SyntheticQuadrantProduct, ...],
+    *,
+    midpoint_offsets_minute: tuple[float, ...],
+    search_seed_positions_arcsec: tuple[tuple[float, float], ...],
+    origin_ra_dec: tuple[float, float],
+    stage_center_arcsec: tuple[float, float],
+    calibration_center_arcsec: tuple[float, float],
+    calibrations: tuple[GaiaFit, ...],
+    sigma_arcsec: float,
+) -> tuple[SyntheticNight, tuple[QualifiedSupport, ...]]:
+    if not (
+        len(products) == len(midpoint_offsets_minute) == len(search_seed_positions_arcsec)
+        == len(calibrations)
+    ):
+        raise ValueError("registered mosaic products must map to every shutter")
+    center_world = _world_at_offset(origin_ra_dec, *stage_center_arcsec)
+    common = WCS(naxis=2)
+    common.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    height, width = FULL_DETECTOR_SHAPE_YX
+    common.wcs.crpix = [(width + 1) / 2, (height + 1) / 2]
+    common.wcs.crval = list(center_world)
+    cosine = math.cos(math.radians(center_world[1]))
+    scale = DETECTOR_SCALE_ARCSEC / 3600.0
+    common.wcs.cd = np.array([[-scale / cosine, 0.0], [0.0, scale]])
+    common.wcs.radesys = "ICRS"
+    shape = (height, width)
+
+    def calib_chart(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ra, dec = common.pixel_to_world_values(x, y)
+        east, north = _offsets_array(origin_ra_dec, ra, dec)
+        return east - calibration_center_arcsec[0], north - calibration_center_arcsec[1]
+
+    knots_e, knots_n = knot_mapping(calib_chart, shape)
+    images = np.zeros((len(products), height, width), dtype=np.float32)
+    masks = np.zeros((len(products), height, width), dtype=bool)
+    for index, (product, fit) in enumerate(zip(products, calibrations, strict=True)):
+        if fit.fit_points is None or fit.hold_points is None:
+            masks[index] = True  # no validated reference hulls: nothing usable
+            continue
+
+        def hulls(rows: slice, _sx: np.ndarray, _sy: np.ndarray, fit: GaiaFit = fit) -> np.ndarray:
+            east = interpolate_band(knots_e, rows, width)
+            north = interpolate_band(knots_n, rows, width)
+            return ~(
+                hull_inside_band(fit.fit_points, east, north)
+                & hull_inside_band(fit.hold_points, east, north)
+            )
+
+        images[index], masks[index] = register_to_common_grid(
+            product.image,
+            product.mask,
+            product.crop_wcs,
+            common,
+            shape,
+            extra_invalid=hulls,
+        )
+
+    def stage_chart(ra: np.ndarray, dec: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return _offsets_array(center_world, ra, dec)
+
+    # Qualified support follows the pixels the search can use: the validity that leave-one-out
+    # subtraction computes from the masks (own mask, >= 3 other usable same-date frames).
+    usable_counts = np.sum(~masks, axis=0)
+    supports: list[QualifiedSupport] = []
+    for index in range(len(products)):
+        supported = (~masks[index]) & (usable_counts >= 4)
+        supports.append(derive_qualified_support(supported, common, stage_chart))
+    predictions = []
+    for index, ((east, north), time_min) in enumerate(
+        zip(search_seed_positions_arcsec, midpoint_offsets_minute, strict=True)
+    ):
+        predictions.append(
+            SlotPrediction(
+                f"{date}-{index:02d}",
+                time_min,
+                east - stage_center_arcsec[0],
+                north - stage_center_arcsec[1],
+                sigma_arcsec,
+                2.0,
+                0.4,
+                supports[index].rect,
+            )
+        )
+    star_ra, star_dec = products[0].crop_wcs.pixel_to_world_values(*products[0].static_source_xy)
+    sx, sy = common.world_to_pixel_values(star_ra, star_dec)
+    night = SyntheticNight(
+        date=date,
+        fields=tuple(product.field_id for product in products),
+        quadrants=tuple(product.quadrant for product in products),
+        times_minutes=midpoint_offsets_minute,
+        predictions=tuple(predictions),
+        wcs=common,
+        images=images,
+        masks=masks,
+        static_positions_xy=((float(sx), float(sy)),),
+        mover_count=1,
+        pixel_scale_arcsec=DETECTOR_SCALE_ARCSEC,
+    )
+    return night, tuple(supports)
+
+
+def _materialize_full_mover_after_seal(generated: GeneratedNight) -> NightFixture:
+    """Generator-only: plant the sealed latent mover in native pixels and re-register images.
+
+    The registered mask and the qualified support were sealed before this call and cannot depend
+    on pixel values, so only the image planes are resampled.
+    """
+
+    fixture = generated.search_fixture
+    night = fixture.night
+    height, width = night.images.shape[1:]
+    images = np.zeros_like(night.images)
+    for index, product in enumerate(fixture.products):
+        plant_gaussian(
+            product.image,
+            *generated.latent_truth.target_pixel_by_product[product.product_id],
+            36.0,
+            sigma=1.15,
+        )
+        images[index], _ = register_to_common_grid(
+            product.image,
+            product.mask,
+            product.crop_wcs,
+            night.wcs,
+            (height, width),
+            compute_mask=False,
+        )
+    return replace(fixture, night=replace(night, images=images, mover_count=1))
+
+
+def _make_full_night_products(
+    *,
+    date: str,
+    day_offset: int,
+    origin_time: datetime,
+    origin_ra_dec: tuple[float, float],
+    nominal_center_arcsec: tuple[float, float],
+    latent_positions_arcsec: tuple[tuple[float, float], ...],
+    search_seed_positions_arcsec: tuple[tuple[float, float], ...],
+    mask_target_index: int | None = None,
+    plant_mover: bool = True,
+    static_contaminant: bool = False,
+    additional_track_offsets: tuple[tuple[float, float], ...] = (),
+    local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
+) -> GeneratedNight:
+    """Full-quadrant counterpart of ``_make_night_products`` (same selection and seal order)."""
+
+    if len(latent_positions_arcsec) != 6 or len(search_seed_positions_arcsec) != 6:
+        raise ValueError("synthetic night requires six latent and six search-visible positions")
+    if len(local_times) != 6 or not all(math.isfinite(value) for value in local_times):
+        raise ValueError("synthetic night requires six finite shutter midpoints")
+    date_time = origin_time + timedelta(days=day_offset)
+    alternatives = _fixture_footprint_alternatives(
+        date, origin_ra_dec, nominal_center_arcsec, local_times=local_times
+    )
+    corridor_by_shutter = {f"{date}-s{i}": Rect(-1.0, 1.0, -1.0, 1.0) for i in range(6)}
+    selection = select_joint_product_set(
+        tuple(alternatives),
+        corridor_by_shutter,
+        reference_midpoint_minutes=float(np.median(local_times)),
+        first_pair_cap=24,
+        retained_core_cap=8,
+        extra_shutters=2,
+    )
+    if selection is None:
+        raise RuntimeError(f"no four-frame common-support mosaic for {date}")
+    selected_alternatives = selection.products
+    products: list[SyntheticQuadrantProduct] = []
+    target_pixel_by_product: dict[str, tuple[float, float]] = {}
+    fits: dict[str, GaiaFit] = {}
+    for alt in selected_alternatives:
+        shutter = int(alt.shutter_id.rsplit("s", 1)[1])
+        time_utc = date_time + timedelta(minutes=local_times[shutter])
+        seed = int(hashlib.sha256(f"{alt.product_id}:{date}".encode()).hexdigest()[:8], 16)
+        product, target_pixel_xy = _make_full_product(
+            alt,
+            midpoint_utc=time_utc,
+            origin_ra_dec=origin_ra_dec,
+            pointing_center_arcsec=nominal_center_arcsec,
+            calibration_center_arcsec=nominal_center_arcsec,
+            target_offset_arcsec=latent_positions_arcsec[shutter],
+            seed=seed,
+            plant_target=plant_mover,
+            static_contaminant=static_contaminant,
+            additional_track_offsets=additional_track_offsets,
+            mask_target=(mask_target_index == shutter),
+        )
+        target_pixel_by_product[product.product_id] = target_pixel_xy
+        eval_points = ((-45.0, -45.0), (-45.0, 45.0), (45.0, -45.0), (45.0, 45.0), (0.0, 0.0))
+        fits[product.product_id] = fit_gaia_affine(product.reference_rows, evaluation_xy=eval_points)
+        products.append(product)
+    products.sort(key=lambda product: product.midpoint_utc)
+    ordered_alternatives = tuple(
+        sorted(selected_alternatives, key=lambda item: item.utc_midpoint_minutes)
+    )
+    stage_center = tuple(
+        np.mean(np.asarray(search_seed_positions_arcsec, dtype=np.float64), axis=0).tolist()
+    )
+    ordered_fits = tuple(fits[product.product_id] for product in products)
+    night, supports = _registered_full_night(
+        date,
+        tuple(products),
+        midpoint_offsets_minute=local_times,
+        search_seed_positions_arcsec=search_seed_positions_arcsec,
+        origin_ra_dec=origin_ra_dec,
+        stage_center_arcsec=stage_center,
+        calibration_center_arcsec=nominal_center_arcsec,
+        calibrations=ordered_fits,
+        sigma_arcsec=2.0,
+    )
+    return GeneratedNight(
+        NightFixture(
+            date,
+            night,
+            tuple(products),
+            tuple(item.product_id for item in ordered_alternatives),
+            selection.core_count,
+            selection.ranked_core_ids,
+            selection.supported_area_by_shutter_deg2,
+            ordered_fits,
+            Rect(-1.0, 1.0, -1.0, 1.0),
+            selection.candidate_pairs_considered,
+            len(selection.expanded_sets),
+            supports,
+        ),
+        LatentInjectionTruth(tuple(latent_positions_arcsec), target_pixel_by_product),
+    )
+
+
+def fixture_slot_supports(fixture: NightFixture) -> tuple[Rect, ...]:
+    """Per-exposure search support of a full-product night: the certified pixel-derived rectangles.
+
+    This is the single accessor consumed by the target search, the controls and the sealed
+    evidence; raw rectangles are refused (``LegacyCropSupportError``).
+    """
+
+    if not fixture.qualified_supports:
+        raise LegacyCropSupportError("night fixture carries no pixel-derived qualified support")
+    return tuple(require_pixel_derived_support(support) for support in fixture.qualified_supports)
 
 
 def _measure_peaks(
@@ -2345,7 +2812,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
     ]
     stage2_center = tuple(np.mean(np.asarray(stage2_predictions_origin), axis=0).tolist())
-    stage2_search_support = _local_tangent_support_rect()
+    stage2_search_support = _legacy_crop_support_rect()
 
     def compute_sealed_digest() -> str:
         return canonical_sha256(
@@ -3518,7 +3985,7 @@ def _run_legacy_tangent_plane_diagnostic_fixture() -> dict[str, Any]:
         )
         stage2_sigma.append(max(0.65, math.sqrt(parameter_variance + mode_spread**2 + 0.25)))
     stage2_center = tuple(np.mean(np.asarray(stage2_predictions_origin), axis=0).tolist())
-    stage2_search_support = _local_tangent_support_rect()
+    stage2_search_support = _legacy_crop_support_rect()
     sealed_prediction_digest = canonical_sha256(
         {
             "stage1_dates": [fixture.date for fixture in stage1],

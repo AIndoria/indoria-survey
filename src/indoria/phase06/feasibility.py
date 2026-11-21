@@ -293,6 +293,9 @@ def _templates() -> tuple[np.ndarray, ...]:
     return tuple(result)
 
 
+LEAVE_ONE_OUT_BAND_ROWS = 256
+
+
 def _leave_one_out(
     night: SyntheticNight, available_indices: tuple[int, ...]
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -300,19 +303,25 @@ def _leave_one_out(
         index < 0 or index >= len(night.times_minutes) for index in available_indices
     ):
         raise ValueError("leave-one-out exposure roster is malformed")
-    data = np.where(
-        night.masks[list(available_indices)], np.nan, night.images[list(available_indices)]
-    )
+    indices = list(available_indices)
     diff = np.zeros_like(night.images, dtype=np.float32)
     supported = np.zeros_like(night.masks, dtype=bool)
-    valid_counts = np.sum(~night.masks[list(available_indices)], axis=0)
-    for position, index in enumerate(available_indices):
-        others = np.delete(data, position, axis=0)
-        with np.errstate(invalid="ignore"):
-            background = np.ma.median(np.ma.masked_invalid(others), axis=0).filled(np.nan)
-        valid = (~night.masks[index]) & (valid_counts >= 4) & np.isfinite(background)
-        supported[index] = valid
-        diff[index] = np.where(valid, night.images[index] - background, 0.0)
+    height = night.images.shape[1]
+    # Row bands bound the transient masked-median buffers on native-scale products; every pixel's
+    # median/validity depends only on that pixel's own column of exposures, so the band size cannot
+    # change any value.
+    for start in range(0, height, LEAVE_ONE_OUT_BAND_ROWS):
+        rows = slice(start, min(height, start + LEAVE_ONE_OUT_BAND_ROWS))
+        band_masks = night.masks[indices][:, rows]
+        data = np.where(band_masks, np.nan, night.images[indices][:, rows])
+        valid_counts = np.sum(~band_masks, axis=0)
+        for position, index in enumerate(available_indices):
+            others = np.delete(data, position, axis=0)
+            with np.errstate(invalid="ignore"):
+                background = np.ma.median(np.ma.masked_invalid(others), axis=0).filled(np.nan)
+            valid = (~night.masks[index][rows]) & (valid_counts >= 4) & np.isfinite(background)
+            supported[index][rows] = valid
+            diff[index][rows] = np.where(valid, night.images[index][rows] - background, 0.0)
     return diff, supported
 
 
@@ -497,10 +506,16 @@ def _stage2_translated_nulls(
     night: SyntheticNight,
 ) -> tuple[list[dict[str, Any]], int, int]:
     target = _prediction_corridor(night.predictions)
-    support = _wcs_footprint(night.wcs, tuple(map(int, night.images.shape[1:])))
+    footprint = _wcs_footprint(night.wcs, tuple(map(int, night.images.shape[1:])))
+    # The translated mapping is qualified against the SAME per-exposure support object the target
+    # search carries (pixel-derived for full products); the grid footprint is only the fallback
+    # for legacy slots that carry no explicit support.
     offsets = translated_feasible_offsets(
         target,
-        {slot.slot_id: support for slot in night.predictions},
+        {
+            slot.slot_id: slot.search_support if slot.search_support is not None else footprint
+            for slot in night.predictions
+        },
         retain=20,
     )
     base_differences = _leave_one_out(night, tuple(range(len(night.times_minutes))))

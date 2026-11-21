@@ -877,9 +877,18 @@ def seal_stage2_prediction(
     covariance_array = np.asarray(covariances)
     tangent_array = np.asarray(tangents)
     scale_array = np.asarray(scales)
+    # Wrap-safe union construction (the established original-family semantics): every mode centre
+    # of the date is placed on one canonical continuous east branch (smallest enclosing arc) before
+    # any min/max or centre/reach arithmetic. The stored tangent array is unchanged; for a family
+    # that does not straddle the branch cut the placement is bit-identical to the raw values.
+    branch_tangent = tangent_array.astype(np.float64, copy=True)
+    if branch_tangent.ndim == 3 and branch_tangent.shape[-1] == 2:
+        branch_tangent[..., 0] = unwrap_chart_branch(branch_tangent[..., 0].reshape(-1)).reshape(
+            branch_tangent.shape[:-1]
+        )
     slots = []
     for slot in range(len(epochs_tai)):
-        points = tangent_array[:, slot, :]
+        points = branch_tangent[:, slot, :]
         lower, upper = points.min(axis=0), points.max(axis=0)
         center = (lower + upper) / 2.0
         radius = 0.0
