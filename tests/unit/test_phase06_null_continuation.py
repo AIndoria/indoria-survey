@@ -1035,6 +1035,7 @@ def test_pinning_uses_taskset_not_allowedcpus():
     argv = sl.coordinator_scope_argv("coord", ["python", "-m", "x"])
     assert argv[argv.index("--") + 1 : argv.index("--") + 4] == ["taskset", "-c", "7"]
     assert not any("AllowedCPUs" in a for a in argv)
+    assert f"--property=MemoryMax={12 * 2**30}" in argv
     assert [sl.worker_cpu(k) for k in range(6)] == [1, 2, 3, 4, 5, 6]
 
 

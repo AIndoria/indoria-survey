@@ -31,7 +31,7 @@ from indoria.phase06.batched_fit import (
     fit_stage1_batch,
 )
 from indoria.phase06.contracts import canonical_sha256
-from indoria.phase06.envelope import grid_discreteness_margin
+from indoria.phase06.envelope import chart_displacement_arcsec, grid_discreteness_margin
 from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.physical import (
     ARCSEC_RAD,
@@ -436,7 +436,7 @@ def _original_family_slot_union_from_prediction(
             ):
                 there_index = cell_by_index.get(neighbor)
                 if there_index is not None:
-                    difference = float(np.linalg.norm(points[there_index] - points[here_index]))
+                    difference = chart_displacement_arcsec(points[there_index], points[here_index])
                     line = cell.rate_index if axis == "range" else cell.range_index
                     axis_differences[axis].append((here, line, difference))
 
@@ -477,10 +477,8 @@ def _original_family_slot_union_from_prediction(
                     neighbor = (index[0] + di, index[1] + dj)
                     if neighbor in cell_by_index:
                         boundary_differences.append(
-                            float(
-                                np.linalg.norm(
-                                    points[cell_by_index[neighbor]] - points[cell_by_index[index]]
-                                )
+                            chart_displacement_arcsec(
+                                points[cell_by_index[neighbor]], points[cell_by_index[index]]
                             )
                         )
                     else:
@@ -492,10 +490,8 @@ def _original_family_slot_union_from_prediction(
                     neighbor = (index[0] - di, index[1] - dj)
                     if neighbor in cell_by_index:
                         boundary_differences.append(
-                            float(
-                                np.linalg.norm(
-                                    points[cell_by_index[neighbor]] - points[cell_by_index[index]]
-                                )
+                            chart_displacement_arcsec(
+                                points[cell_by_index[neighbor]], points[cell_by_index[index]]
                             )
                         )
                     else:
@@ -506,15 +502,15 @@ def _original_family_slot_union_from_prediction(
                 has_minus, has_plus = minus in cell_by_index, plus in cell_by_index
                 if has_minus != has_plus:
                     neighbor = minus if has_minus else plus
-                    delta = float(
-                        np.linalg.norm(
-                            points[cell_by_index[neighbor]] - points[cell_by_index[index]]
-                        )
+                    delta = chart_displacement_arcsec(
+                        points[cell_by_index[neighbor]], points[cell_by_index[index]]
                     )
                     boundary_differences.append(delta)
                 elif not has_minus and not has_plus:
                     reasons.append(f"grid_{axis}_boundary_has_no_resolved_neighbor")
-            if boundary_differences:
+            if not all(math.isfinite(value) for value in boundary_differences):
+                reasons.append(f"grid_{axis}_boundary_displacement_uncertifiable")
+            elif boundary_differences:
                 # A full one-sided adjacent-cell displacement is added at the retained-family
                 # edge. This is independent of the covariance ellipse and interior grid term.
                 boundary_margins[axis] = max(boundary_differences)

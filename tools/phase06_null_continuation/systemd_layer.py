@@ -13,6 +13,9 @@ from .common import GIB
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 SCOPE_MEMORY_MAX = 4 * GIB
 SLICE_MEMORY_MAX = 12 * GIB
+# Coordinator scope also hosts the deterministic final merge/post-processing (12 GiB allowance;
+# the former 2 GiB cap OOM-killed the merge).
+COORDINATOR_MEMORY_MAX = 12 * GIB
 ANCHOR_MEMORY_MAX = 64 * 1024**2
 THREAD_KEYS = (
     "OPENBLAS_NUM_THREADS",
@@ -56,7 +59,7 @@ def anchor_properties() -> list[str]:
 def coordinator_scope_argv(unit: str, command: list[str]) -> list[str]:
     return [
         "systemd-run", "--user", "--scope", "--unit", unit,
-        "--property=MemoryMax=2147483648", "--property=MemorySwapMax=0",
+        f"--property=MemoryMax={COORDINATOR_MEMORY_MAX}", "--property=MemorySwapMax=0",
         "--property=IPAddressDeny=any",
         "--", "taskset", "-c", str(COORDINATOR_CPU), *command,
     ]  # fmt: skip

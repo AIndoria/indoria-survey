@@ -97,6 +97,52 @@ def angular_separation(ra1: float, dec1: float, ra2: float, dec2: float) -> floa
     return 2.0 * math.asin(min(1.0, math.sqrt(max(a, 0.0))))
 
 
+# Largest chart latitude (spherical-offset north coordinate) at which a spherical angular
+# displacement is converted to chart units. The conversion divides by cos(latitude), so it is
+# refused (fail closed) before that factor can become large.
+CHART_CONVERSION_MAX_LATITUDE_RAD = math.radians(60.0)
+
+
+def chart_displacement_arcsec(first, second) -> float:
+    """Wrap-safe chart displacement (arcsec) between two spherical-offset chart points.
+
+    Points are ``(east, north)`` spherical-offset longitude/latitude in arcsec. The east
+    coordinate lives on a branch (``-180..180`` deg), so a plain coordinate subtraction can
+    contribute close to 360 deg for two angularly adjacent points. The angular separation ``d``
+    is the haversine distance (branch-independent). Chart units are recovered by the certified
+    conversion ``d / cos(phi_cap)`` with ``phi_cap = max(|lat|) + d`` (a geodesic of length d
+    cannot rise more than d in latitude, so it avoids the chart pole and its chart image has
+    Euclidean length at most ``d / cos(phi_cap)``). The returned value is the Euclidean distance
+    after wrapping the east difference to the shortest branch, which for ordinary geometry equals
+    the plain difference and is certified never to exceed that conversion bound. Returns
+    ``inf`` (fail closed) for non-finite data, latitudes beyond 90 deg, ``phi_cap`` beyond
+    ``CHART_CONVERSION_MAX_LATITUDE_RAD`` or a failed consistency certificate.
+    """
+    a = np.asarray(first, dtype=np.float64)
+    b = np.asarray(second, dtype=np.float64)
+    if a.shape != (2,) or b.shape != (2,) or not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return math.inf
+    lon1, lat1 = a * ARCSEC_RAD
+    lon2, lat2 = b * ARCSEC_RAD
+    if max(abs(lat1), abs(lat2)) > math.pi / 2.0:
+        return math.inf
+    separation = angular_separation(lon1, lat1, lon2, lat2)
+    cap = max(abs(lat1), abs(lat2)) + separation
+    if not cap <= CHART_CONVERSION_MAX_LATITUDE_RAD:
+        return math.inf
+    bound = separation / math.cos(cap)
+    # Wrap in arcsec so ordinary (|d_east| <= 180 deg) differences are bit-identical to the
+    # plain coordinate difference.
+    half_turn = 180.0 * 3600.0
+    d_east = float(b[0] - a[0])
+    if abs(d_east) > half_turn:
+        d_east -= math.copysign(2.0 * half_turn, d_east)
+    wrapped = float(np.linalg.norm(np.asarray([d_east, b[1] - a[1]])))
+    if wrapped * ARCSEC_RAD > bound * (1.0 + 1e-9) + 1e-18:
+        return math.inf
+    return wrapped
+
+
 def bound_caps(
     ra: np.ndarray, dec: np.ndarray, radius: np.ndarray
 ) -> tuple[Rectangle | None, str | None]:
