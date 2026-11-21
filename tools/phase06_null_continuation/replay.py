@@ -38,6 +38,15 @@ REPLAY_STATES = 3_604_480
 REPLAY_CPU_SECONDS = 8 * 3600
 REPLAY_WALL_SECONDS = 2 * 3600
 REPLAY_MERGE_MEMORY_BYTES = 12 * GIB
+# Phase-specific host admission (execution-only; the cgroup limits remain the hard boundary).
+REPLAY_LAUNCH_MIN_MEM_AVAILABLE_BYTES = 8 * GIB
+REPLAY_MERGE_MIN_MEM_AVAILABLE_BYTES = 12 * GIB
+HOST_PREFLIGHT = {
+    "scientific_launch_mem_available_min_bytes": REPLAY_LAUNCH_MIN_MEM_AVAILABLE_BYTES,
+    "merge_mem_available_min_bytes": REPLAY_MERGE_MIN_MEM_AVAILABLE_BYTES,
+}
+MERGE_PENDING_STATE = "merge_pending_memory"
+MERGE_PENDING_FILE = "merge_pending_memory.json"
 
 
 def build_replay_execution_manifest(
@@ -79,6 +88,7 @@ def build_replay_manifest(
     approval_record_sha256: str | None = None,
     status: str = "draft_unapproved",
     scheduler_path: str = "tools/phase06_null_continuation",
+    infrastructure_history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     execution = json.loads(Path(execution_manifest_path).read_text("utf-8"))
     original = json.loads(Path(original_manifest_path).read_text("utf-8"))
@@ -167,12 +177,13 @@ def build_replay_manifest(
             "scientific_retries": 0,
             "prior_charges": {
                 "cpu_seconds": float(charge["cpu_seconds"]),
-                "elapsed_seconds": 0.0,
+                "elapsed_seconds": float(charge["elapsed_seconds"]),
                 "states": 0,
                 "disk_bytes": 0,
             },
         },
-        "host_preflight": {"mem_available_min_bytes": 14 * GIB},
+        "host_preflight": dict(HOST_PREFLIGHT),
+        "infrastructure_history": infrastructure_history,
     }
 
 
@@ -211,6 +222,11 @@ def validate_replay_launchable(manifest: dict[str, Any]) -> None:
         raise ValueError("replay_manifest_resource_limits_not_the_authorised_replay_limits")
     if manifest["assignment"].get("preserved_indices") or manifest["assignment"].get("retry"):
         raise ValueError("replay_manifest_must_have_no_preserved_executions_or_retry")
+    if manifest.get("host_preflight") != HOST_PREFLIGHT:
+        raise ValueError("replay_manifest_host_preflight_not_the_authorised_phase_policy")
+    history = manifest.get("infrastructure_history")
+    if not isinstance(history, dict) or history.get("failed_launch_reserved_states") != 491520:
+        raise ValueError("replay_manifest_infrastructure_history_missing")
 
 
 def replay_preflight(
@@ -234,12 +250,32 @@ def replay_preflight(
         raise ValueError("replay_execution_manifest_changed_after_approval")
     if sha256_file(Path(manifest["science"]["wheel_path"])) != manifest["science"]["wheel_sha256"]:
         raise ValueError("replay_wheel_digest_mismatch")
-    if mem_available() < manifest["host_preflight"]["mem_available_min_bytes"]:
-        raise ValueError("host_mem_available_below_14_gib")
+    if mem_available() < manifest["host_preflight"]["scientific_launch_mem_available_min_bytes"]:
+        raise ValueError("host_mem_available_below_8_gib")
     if Path(output_dir).exists() and any(Path(output_dir).iterdir()):
         raise ValueError("replay_output_directory_must_be_new_and_empty")
     verify_replay_assignment(manifest["assignment"], roster)
     return manifest
+
+
+def merge_admission(manifest: dict[str, Any], mem_available_bytes: int) -> dict[str, Any] | None:
+    """None when the deterministic merge may start, else the ``merge_pending_memory`` record.
+
+    Host memory can only delay post-processing; it never invalidates or reruns a scientific
+    execution.
+    """
+
+    need = manifest["host_preflight"]["merge_mem_available_min_bytes"]
+    if mem_available_bytes >= need:
+        return None
+    return {
+        "state": MERGE_PENDING_STATE,
+        "mem_available_bytes": int(mem_available_bytes),
+        "required_bytes": int(need),
+        "scientific_executions_rerun": False,
+        "note": "worker outputs and statuses preserved; resume with the unchanged merge-only "
+        "command once the merge admission gate passes (post-processing, not a scientific retry)",
+    }
 
 
 def write_replay_manifest(path: Path, manifest: dict[str, Any]) -> str:

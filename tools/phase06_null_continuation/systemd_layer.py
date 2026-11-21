@@ -65,6 +65,12 @@ def coordinator_scope_argv(unit: str, command: list[str]) -> list[str]:
     ]  # fmt: skip
 
 
+def manifest_wheel_dir(manifest: dict[str, Any]) -> Path:
+    """Directory of the sealed wheel the frozen manifest selects (historical or corrected)."""
+
+    return Path(manifest["science"]["wheel_path"]).parent
+
+
 def bwrap_prefix(
     *,
     worker_dir: Path,

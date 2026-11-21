@@ -39,6 +39,12 @@ HISTORICAL_CLOSURE = {
 }
 
 
+INFRA_HISTORY = {
+    "failed_launch_reserved_states": 491520,
+    "cause": "corrected wheel directory not bound into worker bwrap sandbox",
+}
+
+
 def _execution_manifest(tmp: Path, *, wheel: Path, commit: str = REPLAY_SCIENCE_COMMIT):
     original = fake_original_manifest(tmp / "orig-manifest.json")
     value = json.loads(original.read_text())
@@ -80,6 +86,7 @@ def _replay_manifest(tmp: Path, **overrides):
         replay_authorization_record_sha256="a" * 64,
         approval_record_sha256="b" * 64,
         status="approved",
+        infrastructure_history=INFRA_HISTORY,
     )
     manifest.update(overrides)
     path = tmp / "replay-manifest.json"
@@ -182,8 +189,8 @@ def test_replay_preflight_accepts_only_the_exact_clean_frozen_commit(tmp_path):
         _preflight(path, tmp_path / "run", head=SCIENCE_COMMIT)
     with pytest.raises(ValueError, match="science_tree_not_clean"):
         _preflight(path, tmp_path / "run", dirty=" M src/indoria/phase06/envelope.py")
-    with pytest.raises(ValueError, match="below_14_gib"):
-        _preflight(path, tmp_path / "run", mem=10 * GIB)
+    with pytest.raises(ValueError, match="below_8_gib"):
+        _preflight(path, tmp_path / "run", mem=7 * GIB)
     (tmp_path / "run").mkdir()
     (tmp_path / "run" / "x").write_text("x")
     with pytest.raises(ValueError, match="must_be_new_and_empty"):

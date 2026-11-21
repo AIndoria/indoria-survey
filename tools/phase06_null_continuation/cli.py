@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .common import GIB, REPLAY_SCHEMA, SCIENCE_COMMIT, load_frozen
+from .common import GIB, REPLAY_SCHEMA, SCIENCE_COMMIT, atomic_json_file, load_frozen
 from .manifest import (
     build_manifest,
     validate_launchable,
@@ -21,13 +21,15 @@ from .manifest import (
     write_manifest,
 )
 from .replay import (
+    MERGE_PENDING_FILE,
     build_replay_execution_manifest,
     build_replay_manifest,
+    merge_admission,
     replay_preflight,
     validate_replay_launchable,
     write_replay_manifest,
 )
-from .systemd_layer import mem_available_bytes
+from .systemd_layer import manifest_wheel_dir, mem_available_bytes
 
 SCHEDULER_ROOT = Path(__file__).resolve().parents[2]
 
@@ -121,6 +123,11 @@ def cmd_replay_manifest_draft(args) -> int:
         replay_authorization_record_sha256=args.authorization_sha256,
         approval_record_sha256=args.approval_sha256,
         status=args.status,
+        infrastructure_history=(
+            json.loads(args.infrastructure_history_json.read_text("utf-8"))
+            if args.infrastructure_history_json
+            else None
+        ),
     )
     if args.status == "approved":
         validate_replay_launchable(manifest)
@@ -149,6 +156,8 @@ def cmd_launch(args) -> int:
     manifest_path = Path(args.manifest).resolve()
     manifest = json.loads(manifest_path.read_text("utf-8"))
     code_repo = Path(manifest["science"]["code_repo"])
+    # the sandbox must expose the manifest-selected sealed wheel (never a hard-coded default)
+    wheel_dir = manifest_wheel_dir(manifest)
     frozen = load_frozen(code_repo)
     roster = _roster_pairs(frozen)
     preflight(manifest_path, args.output, results_dir=args.results, roster=roster)
@@ -182,7 +191,7 @@ def cmd_launch(args) -> int:
         return build_worker_command(
             row, worker_dir, study_id=study_id, slice_name=slice_name,
             scheduler_root=SCHEDULER_ROOT, code_repo=code_repo, python=sys.executable,
-            continuation_manifest=manifest_path, cache_root=out / "caches",
+            continuation_manifest=manifest_path, cache_root=out / "caches", wheel_dir=wheel_dir,
         )  # fmt: skip
 
     def spec_factory(kind, n):
@@ -204,7 +213,7 @@ def cmd_launch(args) -> int:
             unit=f"phase06-p0-cont-{study_id}-val-{kind.replace('_', '')}-{n}",
             slice_name=slice_name, worker=n, cpu=worker_cpu(n % 6), worker_dir=vdir,
             cache=cache, env=env, chdir=chdir, inner=inner, kind=kind,
-            artifact_path=str(artifact),
+            artifact_path=str(artifact), wheel_dir=wheel_dir,
         )  # fmt: skip
 
     def validations(active_layer):
@@ -218,6 +227,12 @@ def cmd_launch(args) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: coordinator.cancel())
     report = coordinator.run()
+    if manifest.get("schema") == REPLAY_SCHEMA:
+        pending = merge_admission(manifest, layer.mem_available_bytes())
+        if pending is not None:
+            atomic_json_file(out / MERGE_PENDING_FILE, pending)
+            print(json.dumps({"stop_reason": report["stop_reason"], **pending}))
+            return 4
     campaign = merge(
         frozen=frozen, manifest=manifest, original_results=args.results,
         continuation_dir=out, coordinator_report=report, manifest_path=manifest_path,
@@ -230,6 +245,45 @@ def cmd_launch(args) -> int:
             }
         )
     )
+    return 0 if campaign["execution_accounted_complete"] else 2
+
+
+def cmd_merge_resume(args) -> int:
+    """Unchanged deterministic merge-only resume after ``merge_pending_memory``.
+
+    Post-processing only: no worker is launched and no scientific execution is rerun.
+    """
+
+    from .merge import merge
+    from .systemd_layer import coordinator_scope_argv
+
+    manifest_path = Path(args.manifest).resolve()
+    manifest = json.loads(manifest_path.read_text("utf-8"))
+    if manifest.get("schema") != REPLAY_SCHEMA:
+        raise ValueError("merge_resume_is_only_for_the_corrected_replay")
+    validate_replay_launchable(manifest)
+    out = Path(args.output).resolve()
+    pending_path = out / MERGE_PENDING_FILE
+    if not pending_path.exists():
+        raise ValueError("merge_resume_requires_a_merge_pending_memory_state")
+    pending = merge_admission(manifest, mem_available_bytes())
+    if pending is not None:
+        atomic_json_file(pending_path, pending)
+        print(json.dumps(pending))
+        return 4
+    if not args.inside_scope:
+        unit = f"phase06-p0-cont-merge-{uuid.uuid4().hex[:12]}"
+        command = [sys.executable, "-m", "tools.phase06_null_continuation.cli", *sys.argv[1:]]
+        command += ["--inside-scope"]
+        return subprocess.call(coordinator_scope_argv(unit, command), cwd=SCHEDULER_ROOT)
+    frozen = load_frozen(Path(manifest["science"]["code_repo"]))
+    report = json.loads((out / "coordinator" / "coordinator-report.json").read_text("utf-8"))
+    campaign = merge(
+        frozen=frozen, manifest=manifest, original_results=None, continuation_dir=out,
+        coordinator_report=report, manifest_path=manifest_path,
+    )  # fmt: skip
+    pending_path.rename(out / (MERGE_PENDING_FILE + ".resolved"))
+    print(json.dumps({"execution_accounted_complete": campaign["execution_accounted_complete"]}))
     return 0 if campaign["execution_accounted_complete"] else 2
 
 
@@ -269,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--authorization-sha256", default=None)
     rep.add_argument("--approval-sha256", default=None)
     rep.add_argument("--status", default="draft_unapproved")
+    rep.add_argument("--infrastructure-history-json", default=None, type=Path)
     rep.add_argument("--out", required=True, type=Path)
     rep.set_defaults(func=cmd_replay_manifest_draft)
     launch = sub.add_parser("launch")
@@ -277,6 +332,11 @@ def main(argv: list[str] | None = None) -> int:
     launch.add_argument("--output", required=True, type=Path)
     launch.add_argument("--inside-scope", action="store_true")
     launch.set_defaults(func=cmd_launch)
+    resume = sub.add_parser("merge-resume")
+    resume.add_argument("--manifest", required=True, type=Path)
+    resume.add_argument("--output", required=True, type=Path)
+    resume.add_argument("--inside-scope", action="store_true")
+    resume.set_defaults(func=cmd_merge_resume)
     args = parser.parse_args(argv)
     return args.func(args)
 
