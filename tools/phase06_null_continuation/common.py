@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# Historical study identity (continuation manifests). Never silently accepted for the replay.
 SCIENCE_COMMIT = "0ea4af1889f091ff00e6256c6fb8566fc8723163"
+# Corrected wrap-safe replay identity: the frozen science commit the replay binds to.
+REPLAY_SCIENCE_COMMIT = "70c1f50d83ca1ca09f2ca09717b8054426e044e8"
+REPLAY_SCHEMA = "phase06-package0-null-feasibility-corrected-replay-manifest-v1"
 CONTINUATION_SCHEMA = "phase06-package0-null-feasibility-continuation-manifest-v1"
 NULL_REASON = "parallel_continuation_v1_reported_in_resource_ledger"
 TERMINAL_STATUSES_NOT_TERMINAL = {"unexecuted", "running", "started", "stopped_incomplete"}

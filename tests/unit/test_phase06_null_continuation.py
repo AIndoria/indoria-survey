@@ -32,6 +32,7 @@ from tools.phase06_null_continuation import systemd_layer as sl
 from tools.phase06_null_continuation.assignment import build_assignment
 from tools.phase06_null_continuation.common import (
     NULL_REASON,
+    REPLAY_SCIENCE_COMMIT,
     SCIENCE_COMMIT,
     Frozen,
     assert_indoria_from,
@@ -997,8 +998,15 @@ def test_primary_tree_head_and_cleanliness_unchanged():
             ["git", "-C", str(CODE_REPO), *args], capture_output=True, text=True, check=False
         ).stdout.strip()
 
+    # Strict and unchanged in form: the science tree must be exactly the frozen commit, clean.
+    # The frozen commit is now the corrected replay commit; the historical pin is separate.
     head, status = git("rev-parse", "HEAD"), git("status", "--porcelain")
-    assert head == SCIENCE_COMMIT and status == ""
+    assert head == REPLAY_SCIENCE_COMMIT and status == ""
+
+
+def test_historical_science_commit_pin_is_unchanged_and_distinct_from_the_replay_pin():
+    assert SCIENCE_COMMIT == "0ea4af1889f091ff00e6256c6fb8566fc8723163"
+    assert REPLAY_SCIENCE_COMMIT != SCIENCE_COMMIT
 
 
 # ============================================================ C2: empty, distinct caches

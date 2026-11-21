@@ -12,13 +12,20 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .common import GIB, SCIENCE_COMMIT, load_frozen
+from .common import GIB, REPLAY_SCHEMA, SCIENCE_COMMIT, load_frozen
 from .manifest import (
     build_manifest,
     validate_launchable,
     verify_assignment_in_manifest,
     verify_frozen_results,
     write_manifest,
+)
+from .replay import (
+    build_replay_execution_manifest,
+    build_replay_manifest,
+    replay_preflight,
+    validate_replay_launchable,
+    write_replay_manifest,
 )
 from .systemd_layer import mem_available_bytes
 
@@ -35,12 +42,18 @@ def preflight(
     manifest_path: Path,
     output_dir: Path,
     *,
-    results_dir: Path,
+    results_dir: Path | None,
     roster: list[tuple[str, str]],
     mem_available: Callable[[], int] = mem_available_bytes,
     git: Callable[..., str] = _git,
 ) -> dict[str, Any]:
     manifest = json.loads(Path(manifest_path).read_text("utf-8"))
+    if manifest.get("schema") == REPLAY_SCHEMA:
+        return replay_preflight(
+            manifest_path, output_dir, roster=roster, mem_available=mem_available, git=git
+        )
+    if results_dir is None:
+        raise ValueError("continuation_preflight_requires_results_dir")
     validate_launchable(manifest)
     code_repo = Path(manifest["science"]["code_repo"])
     if git(code_repo, "rev-parse", "HEAD") != SCIENCE_COMMIT:
@@ -80,6 +93,41 @@ def cmd_manifest_draft(args) -> int:
     return 0
 
 
+def cmd_replay_execution_manifest(args) -> int:
+    manifest = build_replay_execution_manifest(
+        args.original_manifest,
+        code_commit=args.code_commit,
+        wheel_path=str(args.wheel_path),
+        wheel_sha256=args.wheel_sha256,
+        prevalidation_charge={
+            "cpu_seconds": args.prevalidation_cpu_seconds,
+            "elapsed_seconds": args.prevalidation_elapsed_seconds,
+            "ledger_sha256": args.prevalidation_ledger_sha256,
+        },
+    )
+    print(write_replay_manifest(args.out, manifest))
+    return 0
+
+
+def cmd_replay_manifest_draft(args) -> int:
+    frozen = load_frozen(Path(args.code_repo))
+    manifest = build_replay_manifest(
+        execution_manifest_path=args.execution_manifest,
+        original_manifest_path=args.original_manifest,
+        roster=_roster_pairs(frozen),
+        scheduler_repo=args.scheduler_repo,
+        scheduler_commit=args.scheduler_commit,
+        historical_closure=json.loads(args.historical_closure_json.read_text("utf-8")),
+        replay_authorization_record_sha256=args.authorization_sha256,
+        approval_record_sha256=args.approval_sha256,
+        status=args.status,
+    )
+    if args.status == "approved":
+        validate_replay_launchable(manifest)
+    print(write_replay_manifest(args.out, manifest))
+    return 0
+
+
 def cmd_launch(args) -> int:
     from .coordinator import Coordinator, Limits
     from .launch_validation import (
@@ -104,7 +152,9 @@ def cmd_launch(args) -> int:
     frozen = load_frozen(code_repo)
     roster = _roster_pairs(frozen)
     preflight(manifest_path, args.output, results_dir=args.results, roster=roster)
-    frozen.read_manifest(Path(manifest["original_manifest_path"]))
+    frozen.read_manifest(
+        Path(manifest.get("execution_manifest_path") or manifest["original_manifest_path"])
+    )
     study_id = uuid.uuid4().hex[:12]
     if not args.inside_scope:
         unit = f"phase06-p0-cont-coord-{study_id}"
@@ -199,9 +249,31 @@ def main(argv: list[str] | None = None) -> int:
     draft.add_argument("--approval-sha256", default=None)
     draft.add_argument("--ruling-sha256", default=None)
     draft.set_defaults(func=cmd_manifest_draft)
+    exe = sub.add_parser("replay-execution-manifest")
+    exe.add_argument("--original-manifest", required=True, type=Path)
+    exe.add_argument("--code-commit", required=True)
+    exe.add_argument("--wheel-path", required=True, type=Path)
+    exe.add_argument("--wheel-sha256", required=True)
+    exe.add_argument("--prevalidation-cpu-seconds", required=True, type=float)
+    exe.add_argument("--prevalidation-elapsed-seconds", required=True, type=float)
+    exe.add_argument("--prevalidation-ledger-sha256", required=True)
+    exe.add_argument("--out", required=True, type=Path)
+    exe.set_defaults(func=cmd_replay_execution_manifest)
+    rep = sub.add_parser("replay-manifest-draft")
+    rep.add_argument("--code-repo", required=True, type=Path)
+    rep.add_argument("--execution-manifest", required=True, type=Path)
+    rep.add_argument("--original-manifest", required=True, type=Path)
+    rep.add_argument("--scheduler-repo", required=True)
+    rep.add_argument("--scheduler-commit", required=True)
+    rep.add_argument("--historical-closure-json", required=True, type=Path)
+    rep.add_argument("--authorization-sha256", default=None)
+    rep.add_argument("--approval-sha256", default=None)
+    rep.add_argument("--status", default="draft_unapproved")
+    rep.add_argument("--out", required=True, type=Path)
+    rep.set_defaults(func=cmd_replay_manifest_draft)
     launch = sub.add_parser("launch")
     launch.add_argument("--manifest", required=True, type=Path)
-    launch.add_argument("--results", required=True, type=Path)
+    launch.add_argument("--results", default=None, type=Path)
     launch.add_argument("--output", required=True, type=Path)
     launch.add_argument("--inside-scope", action="store_true")
     launch.set_defaults(func=cmd_launch)

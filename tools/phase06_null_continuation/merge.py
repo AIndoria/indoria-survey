@@ -77,17 +77,23 @@ def merge(
     *,
     frozen: Frozen,
     manifest: dict[str, Any],
-    original_results: Path,
+    original_results: Path | None,
     continuation_dir: Path,
     coordinator_report: dict[str, Any],
     manifest_path: Path,
 ) -> dict[str, Any]:
-    original_results, continuation_dir = Path(original_results), Path(continuation_dir)
+    original_results = Path(original_results) if original_results is not None else None
+    continuation_dir = Path(continuation_dir)
     merged = continuation_dir / "merged"
     roster = [(c.cell_id, n) for c, n in frozen.roster()]
     statuses = _load_statuses(continuation_dir)
-    original_ledger = json.loads((original_results / "ordered-execution-ledger.json").read_text())
-    original_rows = {r["execution_index"]: r for r in original_ledger["executions"]}
+    preserved = tuple(manifest["assignment"].get("preserved_indices", PRESERVED_INDICES))
+    original_rows: dict[int, dict[str, Any]] = {}
+    if preserved:
+        original_ledger = json.loads(
+            (original_results / "ordered-execution-ledger.json").read_text()
+        )
+        original_rows = {r["execution_index"]: r for r in original_ledger["executions"]}
     rows: list[dict[str, Any]] = []
     records: dict[int, dict[str, Any] | None] = {}
     resource_rows: list[dict[str, Any]] = []
@@ -111,7 +117,7 @@ def merge(
         }
         record = None
         resource: dict[str, Any] = {}
-        if index in PRESERVED_INDICES:
+        if index in preserved:
             pinned = manifest["completed"][name]
             _copy_verified(
                 original_results / "cells" / f"{name}.json",
@@ -186,7 +192,7 @@ def merge(
                 }
             resource["coordinator"] = per_exec.get(index)
             resource["status_resource"] = status.get("resource")
-        if index == 5:
+        if index == 5 and "n05_attempt1" in manifest:
             attempt1 = manifest["n05_attempt1"]
             row["attempts"] = [
                 {
@@ -278,7 +284,8 @@ def merge(
     prior = manifest["resource_limits"]["prior_charges"]
     campaign = {
         "schema": "phase06-package0-null-feasibility-campaign-v1",
-        "manifest_sha256": manifest["original_manifest_sha256"],
+        "manifest_sha256": manifest.get("execution_manifest_sha256")
+        or manifest["original_manifest_sha256"],
         "continuation_manifest_sha256": sha256_file(Path(manifest_path)),
         "frozen_input_digests": frozen.verify_frozen_inputs(),
         "execution_count": len(rows),
@@ -296,9 +303,7 @@ def merge(
         "resource_ledger_sha256": resource_ledger_sha,
         "total_charged_original_grid_states": prior["states"]
         + sum(
-            r["charged_original_grid_states"]
-            for r in rows
-            if r["execution_index"] not in PRESERVED_INDICES
+            r["charged_original_grid_states"] for r in rows if r["execution_index"] not in preserved
         ),
         "total_wall_seconds": prior["elapsed_seconds"]
         + coordinator_report["continuation_wall_seconds"],
@@ -307,7 +312,7 @@ def merge(
             (r["resource"].get("record_resources") or {}).get("execution_process_cpu_seconds")
             or 0.0
             for r in rows
-            if r["execution_index"] not in PRESERVED_INDICES
+            if r["execution_index"] not in preserved
         ),
         "total_process_tree_cpu_seconds": prior["cpu_seconds"]
         + coordinator_report["aggregate_cpu_seconds"],

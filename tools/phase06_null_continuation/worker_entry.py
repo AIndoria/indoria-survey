@@ -293,7 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     }
     status = run_one(
         frozen=frozen,
-        original_manifest_path=Path(cm["original_manifest_path"]),
+        original_manifest_path=Path(
+            cm.get("execution_manifest_path") or cm["original_manifest_path"]
+        ),
         context=context,
         worker_dir=args.worker_dir,
     )
