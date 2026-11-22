@@ -40,6 +40,8 @@ def test_freeze_package_never_evaluates_the_acceptance_seed(package):
     )
     assert package["confirmations"] == {
         "acceptance_seed_evaluated": False,
+        "orientation_derived": False,
+        "proposals_derived": False,
         "candidate_a_accessed": False,
         "final_fixture_executed": False,
     }
@@ -70,3 +72,13 @@ def test_freeze_package_is_deterministic(package):
         planning_commit="68ac532fcd4c28dfac5ea9430ec2ec532e76ab70",
     )  # fmt: skip
     assert again["package_sha256"] == package["package_sha256"]
+
+
+def test_freeze_package_pins_the_dedicated_acceptance_entrypoint(package):
+    entry = package["acceptance_and_hold_rules"]["acceptance_entrypoint"]
+    assert entry["function"] == "run_full_product_acceptance_fixture"
+    assert entry["historical_mover_fallback"] is False
+    assert entry["scene_origin"] == "SceneLayout.boresight_ra_dec_deg"
+    for key in ("source_sha256", "scene_builder_sha256", "sequential_core_sha256",
+                "physical_truth_module_sha256"):  # fmt: skip
+        assert len(entry[key]) == 64

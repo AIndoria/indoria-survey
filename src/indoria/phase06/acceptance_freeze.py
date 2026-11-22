@@ -23,6 +23,7 @@ from indoria.phase06 import (
     geometry,
     mosaic_fixture,
     null_feasibility_truth,
+    physical_truth,
 )
 from indoria.phase06.contracts import canonical_sha256
 
@@ -213,6 +214,35 @@ def build_freeze_package(
         },
         "acceptance_and_hold_rules": {
             "runner_sha256": _source_sha256(mf._run_full_sequential_feasibility),
+            "acceptance_entrypoint": {
+                "function": "run_full_product_acceptance_fixture",
+                "source_sha256": _source_sha256(mf.run_full_product_acceptance_fixture),
+                "scene_builder_sha256": _source_sha256(mf.build_acceptance_scene),
+                "scene_dataclass_sha256": _source_sha256(mf._SequentialScene),
+                "sequential_core_sha256": _source_sha256(mf._run_full_sequential_feasibility),
+                "required_sealed_inputs": [
+                    "AcceptanceTruthSelection",
+                    "SceneLayout",
+                    "SealedOriginalMeasurements",
+                    "reviewer_approval_sha256",
+                    "frozen_identities",
+                ],
+                "required_frozen_identities": list(mf.REQUIRED_FROZEN_IDENTITIES),
+                "truth_renderer": "SealedStateTruth(selected TruthGeneration.state)",
+                "historical_mover_fallback": False,
+                "scene_origin": "SceneLayout.boresight_ra_dec_deg",
+                "origin_time_utc": mf.ACCEPTANCE_ORIGIN_TIME.isoformat(),
+                "origin_time_rule": "fixture physical zero (origin + 37.5 min) is the recipe "
+                "reference noon, so fixture minute m is REFERENCE_UTC + m minutes",
+                "original_measurements": "build_original_measurement_realization: sealed truth "
+                "offsets at [-30,-15,+30,+45] + frozen integer noise matrix x 0.25 arcsec; "
+                "non-member original shutters interpolate the measured table in time",
+                "stream_consumption": "image and reference stream seeds salt the product noise "
+                "image and reference lattice; no stochastic mask generator exists",
+                "diagnostic_runner_role": "run_full_sequential_feasibility is an engineering "
+                "regression guard only (historical scene, seed 6005)",
+                "physical_truth_module_sha256": _sha256_file(Path(physical_truth.__file__)),
+            },
             "minimum_stage1_fallback_completions": 10,
             "disposition": "PASS only if all positive and negative gates and the held-back Stage-II "
             "result pass within the cap and resource limits; otherwise HOLD",
@@ -232,6 +262,8 @@ def build_freeze_package(
         ],
         "confirmations": {
             "acceptance_seed_evaluated": False,
+            "orientation_derived": False,
+            "proposals_derived": False,
             "candidate_a_accessed": False,
             "final_fixture_executed": False,
         },

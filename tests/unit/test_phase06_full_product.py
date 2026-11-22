@@ -112,7 +112,7 @@ def test_acceptance_runner_never_uses_the_512_crop_as_support():
     for forbidden in ("_legacy_crop_support_rect", "LOCAL_SIZE", "_make_night_products(",
                       "_materialize_generated_mover_after_seal(", "_slice_wcs("):  # fmt: skip
         assert forbidden not in body, forbidden
-    assert "_make_full_night_products(" in body and "fixture_slot_supports(" in body
+    assert "make_night(" in body and "fixture_slot_supports(" in body
     assert mf.LOCAL_SIZE == 512  # legacy diagnostics only
     full = source[source.index("def _make_full_product(") : source.index("def _measure_peaks(")]
     assert "LOCAL_SIZE" not in full and "_slice_wcs" not in full

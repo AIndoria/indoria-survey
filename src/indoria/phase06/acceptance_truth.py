@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import astropy.units as u
@@ -216,67 +216,84 @@ def _directions_at(
     ]
 
 
+ORIGINAL_SHUTTER_INDEXES = (0, 1, 4, 5)  # the four predeclared members of the six-shutter night
+ACCEPTANCE_ORIGIN_TIME = REFERENCE_UTC - timedelta(minutes=37.5)
+"""Fixture ``origin_time`` of the acceptance path: its physical zero (origin + 37.5 min) is the
+recipe's reference noon, so a fixture absolute minute ``m`` is exactly ``REFERENCE_UTC + m`` min."""
+
+
+def point_in_eroded_roster(
+    alternatives: tuple[Any, ...],
+    shutter_id: str,
+    east_deg: float,
+    north_deg: float,
+    erosion_deg: float = EDGE_EROSION_ARCSEC / 3600.0,
+) -> bool:
+    """Is the point inside any detector-WCS footprint of the shutter after the frozen erosion?
+
+    ``east_deg``/``north_deg`` are relative to the roster's nominal centre. No circle, box or other
+    approximation of the footprint enters: the footprints are the frozen detector-WCS ones.
+    """
+
+    for alternative in alternatives:
+        if alternative.shutter_id != shutter_id:
+            continue
+        rect = alternative.footprint
+        if (
+            rect.x_min_deg + erosion_deg <= east_deg <= rect.x_max_deg - erosion_deg
+            and rect.y_min_deg + erosion_deg <= north_deg <= rect.y_max_deg - erosion_deg
+        ):
+            return True
+    return False
+
+
 def raw_footprint_predicate(
     truth: TruthGeneration, layout: SceneLayout, assets: DynamicsAssets
 ) -> tuple[bool, str | None]:
     """Does the truth stay inside an edge-eroded roster footprint at every required epoch?
 
-    Detector WCS footprints only. The pointing centre of the roster at each epoch is the template
-    boresight advanced along the zero-latitude prograde axis at the layout's nominal rate, so the
-    check uses no fit, search, support, null or outcome quantity.
+    Detector WCS footprints only, for every required epoch including the four original ones. The
+    original night's roster is the acceptance scene's own (centred on the layout boresight); the
+    other dates' rosters are centred on the template boresight advanced along the zero-latitude
+    prograde axis at the layout's nominal rate. No fit, search, support, null or outcome quantity
+    is used.
     """
 
     from indoria.phase06.mosaic_fixture import _fixture_footprint_alternatives, _offset_from_origin
 
     origin = layout.boresight_ra_dec_deg
-    reference = datetime(2026, 9, 15, 12, tzinfo=UTC)
     center = SkyCoord(ra=origin[0] * u.deg, dec=origin[1] * u.deg, frame="icrs")
     axis = np.asarray(layout.motion_axis_icrs)
-    erosion_deg = EDGE_EROSION_ARCSEC / 3600.0
     for name, minutes in required_epochs_minutes().items():
         directions = _directions_at(truth, minutes, assets)
-        mid_minutes = float(np.mean(minutes))
-        # pointing centre (chart arcsec) of this date's roster at the layout's nominal motion
-        shift = math.radians(layout.nominal_rate_deg_day * mid_minutes / 1440.0)
-        pointing = np.asarray(center.cartesian.xyz.value) + shift * axis
-        pointing /= np.linalg.norm(pointing)
-        p_ra = math.degrees(math.atan2(pointing[1], pointing[0])) % 360.0
-        p_dec = math.degrees(math.asin(pointing[2]))
-        nominal = _offset_from_origin(origin, p_ra, p_dec)
-        date = (reference + timedelta(minutes=mid_minutes)).date().isoformat()
-        local = tuple(float(value) for value in (np.asarray(minutes) - mid_minutes + 37.5))
-        local_times = local if len(minutes) == 6 else None
-        if local_times is None:
-            alternatives = None
+        if name == "original":
+            nominal = (0.0, 0.0)
+            shutters = ORIGINAL_SHUTTER_INDEXES
+            mid_minutes = 0.0
         else:
-            alternatives = _fixture_footprint_alternatives(
-                date, origin, nominal, local_times=local_times
-            )
-        for slot, direction in enumerate(directions):
+            mid_minutes = float(np.mean(minutes))
+            shift = math.radians(layout.nominal_rate_deg_day * mid_minutes / 1440.0)
+            pointing = np.asarray(center.cartesian.xyz.value) + shift * axis
+            pointing /= np.linalg.norm(pointing)
+            p_ra = math.degrees(math.atan2(pointing[1], pointing[0])) % 360.0
+            p_dec = math.degrees(math.asin(pointing[2]))
+            nominal = _offset_from_origin(origin, p_ra, p_dec)
+            shutters = tuple(range(len(minutes)))
+        date = (REFERENCE_UTC + timedelta(minutes=mid_minutes)).date().isoformat()
+        alternatives = _fixture_footprint_alternatives(
+            date, origin, nominal, local_times=LOCAL_TIMES_MIN
+        )
+        for shutter, direction in zip(shutters, directions, strict=True):
             ra = math.degrees(math.atan2(direction[1], direction[0])) % 360.0
             dec = math.degrees(math.asin(direction[2]))
             east, north = _offset_from_origin(origin, ra, dec)
-            if alternatives is None:
-                # original arc: four exposures observed at the layout boresight of day zero
-                if math.hypot(east - nominal[0], north - nominal[1]) / 3600.0 > 0.43 - erosion_deg:
-                    return False, f"raw_footprint:{name}:{slot}"
-                continue
-            shutter = f"{date}-s{slot}"
-            inside = False
-            for alternative in alternatives:
-                if alternative.shutter_id != shutter:
-                    continue
-                rect = alternative.footprint
-                e_deg = (east - nominal[0]) / 3600.0
-                n_deg = (north - nominal[1]) / 3600.0
-                if (
-                    rect.x_min_deg + erosion_deg <= e_deg <= rect.x_max_deg - erosion_deg
-                    and rect.y_min_deg + erosion_deg <= n_deg <= rect.y_max_deg - erosion_deg
-                ):
-                    inside = True
-                    break
-            if not inside:
-                return False, f"raw_footprint:{name}:{slot}"
+            if not point_in_eroded_roster(
+                alternatives,
+                f"{date}-s{shutter}",
+                (east - nominal[0]) / 3600.0,
+                (north - nominal[1]) / 3600.0,
+            ):
+                return False, f"raw_footprint:{name}:{shutter}"
     return True, None
 
 
@@ -368,13 +385,105 @@ def measurement_noise_matrix(
     return derive_noise_integer_matrix(f"{RECIPE_ID}/{amendment_sha256}/stream/measurement")
 
 
+@dataclass(frozen=True)
+class SealedOriginalMeasurements:
+    """The single original measurement realization (frozen noise stream + sealed truth positions)."""
+
+    amendment_sha256: str
+    minutes: tuple[float, ...]
+    east_arcsec: tuple[float, ...]
+    north_arcsec: tuple[float, ...]
+    sigma_arcsec: float
+    noise_integer_matrix: tuple[tuple[int, int], ...]
+    truth_state_sha256: str
+    table_sha256: str
+
+    def search_visible_record(self) -> dict[str, Any]:
+        """The simulated observations only: no truth identity, no noise decomposition."""
+
+        return {
+            "minutes": list(self.minutes),
+            "east_arcsec": list(self.east_arcsec),
+            "north_arcsec": list(self.north_arcsec),
+            "sigma_arcsec": self.sigma_arcsec,
+        }
+
+
+MEASUREMENT_SIGMA_ARCSEC = 0.25
+
+
+def build_original_measurement_realization(
+    amendment_sha256: str,
+    truth_state_sha256: str,
+    truth_offsets_arcsec: tuple[tuple[float, float], ...],
+    noise_integer_matrix: tuple[tuple[int, int], ...],
+    *,
+    sigma_arcsec: float = MEASUREMENT_SIGMA_ARCSEC,
+) -> SealedOriginalMeasurements:
+    """Deterministic constructor: sealed truth offsets at the four original epochs + frozen noise.
+
+    Pure function of its arguments. The table hash is sealed by the caller before any physical
+    screen, fit, search or null computation.
+    """
+
+    if len(truth_offsets_arcsec) != len(ORIGINAL_MINUTES) or len(noise_integer_matrix) != len(
+        ORIGINAL_MINUTES
+    ):
+        raise ValueError("the original measurement realization has exactly four epochs")
+    if sigma_arcsec != MEASUREMENT_SIGMA_ARCSEC:
+        raise ValueError("the approved measurement sigma is 0.25 arcsec")
+    noise = np.asarray(noise_integer_matrix, dtype=np.float64) * 1e-12 * sigma_arcsec
+    east = tuple(float(truth_offsets_arcsec[i][0] + noise[i, 0]) for i in range(4))
+    north = tuple(float(truth_offsets_arcsec[i][1] + noise[i, 1]) for i in range(4))
+    table = {
+        "recipe": RECIPE_ID,
+        "amendment_sha256": amendment_sha256,
+        "minutes": list(ORIGINAL_MINUTES),
+        "east_arcsec": [repr(value) for value in east],
+        "north_arcsec": [repr(value) for value in north],
+        "sigma_arcsec": sigma_arcsec,
+        "noise_integer_matrix": [list(row) for row in noise_integer_matrix],
+        "truth_state_sha256": truth_state_sha256,
+    }
+    return SealedOriginalMeasurements(
+        amendment_sha256,
+        tuple(float(v) for v in ORIGINAL_MINUTES),
+        east,
+        north,
+        sigma_arcsec,
+        tuple((int(a), int(b)) for a, b in noise_integer_matrix),
+        truth_state_sha256,
+        canonical_sha256(table),
+    )
+
+
+def original_shutter_search_positions(
+    measurement: SealedOriginalMeasurements, shutter_minutes: tuple[float, ...]
+) -> tuple[tuple[float, float], ...]:
+    """Search-visible seeds for all six original shutters, from the measurement table only.
+
+    Measured values at the four members; the two non-member shutters interpolate linearly in time
+    between measured members. Latent truth is not consulted.
+    """
+
+    minutes = np.asarray(measurement.minutes)
+    east = np.interp(shutter_minutes, minutes, np.asarray(measurement.east_arcsec))
+    north = np.interp(shutter_minutes, minutes, np.asarray(measurement.north_arcsec))
+    return tuple((float(e), float(n)) for e, n in zip(east, north, strict=True))
+
+
 __all__ = [
     "ACCEPTANCE_AMENDMENT_SHA256",
+    "ACCEPTANCE_ORIGIN_TIME",
     "REFERENCE_UTC",
     "AcceptanceSeedNotAuthorized",
     "AcceptanceTruthSelection",
     "SceneLayout",
+    "SealedOriginalMeasurements",
+    "build_original_measurement_realization",
     "measurement_noise_matrix",
+    "original_shutter_search_positions",
+    "point_in_eroded_roster",
     "proposal_parameters",
     "raw_footprint_predicate",
     "required_epochs_minutes",

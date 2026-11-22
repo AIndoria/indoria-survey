@@ -73,34 +73,28 @@ def physical_epoch(origin_time_utc: datetime, minutes_from_origin: float) -> Tim
     ).tai
 
 
-class PhysicalMoverTruth:
-    """Renders the planted mover's tangent-plane offsets (generator use only)."""
+class SealedStateTruth:
+    """Generator-only renderer of an explicit sealed physical state (no hidden defaults).
+
+    The acceptance fixture builds this directly from the single sealed ``TruthGeneration.state``
+    and the sealed scene boresight; it never reads ``MOVER_SPECIFICATION``.
+    """
 
     def __init__(
-        self, origin_time_utc: datetime, assets: DynamicsAssets, spec: dict[str, Any] | None = None
+        self,
+        state: PhysicalState,
+        origin_ra_dec_deg: tuple[float, float],
+        origin_time_utc: datetime,
+        assets: DynamicsAssets,
     ):
-        self._spec = dict(spec or MOVER_SPECIFICATION)
+        if not isinstance(state, PhysicalState):
+            raise TypeError("a sealed PhysicalState is required")
         self._origin_time = origin_time_utc
         self._assets = assets
         self._cache: dict[float, tuple[float, float]] = {}
-        ra, dec = self._spec["origin_ra_dec_deg"]
+        ra, dec = origin_ra_dec_deg
         self._origin = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-        direction = self._origin.cartesian.xyz.value
-        east = np.cross([0.0, 0.0, 1.0], direction)
-        east /= np.linalg.norm(east)
-        north = np.cross(direction, east)
-        north /= np.linalg.norm(north)
-        zero = physical_epoch(origin_time_utc, 0.0)
-        observer_position, observer_velocity, _ = assets.observer_state(zero)
-        self._state = PhysicalState(
-            observer_position + self._spec["topocentric_range_au"] * AU_KM * direction,
-            observer_velocity
-            + self._spec["relative_radial_speed_km_s"] * direction
-            + self._spec["relative_east_speed_km_s"] * east
-            + self._spec["relative_north_speed_km_s"] * north,
-            assets.tdb_from_tai(zero),
-        )
-        self._zero = zero
+        self._state = state
 
     def offsets_arcsec(self, minutes: tuple[float, ...]) -> tuple[tuple[float, float], ...]:
         missing = tuple(sorted({float(m) for m in minutes} - set(self._cache)))
@@ -129,6 +123,34 @@ class PhysicalMoverTruth:
         from indoria.phase06.physical import earth_hill_and_energy
 
         return float(earth_hill_and_energy(self._state, self._state.epoch_tdb, self._assets)[2])
+
+
+class PhysicalMoverTruth(SealedStateTruth):
+    """Historical diagnostic mover (``MOVER_SPECIFICATION``). Not an acceptance truth."""
+
+    def __init__(
+        self, origin_time_utc: datetime, assets: DynamicsAssets, spec: dict[str, Any] | None = None
+    ):
+        self._spec = dict(spec or MOVER_SPECIFICATION)
+        ra, dec = self._spec["origin_ra_dec_deg"]
+        origin = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+        direction = origin.cartesian.xyz.value
+        east = np.cross([0.0, 0.0, 1.0], direction)
+        east /= np.linalg.norm(east)
+        north = np.cross(direction, east)
+        north /= np.linalg.norm(north)
+        zero = physical_epoch(origin_time_utc, 0.0)
+        observer_position, observer_velocity, _ = assets.observer_state(zero)
+        state = PhysicalState(
+            observer_position + self._spec["topocentric_range_au"] * AU_KM * direction,
+            observer_velocity
+            + self._spec["relative_radial_speed_km_s"] * direction
+            + self._spec["relative_east_speed_km_s"] * east
+            + self._spec["relative_north_speed_km_s"] * north,
+            assets.tdb_from_tai(zero),
+        )
+        super().__init__(state, (ra, dec), origin_time_utc, assets)
+        self._zero = zero
 
     def specification(self) -> dict[str, Any]:
         return dict(self._spec)

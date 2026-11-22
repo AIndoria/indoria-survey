@@ -11,8 +11,10 @@ import copy
 import hashlib
 import itertools
 import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 import astropy.units as u
@@ -22,6 +24,17 @@ from astropy.wcs import WCS, Sip
 from scipy.ndimage import map_coordinates
 from scipy.spatial import ConvexHull, Delaunay, QhullError
 
+from indoria.phase06.acceptance_truth import (
+    ACCEPTANCE_ORIGIN_TIME,
+    RECIPE_ID,
+    AcceptanceTruthSelection,
+    SceneLayout,
+    SealedOriginalMeasurements,
+    build_original_measurement_realization,
+    measurement_noise_matrix,
+    original_shutter_search_positions,
+    stream_seed,
+)
 from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger, verify_stage_ledger
 from indoria.phase06.contracts import StageOrderError, canonical_sha256
 from indoria.phase06.ephemeris import DynamicsAssets
@@ -68,6 +81,7 @@ from indoria.phase06.initial_modes import (
     mode_summary,
     propagate_initial_modes,
 )
+from indoria.phase06.null_feasibility_truth import ORIGINAL_MINUTES
 from indoria.phase06.null_geometry import diagnose_stage1_null_geometry
 from indoria.phase06.physical import AstrometryBatch
 from indoria.phase06.physical_ensemble import (
@@ -82,6 +96,7 @@ from indoria.phase06.physical_ensemble import (
 from indoria.phase06.physical_truth import (
     MOVER_SPECIFICATION,
     PhysicalMoverTruth,
+    SealedStateTruth,
     physical_epoch,
 )
 
@@ -1156,7 +1171,10 @@ def _full_static_offsets() -> tuple[tuple[float, float], ...]:
 
 
 def _full_reference_grid(
-    origin: tuple[float, float], center_offset_arcsec: tuple[float, float], product_id: str
+    origin: tuple[float, float],
+    center_offset_arcsec: tuple[float, float],
+    product_id: str,
+    reference_salt: int = 0,
 ) -> tuple[tuple[str, float, float, int], ...]:
     """Detector-wide reference lattice (catalogue epoch). Sky positions are static across the
     products of one UTC date (the date prefix of the product id seeds the jitter); source ids
@@ -1164,7 +1182,9 @@ def _full_reference_grid(
 
     nx, ny = FULL_REFERENCE_LATTICE
     tag = hashlib.sha256(product_id.encode()).hexdigest()
-    rng = np.random.default_rng(int(hashlib.sha256(product_id[:10].encode()).hexdigest()[:12], 16))
+    rng = np.random.default_rng(
+        int(hashlib.sha256(product_id[:10].encode()).hexdigest()[:12], 16) ^ reference_salt
+    )
     jitter = rng.uniform(-1.0, 1.0, size=(nx * ny, 2)) * FULL_REFERENCE_JITTER_ARCSEC
     rows = []
     for iy in range(ny):
@@ -1187,6 +1207,7 @@ def _full_reference_rows(
     midpoint_utc: datetime,
     detector_wcs: WCS,
     seed: int,
+    reference_salt: int = 0,
 ) -> tuple[tuple[dict[str, Any], tuple[float, float]], ...]:
     """Detector-wide propagated reference rows. Features are SIP-corrected focal coordinates, so
     the affine calibration models only the residual (the distortion is the frozen detector WCS)."""
@@ -1195,7 +1216,7 @@ def _full_reference_rows(
     margin = EDGE_EROSION_PX + 8
     result = []
     for source_id, ra, dec, random_index in _full_reference_grid(
-        origin_ra_dec, calibration_center_arcsec, product_id
+        origin_ra_dec, calibration_center_arcsec, product_id, reference_salt
     ):
         propagated = _propagated_reference(
             (source_id, ra, dec, random_index), midpoint_utc, origin_ra_dec
@@ -1204,7 +1225,7 @@ def _full_reference_rows(
         x, y = detector_wcs.world_to_pixel_values(ref_ra, ref_dec)
         if not (margin <= x < width - margin and margin <= y < height - margin):
             continue
-        rng_xy = np.random.default_rng(seed ^ random_index)
+        rng_xy = np.random.default_rng((seed ^ reference_salt) ^ random_index)
         measured_x = float(x + rng_xy.normal(0, 0.025))
         measured_y = float(y + rng_xy.normal(0, 0.025))
         focal_x, focal_y = detector_wcs.sip_pix2foc(
@@ -1244,6 +1265,8 @@ def _make_full_product(
     static_contaminant: bool = False,
     additional_track_offsets: tuple[tuple[float, float], ...] = (),
     mask_target: bool = False,
+    image_salt: int = 0,
+    reference_salt: int = 0,
 ) -> tuple[SyntheticQuadrantProduct, tuple[float, float]]:
     """One native-scale quadrant: image, mask, references and static sources in detector pixels."""
 
@@ -1256,7 +1279,7 @@ def _make_full_product(
     )
     detector_wcs = _make_detector_wcs(center_ra_dec)
     footprint = _wcs_footprint(detector_wcs, DETECTOR_SHAPE_YX)
-    image = native_noise_image(seed)
+    image = native_noise_image(seed ^ image_salt)
     mask = np.zeros(DETECTOR_SHAPE_YX, dtype=bool)
 
     def pixel_of(east: float, north: float) -> tuple[float, float]:
@@ -1292,6 +1315,7 @@ def _make_full_product(
         midpoint_utc=midpoint_utc,
         detector_wcs=detector_wcs,
         seed=seed,
+        reference_salt=reference_salt,
     )
     for _, (x, y) in reference_records:
         plant_gaussian(image, x, y, 28.0, sigma=1.1)
@@ -1522,6 +1546,7 @@ def _make_full_night_products(
     static_contaminant: bool = False,
     additional_track_offsets: tuple[tuple[float, float], ...] = (),
     local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
+    stream_salts: tuple[int, int] | None = None,
 ) -> GeneratedNight:
     """Full-quadrant counterpart of ``_make_night_products`` (same selection and seal order)."""
 
@@ -1564,6 +1589,8 @@ def _make_full_night_products(
             static_contaminant=static_contaminant,
             additional_track_offsets=additional_track_offsets,
             mask_target=(mask_target_index == shutter),
+            image_salt=stream_salts[0] if stream_salts else 0,
+            reference_salt=stream_salts[1] if stream_salts else 0,
         )
         target_pixel_by_product[product.product_id] = target_pixel_xy
         eval_points = ((-45.0, -45.0), (-45.0, 45.0), (45.0, -45.0), (45.0, 45.0), (0.0, 0.0))
@@ -2332,7 +2359,8 @@ def run_full_sequential_feasibility(assets: DynamicsAssets | None = None) -> dic
     """
     legacy_guard = _run_legacy_tangent_plane_diagnostic_fixture()
     try:
-        physical = _run_full_sequential_feasibility(assets)
+        assets = assets if assets is not None else open_package0_assets()
+        physical = _run_full_sequential_feasibility(assets, _historical_diagnostic_scene(assets))
     except PhysicalRefitHold as hold:
         physical = None
         hold_record = {
@@ -2367,18 +2395,66 @@ def run_full_sequential_feasibility(assets: DynamicsAssets | None = None) -> dic
     return report
 
 
-def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str, Any]:
-    """Execute the approved end-to-end synthetic positive and negative gates."""
+@dataclass(frozen=True)
+class _SequentialScene:
+    """Explicit generator inputs of the sequential fixture (no hidden truth default).
 
-    assets = assets if assets is not None else open_package0_assets()
-    origin = (359.9999, 5.0)
-    # The synthetic calendar sits inside the pinned Earth-orientation coverage so that every
-    # exposure has an exact observer state through the approved observer path.
+    ``trajectory`` and ``original_search_positions`` are generator-side: the first renders latent
+    truth offsets, the second returns the search-visible seeds of the original six shutters.
+    """
+
+    role: str  # "historical_diagnostic" | "full_product_acceptance"
+    origin: tuple[float, float]
+    origin_time: datetime
+    trajectory: Callable[[float], tuple[float, float]]
+    original_search_positions: Callable[
+        [tuple[float, ...], tuple[tuple[float, float], ...]], tuple[tuple[float, float], ...]
+    ]
+    stream_salts: tuple[int, int] | None
+    truth_evidence: dict[str, Any]
+
+
+def _historical_diagnostic_scene(assets: DynamicsAssets) -> _SequentialScene:
+    """The retired diagnostic scene (engineering regression only; never an acceptance truth)."""
+
     origin_time = datetime(2026, 9, 15, 12, tzinfo=UTC)
     physical_truth = PhysicalMoverTruth(origin_time, assets)  # generator-only truth object
 
     def trajectory(minutes_from_epoch: float) -> tuple[float, float]:
         return physical_truth.offsets_arcsec((float(minutes_from_epoch),))[0]
+
+    def handoff(
+        absolute: tuple[float, ...], latent: tuple[tuple[float, float], ...]
+    ) -> tuple[tuple[float, float], ...]:
+        table = _simulate_phase05_measurements(absolute, latent, seed=6005, sigma_arcsec=0.25)
+        return tuple(zip(table.east_arcsec.tolist(), table.north_arcsec.tolist(), strict=True))
+
+    return _SequentialScene(
+        "historical_diagnostic",
+        (359.9999, 5.0),
+        origin_time,
+        trajectory,
+        handoff,
+        None,
+        dict(MOVER_SPECIFICATION),
+    )
+
+
+def _run_full_sequential_feasibility(
+    assets: DynamicsAssets, scene: _SequentialScene
+) -> dict[str, Any]:
+    """Execute the approved end-to-end synthetic positive and negative gates on ``scene``.
+
+    The scene is a required, explicit input: the historical diagnostic wrapper passes the retired
+    scene, the dedicated acceptance entrypoint passes the sealed one. There is no default truth.
+    """
+
+    origin = scene.origin
+    # The synthetic calendar sits inside the pinned Earth-orientation coverage so that every
+    # exposure has an exact observer state through the approved observer path.
+    origin_time = scene.origin_time
+    trajectory = scene.trajectory
+    make_night = partial(_make_full_night_products, stream_salts=scene.stream_salts)
 
     def date_label(day_offset: int) -> str:
         return (origin_time + timedelta(days=day_offset)).date().isoformat()
@@ -2391,20 +2467,11 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     local = tuple(7.5 + 15.0 * index for index in range(6))
     absolute_orig = tuple(value - 37.5 for value in local)
     latent_orig = tuple(trajectory(value) for value in absolute_orig)
-    original_handoff = _simulate_phase05_measurements(
-        absolute_orig, latent_orig, seed=6005, sigma_arcsec=0.25
-    )
-    original_search_positions = tuple(
-        zip(
-            original_handoff.east_arcsec.tolist(),
-            original_handoff.north_arcsec.tolist(),
-            strict=True,
-        )
-    )
+    original_search_positions = scene.original_search_positions(absolute_orig, latent_orig)
     # Original pixels and the Phase-05-equivalent measurement table are
     # generated from latent truth, but only the measurement table is exposed to
     # the Phase-06 search fixture.
-    original_generated = _make_full_night_products(
+    original_generated = make_night(
         date=day_zero,
         day_offset=0,
         origin_time=origin_time,
@@ -2516,7 +2583,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         stage1_family_unions[date] = family_union
         nominal_positions = tuple(tuple(slot["center_arcsec"]) for slot in family_union["slots"])
         nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
-        generated = _make_full_night_products(
+        generated = make_night(
             date=date,
             day_offset=day_offset,
             origin_time=origin_time,
@@ -2852,7 +2919,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         "stage1_common_mode_screen": stage1_common_mode_screen,
         "stage1_link": link_ensemble.summary(),
         "stage1_control_decision": stage1_control_decision,
-        "synthetic_mover": MOVER_SPECIFICATION,
+        "synthetic_mover": scene.truth_evidence,
     }
     if not link_ensemble.modes:
         raise PhysicalRefitHold("no_supported_stage1_physical_mode", refit_evidence)
@@ -2933,7 +3000,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     full_mode_digest_at_seal = link_ensemble.mode_digest
     # Only after this seal are held-back products, reference rows and pixels built.
     stage2_positions = tuple(trajectory(value) for value in stage2_abs_times)
-    stage2_generated = _make_full_night_products(
+    stage2_generated = make_night(
         date=stage2_date,
         day_offset=stage2_day,
         origin_time=origin_time,
@@ -3094,7 +3161,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     control_hole_night = None
     # The held-back decoy uses the actual Stage-II products/references/WCS and
     # static scene, but contains no planted moving source.
-    heldback_decoy_generated = _make_full_night_products(
+    heldback_decoy_generated = make_night(
         date=stage2_date,
         day_offset=stage2_day,
         origin_time=origin_time,
@@ -3174,7 +3241,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
             strict=True,
         )
     )
-    artifact_generated = _make_full_night_products(
+    artifact_generated = make_night(
         date=day_plus,
         day_offset=1,
         origin_time=origin_time,
@@ -3197,7 +3264,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     # Exercise K overflow through the same pixel and linkage path, with three
     # coherent injected tracks and three predeclared hypotheses.
     k_positions = tuple(trajectory(-1440 + value - 37.5) for value in local)
-    k_generated = _make_full_night_products(
+    k_generated = make_night(
         date=day_minus,
         day_offset=-1,
         origin_time=origin_time,
@@ -3234,7 +3301,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
     k_overflow_state = k_all_night["status"]
     # A mask hole is recorded as censored without product replacement.
     hole_positions = tuple(trajectory(value) for value in (1440 + v - 37.5 for v in local))
-    hole_generated = _make_full_night_products(
+    hole_generated = make_night(
         date=day_plus,
         day_offset=1,
         origin_time=origin_time,
@@ -3500,7 +3567,7 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
                 "modes": len(legacy_diagnostic_modes),
                 "common_mode_ids": legacy_common_mode_ids,
             },
-            "synthetic_mover": MOVER_SPECIFICATION,
+            "synthetic_mover": scene.truth_evidence,
             "post_seal_truth_firewall": post_seal_firewall,
         },
         "synthetic_truth_firewall": {
@@ -3786,6 +3853,164 @@ def _run_full_sequential_feasibility(assets: DynamicsAssets | None) -> dict[str,
         if positivity
         else "HOLD_PACKAGE_0_FEASIBILITY",
     }
+
+
+# ------------------------------------------------------------------ dedicated acceptance path
+class AcceptanceInputError(RuntimeError):
+    """A sealed acceptance input is missing, malformed or inconsistent (fails before pixels)."""
+
+
+REQUIRED_FROZEN_IDENTITIES = (
+    "implementation_commit",
+    "freeze_package_sha256",
+    "uv_lock_sha256",
+    "assets_manifest_sha256",
+)
+
+
+def _is_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def build_acceptance_scene(
+    selection: AcceptanceTruthSelection,
+    layout: SceneLayout,
+    measurement: SealedOriginalMeasurements,
+    *,
+    reviewer_approval_sha256: str,
+    frozen_identities: Mapping[str, str],
+    assets: DynamicsAssets,
+) -> _SequentialScene:
+    """Validate every sealed acceptance input and build the generator-only scene.
+
+    Raises ``AcceptanceInputError`` before any product or pixel exists if anything is missing,
+    malformed or mismatched. Nothing here reads the historical diagnostic mover.
+    """
+
+    if not isinstance(selection, AcceptanceTruthSelection):
+        raise AcceptanceInputError("a sealed AcceptanceTruthSelection is required")
+    if selection.status != "selected" or selection.truth is None:
+        raise AcceptanceInputError("the truth selection did not select a truth")
+    truth = selection.truth
+    if not (truth.valid and truth.state is not None and isinstance(truth.truth_record, dict)):
+        raise AcceptanceInputError("the sealed truth is invalid or carries no physical state")
+    state_sha = truth.truth_record.get("state_sha256")
+    if not _is_sha256(state_sha):
+        raise AcceptanceInputError("the sealed truth carries no state identity")
+    if not isinstance(layout, SceneLayout):
+        raise AcceptanceInputError("a sealed SceneLayout is required")
+    if layout.digest() != selection.layout_sha256:
+        raise AcceptanceInputError("the scene layout does not match the sealed orientation")
+    if layout.orientation != selection.orientation.get("orientation"):
+        raise AcceptanceInputError("the scene layout orientation differs from the selection")
+    if not isinstance(measurement, SealedOriginalMeasurements):
+        raise AcceptanceInputError("a sealed original measurement realization is required")
+    if not _is_sha256(reviewer_approval_sha256):
+        raise AcceptanceInputError("the reviewer approval record SHA-256 is required")
+    missing = [key for key in REQUIRED_FROZEN_IDENTITIES if not frozen_identities.get(key)]
+    if missing:
+        raise AcceptanceInputError(f"frozen identities missing: {missing}")
+    if measurement.amendment_sha256 != selection.amendment_sha256:
+        raise AcceptanceInputError("the measurement realization is not of this amendment identity")
+    if measurement.truth_state_sha256 != state_sha:
+        raise AcceptanceInputError("the measurement realization is not of the sealed truth")
+    # The frozen measurement stream, re-derived (the seed guard applies to the real identity).
+    frozen_matrix = measurement_noise_matrix(
+        selection.amendment_sha256, reviewer_approval_sha256=reviewer_approval_sha256
+    )
+    if measurement.noise_integer_matrix != frozen_matrix:
+        raise AcceptanceInputError("the measurement noise is not the frozen measurement stream")
+    origin = (float(layout.boresight_ra_dec_deg[0]), float(layout.boresight_ra_dec_deg[1]))
+    origin_time = ACCEPTANCE_ORIGIN_TIME
+    renderer = SealedStateTruth(truth.state, origin, origin_time, assets)  # generator-only
+    original_offsets = renderer.offsets_arcsec(tuple(ORIGINAL_MINUTES))
+    rebuilt = build_original_measurement_realization(
+        selection.amendment_sha256, state_sha, original_offsets, frozen_matrix
+    )
+    if rebuilt != measurement:
+        raise AcceptanceInputError("the measurement realization is not reproduced by the recipe")
+
+    def trajectory(minutes_from_epoch: float) -> tuple[float, float]:
+        return renderer.offsets_arcsec((float(minutes_from_epoch),))[0]
+
+    def search_positions(
+        absolute: tuple[float, ...], latent: tuple[tuple[float, float], ...]
+    ) -> tuple[tuple[float, float], ...]:
+        del latent  # latent truth never reaches the search-visible seeds
+        return original_shutter_search_positions(measurement, absolute)
+
+    salts = (
+        stream_seed(selection.amendment_sha256, "image") & 0xFFFFFFFF,
+        stream_seed(selection.amendment_sha256, "reference") & 0xFFFFFFFF,
+    )
+    evidence = {
+        "role": "full_product_acceptance",
+        "recipe_id": RECIPE_ID,
+        "amendment_sha256": selection.amendment_sha256,
+        "orientation": selection.orientation,
+        "accepted_index": selection.accepted_index,
+        "truth_parameters": selection.parameters,
+        "truth_state_sha256": state_sha,
+        "layout_sha256": layout.digest(),
+        "scene_boresight_ra_dec_deg": list(origin),
+        "origin_time_utc": origin_time.isoformat(),
+        "measurement_table_sha256": measurement.table_sha256,
+        "reviewer_approval_sha256": reviewer_approval_sha256,
+        "frozen_identities": dict(frozen_identities),
+        "stream_salts": {"image": salts[0], "reference": salts[1]},
+        "mask_stream": "no stochastic mask generator exists in the full-product fixture",
+        "historical_mover_used": False,
+    }
+    return _SequentialScene(
+        "full_product_acceptance",
+        origin,
+        origin_time,
+        trajectory,
+        search_positions,
+        salts,
+        evidence,
+    )
+
+
+def run_full_product_acceptance_fixture(
+    *,
+    selection: AcceptanceTruthSelection,
+    layout: SceneLayout,
+    measurement: SealedOriginalMeasurements,
+    reviewer_approval_sha256: str,
+    frozen_identities: Mapping[str, str],
+    assets: DynamicsAssets,
+) -> dict[str, Any]:
+    """The one prospective acceptance execution (dedicated entrypoint, no default truth).
+
+    Required sealed inputs only; every one is validated before any pixel is generated. A legitimate
+    physical-path failure is a structured HOLD record, never a relaxed gate.
+    """
+
+    scene = build_acceptance_scene(
+        selection,
+        layout,
+        measurement,
+        reviewer_approval_sha256=reviewer_approval_sha256,
+        frozen_identities=frozen_identities,
+        assets=assets,
+    )
+    try:
+        report = _run_full_sequential_feasibility(assets, scene)
+    except PhysicalRefitHold as hold:
+        return {
+            "status": "HOLD",
+            "reason": hold.reason,
+            "counts_toward_strengthened_eligibility": False,
+            "acceptance_scene": scene.truth_evidence,
+            **hold.evidence,
+        }
+    report["acceptance_scene"] = scene.truth_evidence
+    return report
 
 
 def _run_legacy_tangent_plane_diagnostic_fixture() -> dict[str, Any]:
