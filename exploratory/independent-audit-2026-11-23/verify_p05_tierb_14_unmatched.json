@@ -1,0 +1,1424 @@
+{
+  "verification": "phase05_tierb_14_unmatched_tracklets",
+  "sources": {
+    "scenarios_jsonl": {
+      "path": "data/derived/phase05/tier-b-v1/phase05-tier-b-balanced-v1-20261111/scenarios.jsonl",
+      "size_bytes": 1493100622
+    },
+    "truth_json": {
+      "path": "data/derived/phase05/tier-b-v1/phase05-tier-b-balanced-v1-20261111/truth.json",
+      "sha256": "4954ec210297b1f7e6fb7b0acc81cf5d07a9fe14df7b7afc8a48d42cec6c5d2f"
+    },
+    "controls_by_background_json": {
+      "path": "data/derived/phase05/tier-b-v1/phase05-tier-b-balanced-v1-20261111/controls-by-background.json",
+      "sha256": "adc0c7b5381ea87513387d4864e35fd689e036c259b9250f2213695f5f3f6639"
+    },
+    "no_injection_control_json": {
+      "path": "data/derived/phase05/tier-b-v1/phase05-tier-b-balanced-v1-20261111/no-injection-control.json",
+      "sha256": "7b8176524b97fea395178c5e8d7f6e88e2487b8cb754ff8eec50fc2a8953997f"
+    }
+  },
+  "campaign_totals": {
+    "scenarios_scanned": 64,
+    "scenario_status_counts": {
+      "success": 56,
+      "unavailable": 8
+    },
+    "total_tracklets_in_scenarios": 15,
+    "matched_injected_count": 1,
+    "unmatched_count": 14,
+    "phase02_control_tracklet_count": 1,
+    "phase04_control_tracklet_count": 0,
+    "no_injection_control_matches_phase02_control": true
+  },
+  "repeatability_verdict": {
+    "all_14_on_phase02_tier_b": true,
+    "all_14_same_exposure_sequence_as_control": true,
+    "max_member_time_diff_days": 0.0,
+    "max_member_coord_diff_arcsec": 7e-06,
+    "max_chi2_diff": 0.000282334,
+    "max_speed_diff_arcsec_min": 2.604e-06,
+    "unique_unmatched_tracklet_id_count": 14,
+    "unique_unmatched_member_id_tuple_count": 14,
+    "same_physical_4star_tracklet_as_control": true,
+    "note_on_id_variation": "Each injected scenario shifts SEP's sequential integer detection index by a few rows (e.g. :003671..:003678) and perturbs centroids by <= 7e-6 arcsec, yielding 14 distinct SHA-256 tracklet_ids for the same 4 physical background stars."
+  },
+  "reference_control_tracklet": {
+    "background_id": "phase02-tier-b",
+    "tracklet_id": "215918d64f759a5eb885fa03892065adf48bcc9b89eb0e9a4d1fcf4f885dbd85",
+    "member_detection_ids": [
+      "20180811252708:540:10:1:zr:78639ba852ec9c23:003678",
+      "20180811257407:540:10:1:zr:78639ba852ec9c23:003753",
+      "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+      "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+    ],
+    "member_sky_coordinates_icrs_deg": [
+      [
+        293.2961423440703,
+        13.06955228622356
+      ],
+      [
+        293.3107466903148,
+        13.068806234450383
+      ],
+      [
+        293.32263124219645,
+        13.068255470440093
+      ],
+      [
+        293.34313199044004,
+        13.066912140199447
+      ]
+    ],
+    "member_times_tai_mjd": [
+      58341.25339125191,
+      58341.25802085177,
+      58341.26171295206,
+      58341.26815975179
+    ],
+    "speed_arcsec_min": 7.773822,
+    "velocity_east_north_arcsec_min": [
+      7.761167,
+      -0.443382
+    ],
+    "chi2": 6.122037,
+    "dof": 4,
+    "reduced_chi2": 1.530509,
+    "member_stationary_evidence": [
+      {
+        "member_index": 0,
+        "detection_id": "20180811252708:540:10:1:zr:78639ba852ec9c23:003678",
+        "exposure_id": "20180811252708:540:10:1:zr",
+        "exposure_index": 0,
+        "time_tai_mjd": 58341.25339125,
+        "ra_deg": 293.29614234,
+        "dec_deg": 13.06955229,
+        "pixel_xy_zero_based": [
+          579.658,
+          849.964
+        ],
+        "snr": 10.441,
+        "sep_flags": 0,
+        "eligible": true,
+        "stationary_group_id": null,
+        "exposures_with_any_raw_det_le_1arcsec": 6,
+        "exposures_with_eligible_det_le_1arcsec": 4,
+        "any_raw_time_span_min": 21.267,
+        "eligible_time_span_min": 11.983,
+        "ineligible_counterparts_with_sep_flag1": 2,
+        "per_exposure_counterparts_le_1arcsec": [
+          {
+            "exposure_index": 0,
+            "exposure_id": "20180811252708:540:10:1:zr",
+            "time_tai_mjd": 58341.25339125,
+            "is_member_exposure": true,
+            "detection_id": "20180811252708:540:10:1:zr:78639ba852ec9c23:003678",
+            "sep_arcsec": 0.0,
+            "snr": 10.441,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 1,
+            "exposure_id": "20180811257407:540:10:1:zr",
+            "time_tai_mjd": 58341.25802085,
+            "is_member_exposure": false,
+            "detection_id": "20180811257407:540:10:1:zr:78639ba852ec9c23:003751",
+            "sep_arcsec": 0.3158,
+            "snr": 11.311,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 2,
+            "exposure_id": "20180811259248:540:10:1:zr",
+            "time_tai_mjd": 58341.25986115,
+            "is_member_exposure": false,
+            "detection_id": "20180811259248:540:10:1:zr:78639ba852ec9c23:004614",
+            "sep_arcsec": 0.0713,
+            "snr": 15.193,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 3,
+            "exposure_id": "20180811261100:540:10:1:zr",
+            "time_tai_mjd": 58341.26171295,
+            "is_member_exposure": false,
+            "detection_id": "20180811261100:540:10:1:zr:78639ba852ec9c23:004699",
+            "sep_arcsec": 0.4006,
+            "snr": 16.181,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 4,
+            "exposure_id": "20180811262940:540:10:1:zr",
+            "time_tai_mjd": 58341.26355325,
+            "is_member_exposure": false,
+            "detection_id": "20180811262940:540:10:1:zr:78639ba852ec9c23:004702",
+            "sep_arcsec": 0.3217,
+            "snr": 14.121,
+            "sep_flags": 1,
+            "eligible": false,
+            "quality_reasons": [
+              "extraction_flags"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 5,
+            "exposure_id": "20180811267558:540:10:1:zr",
+            "time_tai_mjd": 58341.26815975,
+            "is_member_exposure": false,
+            "detection_id": "20180811267558:540:10:1:zr:78639ba852ec9c23:004792",
+            "sep_arcsec": 0.3283,
+            "snr": 15.311,
+            "sep_flags": 1,
+            "eligible": false,
+            "quality_reasons": [
+              "extraction_flags"
+            ],
+            "stationary_group_id": null
+          }
+        ]
+      },
+      {
+        "member_index": 1,
+        "detection_id": "20180811257407:540:10:1:zr:78639ba852ec9c23:003753",
+        "exposure_id": "20180811257407:540:10:1:zr",
+        "exposure_index": 1,
+        "time_tai_mjd": 58341.25802085,
+        "ra_deg": 293.31074669,
+        "dec_deg": 13.06880623,
+        "pixel_xy_zero_based": [
+          528.828,
+          851.867
+        ],
+        "snr": 20.943,
+        "sep_flags": 0,
+        "eligible": true,
+        "stationary_group_id": null,
+        "exposures_with_any_raw_det_le_1arcsec": 6,
+        "exposures_with_eligible_det_le_1arcsec": 3,
+        "any_raw_time_span_min": 21.267,
+        "eligible_time_span_min": 5.317,
+        "ineligible_counterparts_with_sep_flag1": 3,
+        "per_exposure_counterparts_le_1arcsec": [
+          {
+            "exposure_index": 0,
+            "exposure_id": "20180811252708:540:10:1:zr",
+            "time_tai_mjd": 58341.25339125,
+            "is_member_exposure": false,
+            "detection_id": "20180811252708:540:10:1:zr:78639ba852ec9c23:003756",
+            "sep_arcsec": 0.0544,
+            "snr": 20.266,
+            "sep_flags": 1,
+            "eligible": false,
+            "quality_reasons": [
+              "extraction_flags"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 1,
+            "exposure_id": "20180811257407:540:10:1:zr",
+            "time_tai_mjd": 58341.25802085,
+            "is_member_exposure": true,
+            "detection_id": "20180811257407:540:10:1:zr:78639ba852ec9c23:003753",
+            "sep_arcsec": 0.0,
+            "snr": 20.943,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 2,
+            "exposure_id": "20180811259248:540:10:1:zr",
+            "time_tai_mjd": 58341.25986115,
+            "is_member_exposure": false,
+            "detection_id": "20180811259248:540:10:1:zr:78639ba852ec9c23:004621",
+            "sep_arcsec": 0.1466,
+            "snr": 27.851,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 3,
+            "exposure_id": "20180811261100:540:10:1:zr",
+            "time_tai_mjd": 58341.26171295,
+            "is_member_exposure": false,
+            "detection_id": "20180811261100:540:10:1:zr:78639ba852ec9c23:004724",
+            "sep_arcsec": 0.1329,
+            "snr": 29.959,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 4,
+            "exposure_id": "20180811262940:540:10:1:zr",
+            "time_tai_mjd": 58341.26355325,
+            "is_member_exposure": false,
+            "detection_id": "20180811262940:540:10:1:zr:78639ba852ec9c23:004719",
+            "sep_arcsec": 0.1416,
+            "snr": 29.159,
+            "sep_flags": 1,
+            "eligible": false,
+            "quality_reasons": [
+              "extraction_flags"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 5,
+            "exposure_id": "20180811267558:540:10:1:zr",
+            "time_tai_mjd": 58341.26815975,
+            "is_member_exposure": false,
+            "detection_id": "20180811267558:540:10:1:zr:78639ba852ec9c23:004810",
+            "sep_arcsec": 0.1055,
+            "snr": 30.055,
+            "sep_flags": 1,
+            "eligible": false,
+            "quality_reasons": [
+              "extraction_flags"
+            ],
+            "stationary_group_id": null
+          }
+        ]
+      },
+      {
+        "member_index": 2,
+        "detection_id": "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "exposure_id": "20180811261100:540:10:1:zr",
+        "exposure_index": 3,
+        "time_tai_mjd": 58341.26171295,
+        "ra_deg": 293.32263124,
+        "dec_deg": 13.06825547,
+        "pixel_xy_zero_based": [
+          487.44,
+          854.325
+        ],
+        "snr": 13.14,
+        "sep_flags": 0,
+        "eligible": true,
+        "stationary_group_id": null,
+        "exposures_with_any_raw_det_le_1arcsec": 3,
+        "exposures_with_eligible_det_le_1arcsec": 3,
+        "any_raw_time_span_min": 11.95,
+        "eligible_time_span_min": 11.95,
+        "ineligible_counterparts_with_sep_flag1": 0,
+        "per_exposure_counterparts_le_1arcsec": [
+          {
+            "exposure_index": 0,
+            "exposure_id": "20180811252708:540:10:1:zr",
+            "time_tai_mjd": 58341.25339125,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 1,
+            "exposure_id": "20180811257407:540:10:1:zr",
+            "time_tai_mjd": 58341.25802085,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 2,
+            "exposure_id": "20180811259248:540:10:1:zr",
+            "time_tai_mjd": 58341.25986115,
+            "is_member_exposure": false,
+            "detection_id": "20180811259248:540:10:1:zr:78639ba852ec9c23:004631",
+            "sep_arcsec": 0.295,
+            "snr": 12.627,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 3,
+            "exposure_id": "20180811261100:540:10:1:zr",
+            "time_tai_mjd": 58341.26171295,
+            "is_member_exposure": true,
+            "detection_id": "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+            "sep_arcsec": 0.0,
+            "snr": 13.14,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 4,
+            "exposure_id": "20180811262940:540:10:1:zr",
+            "time_tai_mjd": 58341.26355325,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 5,
+            "exposure_id": "20180811267558:540:10:1:zr",
+            "time_tai_mjd": 58341.26815975,
+            "is_member_exposure": false,
+            "detection_id": "20180811267558:540:10:1:zr:78639ba852ec9c23:004716",
+            "sep_arcsec": 0.2477,
+            "snr": 13.164,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          }
+        ]
+      },
+      {
+        "member_index": 3,
+        "detection_id": "20180811267558:540:10:1:zr:78639ba852ec9c23:004742",
+        "exposure_id": "20180811267558:540:10:1:zr",
+        "exposure_index": 5,
+        "time_tai_mjd": 58341.26815975,
+        "ra_deg": 293.34313199,
+        "dec_deg": 13.06691214,
+        "pixel_xy_zero_based": [
+          416.741,
+          858.697
+        ],
+        "snr": 10.029,
+        "sep_flags": 0,
+        "eligible": true,
+        "stationary_group_id": null,
+        "exposures_with_any_raw_det_le_1arcsec": 3,
+        "exposures_with_eligible_det_le_1arcsec": 3,
+        "any_raw_time_span_min": 9.283,
+        "eligible_time_span_min": 9.283,
+        "ineligible_counterparts_with_sep_flag1": 0,
+        "per_exposure_counterparts_le_1arcsec": [
+          {
+            "exposure_index": 0,
+            "exposure_id": "20180811252708:540:10:1:zr",
+            "time_tai_mjd": 58341.25339125,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 1,
+            "exposure_id": "20180811257407:540:10:1:zr",
+            "time_tai_mjd": 58341.25802085,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 2,
+            "exposure_id": "20180811259248:540:10:1:zr",
+            "time_tai_mjd": 58341.25986115,
+            "is_member_exposure": false,
+            "detection_id": null,
+            "sep_arcsec": null,
+            "snr": null,
+            "sep_flags": null,
+            "eligible": false,
+            "quality_reasons": [
+              "no_raw_det_within_1arcsec"
+            ],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 3,
+            "exposure_id": "20180811261100:540:10:1:zr",
+            "time_tai_mjd": 58341.26171295,
+            "is_member_exposure": false,
+            "detection_id": "20180811261100:540:10:1:zr:78639ba852ec9c23:004746",
+            "sep_arcsec": 0.3822,
+            "snr": 8.592,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 4,
+            "exposure_id": "20180811262940:540:10:1:zr",
+            "time_tai_mjd": 58341.26355325,
+            "is_member_exposure": false,
+            "detection_id": "20180811262940:540:10:1:zr:78639ba852ec9c23:004659",
+            "sep_arcsec": 0.2688,
+            "snr": 10.314,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          },
+          {
+            "exposure_index": 5,
+            "exposure_id": "20180811267558:540:10:1:zr",
+            "time_tai_mjd": 58341.26815975,
+            "is_member_exposure": true,
+            "detection_id": "20180811267558:540:10:1:zr:78639ba852ec9c23:004742",
+            "sep_arcsec": 0.0,
+            "snr": 10.029,
+            "sep_flags": 0,
+            "eligible": true,
+            "quality_reasons": [],
+            "stationary_group_id": null
+          }
+        ]
+      }
+    ]
+  },
+  "matched_injected_tracklets": [
+    {
+      "scenario_index": 14,
+      "scenario_id": "ef6a3698074480baddd0d5352fdfd7c0816414663b3b595d25dd20a92ddb22c6",
+      "background_id": "phase04-native",
+      "target_snr": 20.0,
+      "speed_arcsec_min_injected": 5.0,
+      "direction_deg": 0.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "814d9ef3845925a61d78c4e00dcd4234515922cf030326d8f003ae5eb110922a",
+      "member_detection_ids": [
+        "20180624363808:385:1:1:zr:78639ba852ec9c23:001754",
+        "20180624370660:385:1:1:zr:78639ba852ec9c23:001566",
+        "20180624377975:385:1:1:zr:78639ba852ec9c23:001509",
+        "20180624384826:385:1:1:zr:78639ba852ec9c23:001226"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          290.9361684787557,
+          -12.29546390420161
+        ],
+        [
+          290.93615224919085,
+          -12.28178493288448
+        ],
+        [
+          290.93613630174326,
+          -12.267147530197146
+        ],
+        [
+          290.93617742647035,
+          -12.253465459270808
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58293.3644212517,
+        58293.37127315207,
+        58293.3785763518,
+        58293.385428251706
+      ],
+      "speed_arcsec_min": 4.999444,
+      "velocity_east_north_arcsec_min": [
+        0.000341,
+        4.999444
+      ],
+      "chi2": 0.384869,
+      "dof": 4,
+      "reduced_chi2": 0.096217,
+      "injected_truth_seps_arcsec": [
+        0.072,
+        0.0512,
+        0.08,
+        0.0941
+      ],
+      "classification": "matched_injected",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 91701.971022,
+      "abs_chi2_diff_from_phase02_control": 5.737168073,
+      "abs_speed_diff_from_phase02_control": 2.774377682
+    }
+  ],
+  "unmatched_tracklets": [
+    {
+      "scenario_index": 5,
+      "scenario_id": "5d06d46a3442e5f39bc72b89a00cf9b37e89bda70ef2030ddae5c5adbe293143",
+      "background_id": "phase02-tier-b",
+      "target_snr": 5.0,
+      "speed_arcsec_min_injected": 1.0,
+      "direction_deg": 0.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "566cc78d07111147654fe07edca89e01a3af474efedc8431ff5bf146c7bba48e",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003753",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.29614234478066,
+          13.069552285952529
+        ],
+        [
+          293.3107466903148,
+          13.068806234450383
+        ],
+        [
+          293.3226312419526,
+          13.068255470396254
+        ],
+        [
+          293.3431319904627,
+          13.066912140185211
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122055,
+      "dof": 4,
+      "reduced_chi2": 1.530514,
+      "injected_truth_seps_arcsec": [
+        338.4163,
+        340.8467,
+        348.2849,
+        373.7102
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 3e-06,
+      "abs_chi2_diff_from_phase02_control": 1.742e-05,
+      "abs_speed_diff_from_phase02_control": 3.2e-07
+    },
+    {
+      "scenario_index": 7,
+      "scenario_id": "4c440f76cdf5405742a47ef5f0d26e1729c66bd771f3163afa840664f8674a9b",
+      "background_id": "phase02-tier-b",
+      "target_snr": 5.0,
+      "speed_arcsec_min_injected": 15.0,
+      "direction_deg": 0.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "15fa18c7e47417a97f0c8445f243b671039fc11ba1ba39930e207d08b68b651b",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003752",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004735",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004738"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423447588,
+          13.069552285987065
+        ],
+        [
+          293.31074669027305,
+          13.068806234493339
+        ],
+        [
+          293.32263124219645,
+          13.068255470440093
+        ],
+        [
+          293.34313199044004,
+          13.066912140199447
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.77382,
+      "velocity_east_north_arcsec_min": [
+        7.761165,
+        -0.44338
+      ],
+      "chi2": 6.12228,
+      "dof": 4,
+      "reduced_chi2": 1.53057,
+      "injected_truth_seps_arcsec": [
+        195.197,
+        285.2677,
+        366.9929,
+        518.9908
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 3e-06,
+      "abs_chi2_diff_from_phase02_control": 0.000243183,
+      "abs_speed_diff_from_phase02_control": 2.255e-06
+    },
+    {
+      "scenario_index": 13,
+      "scenario_id": "45c1fd1796d11b929776876e5bbf73a58328f6faaae4e18eb028cf7e2cd2d7c0",
+      "background_id": "phase02-tier-b",
+      "target_snr": 20.0,
+      "speed_arcsec_min_injected": 1.0,
+      "direction_deg": 0.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "7d1bae4b997a2756257cf7fa91135873df6c8d145a8112e4ef996d62a13081fb",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003755",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004736",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423442483,
+          13.069552286142553
+        ],
+        [
+          293.3107466903148,
+          13.068806234450383
+        ],
+        [
+          293.32263124256275,
+          13.06825547035671
+        ],
+        [
+          293.3431319904119,
+          13.066912140212906
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122064,
+      "dof": 4,
+      "reduced_chi2": 1.530516,
+      "injected_truth_seps_arcsec": [
+        338.4163,
+        340.8467,
+        348.2849,
+        373.7102
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 1e-06,
+      "abs_chi2_diff_from_phase02_control": 2.7045e-05,
+      "abs_speed_diff_from_phase02_control": 4.9e-08
+    },
+    {
+      "scenario_index": 15,
+      "scenario_id": "7f4a74cc3d3cdceca4c89e98ce4e5d0606beba000a4fcc3fb458197b39abce48",
+      "background_id": "phase02-tier-b",
+      "target_snr": 20.0,
+      "speed_arcsec_min_injected": 15.0,
+      "direction_deg": 0.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "4f4b14f32ed17afa32ebfae6a6c0808aa84fc442d3c079259218feff2bf5deb7",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003674",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003756",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004739"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423447609,
+          13.069552285978805
+        ],
+        [
+          293.310746690325,
+          13.068806234447203
+        ],
+        [
+          293.32263124219645,
+          13.068255470440093
+        ],
+        [
+          293.34313199044004,
+          13.066912140199447
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773819,
+      "velocity_east_north_arcsec_min": [
+        7.761165,
+        -0.44338
+      ],
+      "chi2": 6.122319,
+      "dof": 4,
+      "reduced_chi2": 1.53058,
+      "injected_truth_seps_arcsec": [
+        195.197,
+        285.2677,
+        366.9929,
+        518.9908
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 3e-06,
+      "abs_chi2_diff_from_phase02_control": 0.000282334,
+      "abs_speed_diff_from_phase02_control": 2.604e-06
+    },
+    {
+      "scenario_index": 20,
+      "scenario_id": "4eda9bec93c49fb3d63d81f6e3e1ee50a0fc74f883ac4a238679bc128b7978d0",
+      "background_id": "phase02-tier-b",
+      "target_snr": 5.0,
+      "speed_arcsec_min_injected": 0.3,
+      "direction_deg": 90.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "45284d5e8d259b64ae22b52922e8e52cb5c69c800496c3384310b5930253a79a",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003674",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003752",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004734",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004743"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423455918,
+          13.06955228565961
+        ],
+        [
+          293.3107466902763,
+          13.068806234506168
+        ],
+        [
+          293.3226312420646,
+          13.068255470349479
+        ],
+        [
+          293.343131990662,
+          13.066912140055626
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773821,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122102,
+      "dof": 4,
+      "reduced_chi2": 1.530526,
+      "injected_truth_seps_arcsec": [
+        348.1983,
+        344.7523,
+        346.9235,
+        362.6282
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 6e-06,
+      "abs_chi2_diff_from_phase02_control": 6.5004e-05,
+      "abs_speed_diff_from_phase02_control": 6.26e-07
+    },
+    {
+      "scenario_index": 22,
+      "scenario_id": "93ad7bf1cac801f8114ce2ad9786dc8cf0c4edb31d30d5461dc2539353a7daed",
+      "background_id": "phase02-tier-b",
+      "target_snr": 5.0,
+      "speed_arcsec_min_injected": 5.0,
+      "direction_deg": 90.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "48c46416ebd712c7376becdd3bdf156dfe4b290179146a2bf2b9cae8d3d98395",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003674",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003754",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004735"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423434643,
+          13.069552286437572
+        ],
+        [
+          293.3107466903148,
+          13.068806234450383
+        ],
+        [
+          293.3226312422103,
+          13.068255470372764
+        ],
+        [
+          293.34313199145663,
+          13.06691213942079
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761168,
+        -0.443382
+      ],
+      "chi2": 6.122012,
+      "dof": 4,
+      "reduced_chi2": 1.530503,
+      "injected_truth_seps_arcsec": [
+        342.025,
+        344.2619,
+        346.5868,
+        353.4475
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 5e-06,
+      "abs_chi2_diff_from_phase02_control": 2.5235e-05,
+      "abs_speed_diff_from_phase02_control": 4.5e-07
+    },
+    {
+      "scenario_index": 28,
+      "scenario_id": "be9edb035334f108195a0c38d78dfd6daba985a8f48645f1dba2ecd4948099fd",
+      "background_id": "phase02-tier-b",
+      "target_snr": 20.0,
+      "speed_arcsec_min_injected": 0.3,
+      "direction_deg": 90.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "6505e5368a2aa9d4fffe82dd6a5201ee1c04d7278f5ca817208da59aae05a941",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003671",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003754",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.29614234593475,
+          13.069552285559112
+        ],
+        [
+          293.3107466903167,
+          13.068806234446464
+        ],
+        [
+          293.3226312425618,
+          13.068255470409241
+        ],
+        [
+          293.34313199070766,
+          13.06691214021038
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773821,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122153,
+      "dof": 4,
+      "reduced_chi2": 1.530538,
+      "injected_truth_seps_arcsec": [
+        348.1983,
+        344.7523,
+        346.9235,
+        362.6281
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 7e-06,
+      "abs_chi2_diff_from_phase02_control": 0.000115917,
+      "abs_speed_diff_from_phase02_control": 7.18e-07
+    },
+    {
+      "scenario_index": 30,
+      "scenario_id": "fb5f327ffa403ae4abc36958a9bec58b37ac53fce30d261c1bc89ef82ca8ab43",
+      "background_id": "phase02-tier-b",
+      "target_snr": 20.0,
+      "speed_arcsec_min_injected": 5.0,
+      "direction_deg": 90.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "f866485ddb08ce80392046aa26603354ec61f5256e476fed8eb31a17d20664dc",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003674",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003757",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004734",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004738"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.29614234272935,
+          13.069552286734814
+        ],
+        [
+          293.3107466903148,
+          13.068806234450383
+        ],
+        [
+          293.3226312421977,
+          13.06825547037038
+        ],
+        [
+          293.3431319907826,
+          13.066912139946393
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773823,
+      "velocity_east_north_arcsec_min": [
+        7.761168,
+        -0.443382
+      ],
+      "chi2": 6.12196,
+      "dof": 4,
+      "reduced_chi2": 1.53049,
+      "injected_truth_seps_arcsec": [
+        342.025,
+        344.2619,
+        346.5868,
+        353.4475
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 5e-06,
+      "abs_chi2_diff_from_phase02_control": 7.6615e-05,
+      "abs_speed_diff_from_phase02_control": 7.29e-07
+    },
+    {
+      "scenario_index": 32,
+      "scenario_id": "ecee3395f35d4ebb72e9e4d09d8bf89528734d5fb39070d547b379d6eb7e6b09",
+      "background_id": "phase02-tier-b",
+      "target_snr": 3.0,
+      "speed_arcsec_min_injected": 0.3,
+      "direction_deg": 180.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "0efdb513c9f838490e3121b8749d009ca16bb05dd544d6a79d34f1aaa59f672c",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003675",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003752",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004734",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423442439,
+          13.06955228614558
+        ],
+        [
+          293.3107466902829,
+          13.068806234498956
+        ],
+        [
+          293.32263124258,
+          13.068255470366266
+        ],
+        [
+          293.34313199055316,
+          13.066912140177022
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122066,
+      "dof": 4,
+      "reduced_chi2": 1.530517,
+      "injected_truth_seps_arcsec": [
+        351.3647,
+        345.4786,
+        346.0788,
+        360.0095
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 1e-06,
+      "abs_chi2_diff_from_phase02_control": 2.9131e-05,
+      "abs_speed_diff_from_phase02_control": 2.9e-08
+    },
+    {
+      "scenario_index": 34,
+      "scenario_id": "2308fb92e405b30da274b04bdffde851189b954740c836e0db016cb7534b829a",
+      "background_id": "phase02-tier-b",
+      "target_snr": 3.0,
+      "speed_arcsec_min_injected": 5.0,
+      "direction_deg": 180.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "cdcfe444150f63706b368b6f99a4a3e5c785e72055a6bfaf1491aa73898d040d",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003677",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003751",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004733",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004738"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423440293,
+          13.069552286222406
+        ],
+        [
+          293.3107466902746,
+          13.068806234458652
+        ],
+        [
+          293.32263124259526,
+          13.068255470403125
+        ],
+        [
+          293.3431319917853,
+          13.066912139292047
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761168,
+        -0.443382
+      ],
+      "chi2": 6.122072,
+      "dof": 4,
+      "reduced_chi2": 1.530518,
+      "injected_truth_seps_arcsec": [
+        400.5074,
+        364.1472,
+        339.7999,
+        312.1109
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 6e-06,
+      "abs_chi2_diff_from_phase02_control": 3.5133e-05,
+      "abs_speed_diff_from_phase02_control": 2.55e-07
+    },
+    {
+      "scenario_index": 40,
+      "scenario_id": "2a332876b6c991a4bd71b8b43ddd04a9f4319104aad3ebd0c6c76a35f02c947a",
+      "background_id": "phase02-tier-b",
+      "target_snr": 10.0,
+      "speed_arcsec_min_injected": 0.3,
+      "direction_deg": 180.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "e853c9014f60e9c84da5f62b5d530b67f90cc1fc932aaac41011539ca16ff6cb",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003756",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004732",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004741"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423442917,
+          13.069552286119487
+        ],
+        [
+          293.3107466902908,
+          13.068806234489609
+        ],
+        [
+          293.32263124253967,
+          13.068255470446967
+        ],
+        [
+          293.3431319905757,
+          13.066912140150713
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122071,
+      "dof": 4,
+      "reduced_chi2": 1.530518,
+      "injected_truth_seps_arcsec": [
+        351.3647,
+        345.4786,
+        346.0788,
+        360.0095
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 1e-06,
+      "abs_chi2_diff_from_phase02_control": 3.3528e-05,
+      "abs_speed_diff_from_phase02_control": 5e-08
+    },
+    {
+      "scenario_index": 42,
+      "scenario_id": "c326abddecc8de1db5c1726649cbaf15ea46e16c14dacb1dc251c7e50ededcf8",
+      "background_id": "phase02-tier-b",
+      "target_snr": 10.0,
+      "speed_arcsec_min_injected": 5.0,
+      "direction_deg": 180.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "75ef4f29ec3bead29c27f544a09a8cc110553a943cbde67ed390c22da9f4982c",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003749",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004734",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004741"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423440293,
+          13.069552286222406
+        ],
+        [
+          293.3107466902913,
+          13.06880623444296
+        ],
+        [
+          293.32263124255,
+          13.068255470405715
+        ],
+        [
+          293.3431319914147,
+          13.066912139506643
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761168,
+        -0.443382
+      ],
+      "chi2": 6.122068,
+      "dof": 4,
+      "reduced_chi2": 1.530517,
+      "injected_truth_seps_arcsec": [
+        400.5074,
+        364.1472,
+        339.7999,
+        312.1109
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 4e-06,
+      "abs_chi2_diff_from_phase02_control": 3.0887e-05,
+      "abs_speed_diff_from_phase02_control": 1.96e-07
+    },
+    {
+      "scenario_index": 49,
+      "scenario_id": "094bb56d67dde0ad88a1c3117f2e52a01d44260e75036c91b27e8fe15aefd7af",
+      "background_id": "phase02-tier-b",
+      "target_snr": 3.0,
+      "speed_arcsec_min_injected": 1.0,
+      "direction_deg": 270.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "286c9543994d0417f24ff3bb00338b0bb3af735f259f71c935ac09250fe02450",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003676",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003755",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004731",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004742"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423441401,
+          13.069552286217275
+        ],
+        [
+          293.3107466903148,
+          13.068806234450383
+        ],
+        [
+          293.32263124258503,
+          13.068255470389573
+        ],
+        [
+          293.34313199044004,
+          13.066912140199447
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.122059,
+      "dof": 4,
+      "reduced_chi2": 1.530515,
+      "injected_truth_seps_arcsec": [
+        350.5399,
+        344.5303,
+        346.5695,
+        365.9938
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 1e-06,
+      "abs_chi2_diff_from_phase02_control": 2.2058e-05,
+      "abs_speed_diff_from_phase02_control": 9e-09
+    },
+    {
+      "scenario_index": 51,
+      "scenario_id": "68a8f4c4e5d764ad1ac305e528df8f3d60316c0ebddc1f6dfc49eef81c370335",
+      "background_id": "phase02-tier-b",
+      "target_snr": 3.0,
+      "speed_arcsec_min_injected": 15.0,
+      "direction_deg": 270.0,
+      "tracklet_index_in_scenario": 0,
+      "tracklet_id": "c61d2b39994b176bc5ae7848598811d55a9a852d23cba5c0d106bdbd10761205",
+      "member_detection_ids": [
+        "20180811252708:540:10:1:zr:78639ba852ec9c23:003675",
+        "20180811257407:540:10:1:zr:78639ba852ec9c23:003752",
+        "20180811261100:540:10:1:zr:78639ba852ec9c23:004732",
+        "20180811267558:540:10:1:zr:78639ba852ec9c23:004740"
+      ],
+      "member_sky_coordinates_icrs_deg": [
+        [
+          293.2961423440642,
+          13.069552286224434
+        ],
+        [
+          293.3107466903167,
+          13.068806234446464
+        ],
+        [
+          293.3226312423088,
+          13.068255470363209
+        ],
+        [
+          293.34313199044004,
+          13.066912140199447
+        ]
+      ],
+      "member_times_tai_mjd": [
+        58341.25339125191,
+        58341.25802085177,
+        58341.26171295206,
+        58341.26815975179
+      ],
+      "speed_arcsec_min": 7.773822,
+      "velocity_east_north_arcsec_min": [
+        7.761167,
+        -0.443381
+      ],
+      "chi2": 6.12204,
+      "dof": 4,
+      "reduced_chi2": 1.53051,
+      "injected_truth_seps_arcsec": [
+        411.3462,
+        352.6605,
+        348.3668,
+        432.8183
+      ],
+      "classification": "unmatched",
+      "matches_phase02_control_tracklet_id": false,
+      "matches_phase02_control_member_ids": false,
+      "max_coord_diff_from_phase02_control_arcsec": 0.0,
+      "abs_chi2_diff_from_phase02_control": 3.058e-06,
+      "abs_speed_diff_from_phase02_control": 8e-09
+    }
+  ]
+}

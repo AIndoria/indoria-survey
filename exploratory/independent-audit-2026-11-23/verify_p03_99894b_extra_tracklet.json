@@ -1,0 +1,264 @@
+{
+  "verification": "phase03_99894b_extra_v4_diff_tracklet",
+  "case_id": "99894b3040c7c93c7365deb0",
+  "window_id": "4a3c84fdc2c2234e29244da5",
+  "variant": "V4_DIFF_cleanFalse",
+  "linker_input_count": 13,
+  "link_seconds": 0.095,
+  "link_status": "ok",
+  "tracklets_produced": [
+    {
+      "index": 0,
+      "member_signature_sha256_16": "dcc89188f4022444",
+      "member_count": 6,
+      "matches_primary_33744": true,
+      "mean_sep_primary_33744_arcsec": 0.0733,
+      "mean_sep_candidate_245948_arcsec": 378.2472,
+      "speed_arcsec_min": 0.318591,
+      "velocity_east_arcsec_min": -0.287442,
+      "velocity_north_arcsec_min": -0.137394,
+      "chi2": 0.571744,
+      "dof": 8,
+      "reduced_chi2": 0.071468
+    },
+    {
+      "index": 1,
+      "member_signature_sha256_16": "0c4df18ed1d0e801",
+      "member_count": 5,
+      "matches_primary_33744": false,
+      "mean_sep_primary_33744_arcsec": 378.0743,
+      "mean_sep_candidate_245948_arcsec": 0.1443,
+      "speed_arcsec_min": 0.526015,
+      "velocity_east_arcsec_min": -0.401518,
+      "velocity_north_arcsec_min": -0.339815,
+      "chi2": 0.461509,
+      "dof": 6,
+      "reduced_chi2": 0.076918
+    }
+  ],
+  "local_truth_sources": {
+    "primary_case_truth": {
+      "path": "data/derived/phase03-cadence-first-v1/truth-vault/99894b3040c7c93c7365deb0-33744.json",
+      "sha256": "7580d29d857fc6612562c4b97bc23c05c63d42a490a66663ca7c9ea321716f1c",
+      "object_number": 33744
+    },
+    "candidate_horizons_truth": {
+      "path": "data/derived/phase03-cadence-first-v1/archive-recovery/distinct-preparation/truth-final/99894b3040c7c93c7365deb0-245948.json",
+      "sha256": "764547201a3e308e097cd657d44b5377863a837dc104ad967c3234422595e510",
+      "record_id": "sha256:285d826bc30424b3163658bea210383aaf2364ee14aaba8bdc42368a1321e586",
+      "object_number": 245948,
+      "predicted_v": 19.783,
+      "usable_frames": 5
+    },
+    "raw_horizons_response": {
+      "path": "data/derived/phase03/truth/sha256/37501443fece715ad6405ca179af7e776a532a71770bbad519067935c5835c95/response",
+      "sha256": "37501443fece715ad6405ca179af7e776a532a71770bbad519067935c5835c95"
+    },
+    "raw_skybot_response": {
+      "path": "data/derived/phase03/truth/sha256/69617a9d943d3783b6a9ac22f6199a7050fde50c27819d0000156653be1ef017/response",
+      "sha256": "69617a9d943d3783b6a9ac22f6199a7050fde50c27819d0000156653be1ef017",
+      "matched_entry": {
+        "Num": 245948,
+        "Name": "2006 SJ19",
+        "Class": "MB>Outer",
+        "VMag": 19.9,
+        "RA_hms": "07 17 56.1518",
+        "DEC_dms": "-01 14 6.618",
+        "dRA_arcsec_h": -24.0707,
+        "dDEC_arcsec_h": -20.4632
+      }
+    }
+  },
+  "extra_tracklet": {
+    "member_signature_sha256_16": "0c4df18ed1d0e801",
+    "member_count": 5,
+    "epoch_tai_mjd": 58457.31100695,
+    "origin_ra_deg": 109.48675615,
+    "origin_dec_deg": -1.23281773,
+    "mean_member_ra_deg": 109.48405903,
+    "mean_member_dec_deg": -1.23513917,
+    "chi2": 0.461509,
+    "dof": 6,
+    "reduced_chi2": 0.076918,
+    "members": [
+      {
+        "detection_id": "20181205293264:411:9:2:zr:78639ba852ec9c23:000627",
+        "exposure_id": "20181205293264:411:9:2:zr",
+        "time_tai_mjd": 58457.29420135,
+        "x_px": 591.0987,
+        "y_px": 520.1011,
+        "ra_deg": 109.48675615,
+        "dec_deg": -1.23281773,
+        "det_snr": 6.1447,
+        "flags": 0,
+        "horizons_245948_ra_deg": 109.486736957,
+        "horizons_245948_dec_deg": -1.232814372,
+        "horizons_245948_predicted_v": 19.784,
+        "horizons_245948_3sigma_major_arcsec": 0.084,
+        "separation_arcsec": 0.0701,
+        "fixed_pos_own_diff_snr": 8.394,
+        "fixed_pos_own_diff_peak_sigma": 4.82,
+        "fixed_pos_other5_diff_snr_range": [
+          -2.291,
+          0.263
+        ],
+        "fixed_pos_own_raw_snr": 11.414,
+        "fixed_pos_other5_raw_snr_range": [
+          1.817,
+          3.87
+        ]
+      },
+      {
+        "detection_id": "20181205300903:411:9:2:zr:78639ba852ec9c23:000494",
+        "exposure_id": "20181205300903:411:9:2:zr",
+        "time_tai_mjd": 58457.30151625,
+        "x_px": 595.3177,
+        "y_px": 523.8953,
+        "ra_deg": 109.48557336,
+        "dec_deg": -1.23389016,
+        "det_snr": 6.4751,
+        "flags": 0,
+        "horizons_245948_ra_deg": 109.485565815,
+        "horizons_245948_dec_deg": -1.233812582,
+        "horizons_245948_predicted_v": 19.783,
+        "horizons_245948_3sigma_major_arcsec": 0.084,
+        "separation_arcsec": 0.2806,
+        "fixed_pos_own_diff_snr": 10.87,
+        "fixed_pos_own_diff_peak_sigma": 7.608,
+        "fixed_pos_other5_diff_snr_range": [
+          -1.418,
+          -0.005
+        ],
+        "fixed_pos_own_raw_snr": 13.853,
+        "fixed_pos_other5_raw_snr_range": [
+          4.289,
+          5.203
+        ]
+      },
+      {
+        "detection_id": "20181205307882:411:9:2:zr:78639ba852ec9c23:000811",
+        "exposure_id": "20181205307882:411:9:2:zr",
+        "time_tai_mjd": 58457.30849535,
+        "x_px": 599.2263,
+        "y_px": 527.1491,
+        "ra_deg": 109.48447728,
+        "dec_deg": -1.23481016,
+        "det_snr": 7.1978,
+        "flags": 0,
+        "horizons_245948_ra_deg": 109.484446942,
+        "horizons_245948_dec_deg": -1.234764825,
+        "horizons_245948_predicted_v": 19.783,
+        "horizons_245948_3sigma_major_arcsec": 0.084,
+        "separation_arcsec": 0.1964,
+        "fixed_pos_own_diff_snr": 13.033,
+        "fixed_pos_own_diff_peak_sigma": 10.056,
+        "fixed_pos_other5_diff_snr_range": [
+          -3.12,
+          0.456
+        ],
+        "fixed_pos_own_raw_snr": 17.382,
+        "fixed_pos_other5_raw_snr_range": [
+          4.122,
+          6.535
+        ]
+      },
+      {
+        "detection_id": "20181205321609:411:9:2:zr:78639ba852ec9c23:000552",
+        "exposure_id": "20181205321609:411:9:2:zr",
+        "time_tai_mjd": 58457.32221065,
+        "x_px": 607.1213,
+        "y_px": 533.6324,
+        "ra_deg": 109.48226318,
+        "dec_deg": -1.23664347,
+        "det_snr": 5.6198,
+        "flags": 0,
+        "horizons_245948_ra_deg": 109.482244108,
+        "horizons_245948_dec_deg": -1.236635756,
+        "horizons_245948_predicted_v": 19.783,
+        "horizons_245948_3sigma_major_arcsec": 0.084,
+        "separation_arcsec": 0.074,
+        "fixed_pos_own_diff_snr": 10.123,
+        "fixed_pos_own_diff_peak_sigma": 6.92,
+        "fixed_pos_other5_diff_snr_range": [
+          -2.697,
+          1.177
+        ],
+        "fixed_pos_own_raw_snr": 13.062,
+        "fixed_pos_other5_raw_snr_range": [
+          2.492,
+          4.868
+        ]
+      },
+      {
+        "detection_id": "20181205327998:411:9:2:zr:78639ba852ec9c23:000851",
+        "exposure_id": "20181205327998:411:9:2:zr",
+        "time_tai_mjd": 58457.32861115,
+        "x_px": 610.8231,
+        "y_px": 536.7834,
+        "ra_deg": 109.48122517,
+        "dec_deg": -1.23753431,
+        "det_snr": 8.118,
+        "flags": 0,
+        "horizons_245948_ra_deg": 109.481214387,
+        "horizons_245948_dec_deg": -1.237508672,
+        "horizons_245948_predicted_v": 19.783,
+        "horizons_245948_3sigma_major_arcsec": 0.084,
+        "separation_arcsec": 0.1001,
+        "fixed_pos_own_diff_snr": 12.31,
+        "fixed_pos_own_diff_peak_sigma": 7.635,
+        "fixed_pos_other5_diff_snr_range": [
+          -1.809,
+          0.703
+        ],
+        "fixed_pos_own_raw_snr": 17.841,
+        "fixed_pos_other5_raw_snr_range": [
+          5.452,
+          7.097
+        ]
+      }
+    ],
+    "separation_summary_arcsec": {
+      "per_member": [
+        0.0701,
+        0.2806,
+        0.1964,
+        0.074,
+        0.1001
+      ],
+      "min": 0.0701,
+      "mean": 0.1442,
+      "max": 0.2806
+    },
+    "velocity_comparison_arcsec_min": {
+      "tracklet_fit": {
+        "ve": -0.401518,
+        "vn": -0.339815,
+        "speed": 0.526015
+      },
+      "horizons_245948": {
+        "ve": -0.40115,
+        "vn": -0.341058,
+        "speed": 0.526538,
+        "delta_ve": -0.000368,
+        "delta_vn": 0.001243,
+        "delta_speed": -0.000523,
+        "vector_delta_norm": 0.001296
+      },
+      "skybot_245948": {
+        "ve": -0.401178,
+        "vn": -0.341053,
+        "speed": 0.526556,
+        "delta_ve": -0.00034,
+        "delta_vn": 0.001238,
+        "delta_speed": -0.000541,
+        "midpoint_sep_arcsec": 0.3552
+      }
+    }
+  },
+  "disposition": {
+    "classification": "matched_known_asteroid",
+    "identity": "(245948) 2006 SJ19",
+    "is_false_positive": false,
+    "why_flagged_unmatched_in_exp3b": "exp3b_phase03_ablation.py:75-80 matched tracklets only against the single target case file truth-vault/99894b3040c7c93c7365deb0-33744.json, not co-located known objects in archive-recovery/distinct-preparation/truth-final/."
+  }
+}
