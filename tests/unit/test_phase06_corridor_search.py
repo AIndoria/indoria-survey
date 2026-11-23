@@ -81,7 +81,11 @@ def test_search_over_two_leaves_does_not_double_maxima_or_hypotheses():
     assert merged.maxima_per_exposure == single.maxima_per_exposure
     assert merged.hypotheses_evaluated == single.hypotheses_evaluated
     assert info["caps_multiplied_by_leaf_count"] is False
-    assert merged.links == tuple({**link, "contributing_leaves": ["L0"]} for link in single.links)
+    stripped = tuple(
+        {k: v for k, v in link.items() if k not in {"member_peak_xy", "member_peak_snr"}}
+        for link in merged.links
+    )
+    assert stripped == tuple({**link, "contributing_leaves": ["L0"]} for link in single.links)
     assert info["per_leaf_link_counts"] == {"L0": 1, "L1": 0}
 
 

@@ -254,6 +254,65 @@ def family_geometry_from_prediction(ensemble, prediction, block_id: str) -> Fami
     )
 
 
+def family_geometry_from_link_prediction(
+    link, prediction, grid_resolution: int, block_id: str
+) -> FamilyGeometry:
+    """Adapt a Stage-II sealed prediction (link ensemble) to the corridor-set geometry.
+
+    Every retained link mode keeps the fine-grid cell of the original seed it was refit from; that
+    verified physical-grid index mapping is what lets the same partition algorithm apply. A family
+    without a unique verified cell per mode is marked unavailable (``identity_failure``), never
+    approximated. The prediction covariance is already outward-scaled; the linear covariance is
+    recovered by the recorded per-mode scale.
+    """
+    order = sorted(range(len(link.modes)), key=lambda k: tuple(link.modes[k].seed_cell))
+    modes = [link.modes[k] for k in order]
+    failure = None
+    cells = tuple((int(m.seed_cell[0]), int(m.seed_cell[1])) for m in modes)
+    if (
+        not modes
+        or tuple(prediction.mode_ids) != tuple(m.mode_id for m in link.modes)
+        or len(set(cells)) != len(cells)
+    ):
+        failure = "stage2_family_lacks_verified_physical_grid_mapping"
+    index = np.asarray(order, dtype=int)
+    count = len(modes)
+    centers = np.asarray(prediction.tangent_centers_arcsec, dtype=np.float64)[index].copy()
+    if centers.ndim == 3 and centers.shape[-1] == 2 and centers.size:
+        centers[..., 0] = unwrap_chart_branch(centers[..., 0].reshape(-1)).reshape(
+            centers.shape[:-1]
+        )
+    covariance = (
+        np.asarray(prediction.covariance_east_north_rad2, dtype=np.float64)[index] / ARCSEC_RAD**2
+    )
+    scale = np.asarray(prediction.outward_scale, dtype=np.float64)[index]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        linear = covariance / (scale[:, :, None, None] ** 2)
+    slots = int(centers.shape[1]) if count else 0
+    return FamilyGeometry(
+        block_id=block_id,
+        grid_resolution=int(grid_resolution),
+        mode_ids=tuple(m.mode_id for m in modes),
+        grid_indices=cells,
+        points_arcsec=centers,
+        covariance_arcsec2=covariance,
+        linear_covariance_arcsec2=linear,
+        outward_scale=scale,
+        available=np.ones((count, slots), dtype=bool),
+        prediction_digest=str(getattr(prediction, "digest", "")),
+        slot_ids=tuple(f"s{i}" for i in range(slots)),
+        identity_failure=failure,
+    )
+
+
+def leaf_slot_discs(leaf: LeafCertificate) -> tuple[tuple[float, float, float], ...]:
+    """(east, north, radius) arcsec of every certified slot of a leaf (the certified search discs)."""
+    return tuple(
+        (float(r["center_arcsec"][0]), float(r["center_arcsec"][1]), float(r["radius_arcsec"]))
+        for r in leaf.slots
+    )
+
+
 # ------------------------------------------------------------------------------------------------
 # Per-leaf certification
 # ------------------------------------------------------------------------------------------------
@@ -1284,6 +1343,8 @@ def plan_stage_requests(
         corridor_set = block.corridor_set
         if not corridor_set.all_leaves_certified():
             incomplete.append(corridor_set.block_id)
+        if corridor_set.set_reasons:
+            continue  # an area-limit overflow makes the block unavailable: it reserves nothing
         for leaf in corridor_set.leaves:
             if not leaf.certified or leaf.metadata_rectangle is None:
                 continue

@@ -167,6 +167,7 @@ def run_corridor_set_search(
     hypothesis_offsets_arcsec: tuple[tuple[str, float, float], ...] = (("unresolved", 0.0, 0.0),),
     exposure_indices: tuple[int, ...] | None = None,
     available_exposure_indices: tuple[int, ...] | None = None,
+    reused_differences: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[SearchResult, dict[str, Any]]:
     """One logical search over every leaf: shared difference maps, global caps and dedup.
 
@@ -180,7 +181,7 @@ def run_corridor_set_search(
         tuple(range(len(night.times_minutes))) if exposure_indices is None else exposure_indices
     )
     available = selected if available_exposure_indices is None else available_exposure_indices
-    reused = _leave_one_out(night, available)
+    reused = _leave_one_out(night, available) if reused_differences is None else reused_differences
     per_leaf: list[tuple[str, SearchResult]] = []
     for leaf_id, predictions in leaf_predictions:
         per_leaf.append(
@@ -193,6 +194,7 @@ def run_corridor_set_search(
                     exposure_indices=selected,
                     available_exposure_indices=available,
                     reused_differences=reused,
+                    record_member_peaks=True,
                 ),
             )
         )

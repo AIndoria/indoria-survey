@@ -1,4 +1,9 @@
-"""Stage-I corridor evaluation wired into the sequential core (synthetic, non-acceptance)."""
+"""Stage-I corridor evaluation of the sequential core (synthetic, non-acceptance geometry).
+
+The evaluation returns the sealed corridor-set / request-plan context that the search consumes;
+multi-leaf and partially unavailable blocks are ordinary supported inputs (never an infrastructure
+stop), and only an over-budget plan or a stage with nothing searchable is a typed coverage HOLD.
+"""
 
 from __future__ import annotations
 
@@ -34,17 +39,23 @@ def _evaluate(spacings, context=CONTEXT):
 
 
 def test_single_leaf_stage1_blocks_continue_on_the_unchanged_path():
-    evidence = _evaluate([300.0, 300.0])
-    assert evidence["complete_dates"] == ["2030-01-01", "2030-01-02"]
-    assert evidence["stage1_request_plan_status"] == "sealed" and evidence["stage1_requests"] == 2
+    plan = _evaluate([300.0, 300.0])
+    assert plan.evidence["complete_blocks"] == ["2030-01-01", "2030-01-02"]
+    assert plan.plan.status == "sealed" and plan.evidence["stage1_requests"] == 2
+    assert all(len(plan.sets[date].leaves) == 1 and plan.complete(date) for date in plan.sets)
 
 
-def test_complete_multi_leaf_block_stops_as_not_wired_not_as_a_disposition():
-    with pytest.raises(mf.MultiCorridorSearchNotWired):
-        _evaluate([500.0, 300.0])
+def test_complete_multi_leaf_block_is_an_ordinary_searchable_input():
+    plan = _evaluate([500.0, 300.0])
+    first, second = plan.sets["2030-01-01"], plan.sets["2030-01-02"]
+    assert len(first.leaves) == 2 and plan.complete("2030-01-01") and plan.searchable("2030-01-01")
+    assert len(second.leaves) == 1 and plan.complete("2030-01-02")
+    assert plan.plan.status == "sealed"
+    # both leaves of the split block are in the one sealed plan, lower before upper
+    assert plan.plan.required_leaf_ids[:2] == tuple(leaf.leaf_id for leaf in first.leaves)
 
 
-def test_no_complete_opportunity_is_a_typed_coverage_hold_with_every_leaf_retained():
+def test_nothing_searchable_is_a_typed_coverage_hold_with_every_leaf_retained():
     with pytest.raises(mf.PhysicalRefitHold) as caught:
         _evaluate([900.0, 900.0])
     hold = caught.value
@@ -55,9 +66,47 @@ def test_no_complete_opportunity_is_a_typed_coverage_hold_with_every_leaf_retain
     assert "no_complete_stage1_corridor_set" in hold.evidence["coverage_reasons"]
 
 
-def test_one_complete_date_with_one_incomplete_date_is_not_silently_searched():
-    with pytest.raises(mf.MultiCorridorSearchNotWired):
-        _evaluate([300.0, 900.0])
+def test_unavailable_block_keeps_its_typed_status_beside_a_complete_one():
+    plan = _evaluate([300.0, 900.0])
+    assert plan.complete("2030-01-01") and not plan.searchable("2030-01-02")
+    unavailable = plan.sets["2030-01-02"]
+    assert not unavailable.all_leaves_certified()
+    assert sum(len(leaf.owned_mode_ids) for leaf in unavailable.leaves) == 24  # membership kept
+    assert plan.evidence["searchable_blocks"] == ["2030-01-01"]
+    assert plan.plan.required_leaf_ids and all(
+        leaf_id.startswith("stage1:2030-01-01") for leaf_id in plan.plan.required_leaf_ids
+    )  # unavailable blocks reserve nothing
+
+
+def test_area_limit_overflow_makes_the_block_unavailable_and_reserve_nothing():
+    plan = _evaluate([300.0, 600.0])
+    overflowed = plan.sets["2030-01-02"]
+    assert all(leaf.certified for leaf in overflowed.leaves)  # both leaves certify locally ...
+    assert overflowed.set_reasons  # ... but the global area limit makes the block unavailable
+    assert not plan.searchable("2030-01-02") and not plan.complete("2030-01-02")
+    assert plan.evidence["searchable_blocks"] == ["2030-01-01"]
+    assert all(leaf_id.startswith("stage1:2030-01-01") for leaf_id in plan.plan.required_leaf_ids)
+
+
+def test_over_budget_plan_is_a_typed_hold_and_never_selects_a_subset(monkeypatch):
+    import indoria.phase06.corridor_set as cs
+
+    monkeypatch.setattr(cs, "STAGE_I_IBE_RESERVE", 1)
+    monkeypatch.setattr(
+        "indoria.phase06.corridor_set.plan_stage_requests.__defaults__",
+        plan_stage_requests_defaults(cs),
+    )
+    with pytest.raises(mf.PhysicalRefitHold) as caught:
+        _evaluate([500.0, 500.0])
+    assert caught.value.reason == "stage1_corridor_set_coverage_incomplete"
+    assert (
+        "stage_ibe_reserve_exceeded_by_complete_plan" in caught.value.evidence["coverage_reasons"]
+    )
+
+
+def plan_stage_requests_defaults(cs):
+    """The reserve is resolved at call time; keep the other defaults unchanged."""
+    return cs.plan_stage_requests.__defaults__
 
 
 def test_acceptance_context_without_the_amended_approval_never_reaches_a_leaf():

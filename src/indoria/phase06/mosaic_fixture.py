@@ -37,16 +37,28 @@ from indoria.phase06.acceptance_truth import (
 )
 from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger, verify_stage_ledger
 from indoria.phase06.contracts import StageOrderError, canonical_sha256
+from indoria.phase06.corridor_search import (
+    compare_complete_unions,
+    complete_union_area_deg2,
+    run_corridor_set_search,
+    select_whole_set_null_mode,
+    translated_offsets_for_set,
+)
 from indoria.phase06.corridor_set import (
     BlockRequestInput,
+    CorridorSet,
     FamilyIdentity,
+    RequestPlan,
     SkyOffsetChart,
     apply_area_limits,
     build_corridor_set,
     corridor_set_digest,
+    family_geometry_from_link_prediction,
     family_geometry_from_prediction,
     guard_corridor_computation,
+    leaf_slot_discs,
     plan_stage_requests,
+    positive_fixture_completeness,
 )
 from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.feasibility import (
@@ -1543,6 +1555,10 @@ def _release_pixels(
     return replace(fixture, products=products, night=night)
 
 
+class NoCommonSupport(RuntimeError):
+    """No four-frame common-support mosaic exists for the sealed corridor geometry of a date."""
+
+
 def _make_full_night_products(
     *,
     date: str,
@@ -1558,8 +1574,14 @@ def _make_full_night_products(
     additional_track_offsets: tuple[tuple[float, float], ...] = (),
     local_times: tuple[float, ...] = tuple(7.5 + 15.0 * index for index in range(6)),
     stream_salts: tuple[int, int] | None = None,
+    corridor_by_shutter: dict[str, Rect | tuple[Rect, ...]] | None = None,
 ) -> GeneratedNight:
-    """Full-quadrant counterpart of ``_make_night_products`` (same selection and seal order)."""
+    """Full-quadrant counterpart of ``_make_night_products`` (same selection and seal order).
+
+    ``corridor_by_shutter`` (amended multi-corridor mode) replaces the fixed 2-degree box by the
+    sealed leaf geometry of each shutter: one rectangle per certified leaf, selected jointly with
+    deduplicated intersection area. Omitted, the behaviour is the unchanged single-corridor one.
+    """
 
     if len(latent_positions_arcsec) != 6 or len(search_seed_positions_arcsec) != 6:
         raise ValueError("synthetic night requires six latent and six search-visible positions")
@@ -1569,7 +1591,8 @@ def _make_full_night_products(
     alternatives = _fixture_footprint_alternatives(
         date, origin_ra_dec, nominal_center_arcsec, local_times=local_times
     )
-    corridor_by_shutter = {f"{date}-s{i}": Rect(-1.0, 1.0, -1.0, 1.0) for i in range(6)}
+    if corridor_by_shutter is None:
+        corridor_by_shutter = {f"{date}-s{i}": Rect(-1.0, 1.0, -1.0, 1.0) for i in range(6)}
     selection = select_joint_product_set(
         tuple(alternatives),
         corridor_by_shutter,
@@ -1579,7 +1602,7 @@ def _make_full_night_products(
         extra_shutters=2,
     )
     if selection is None:
-        raise RuntimeError(f"no four-frame common-support mosaic for {date}")
+        raise NoCommonSupport(f"no four-frame common-support mosaic for {date}")
     selected_alternatives = selection.products
     products: list[SyntheticQuadrantProduct] = []
     target_pixel_by_product: dict[str, tuple[float, float]] = {}
@@ -1757,11 +1780,21 @@ def _evaluate_translated_controls(
     *,
     selected_midpoints_utc: dict[str, datetime],
     original_midpoint_utc: datetime,
+    plans_by_date: dict[str, _DateSearchPlan] | None = None,
 ) -> tuple[dict[str, Any], ...]:
     rows = []
     for index, (dx, dy) in enumerate(offsets):
         searches = {}
         for date in sorted(nights_by_date):
+            if plans_by_date is not None and plans_by_date[date].whole_set:
+                # Whole-set translated control: one shift of every leaf, the same search.
+                searches[date], _ = _run_date_search(
+                    nights_by_date[date],
+                    plans_by_date[date],
+                    shift=(dx, dy),
+                    reused_differences=differences_by_date[date],
+                )
+                continue
             shifted = tuple(
                 replace(
                     slot,
@@ -1800,6 +1833,72 @@ def _evaluate_translated_controls(
     return tuple(rows)
 
 
+def _stage2_translated_nulls_set(
+    night: SyntheticNight, plan: _DateSearchPlan
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Stage-II translated controls over the complete corridor set (one shift of every leaf).
+
+    The mapping is qualified against the same per-exposure support the target search carries and
+    must keep every shifted leaf supported and disjoint from every target leaf; the replay uses the
+    same whole-set search as the target (global caps, deduplication, static rejection, linkage).
+    """
+    footprint = _wcs_footprint(night.wcs, tuple(map(int, night.images.shape[1:])))
+    offsets, _ = translated_offsets_for_set(
+        tuple(_prediction_corridor(predictions) for _, predictions in plan.leaves),
+        {
+            slot.slot_id: slot.search_support if slot.search_support is not None else footprint
+            for slot in night.predictions
+        },
+        retain=20,
+    )
+    base_differences = _leave_one_out(night, tuple(range(len(night.times_minutes))))
+    results = []
+    censored = 0
+    for index, (dx, dy) in enumerate(offsets):
+        result, _ = _run_date_search(
+            night, plan, shift=(dx, dy), reused_differences=base_differences
+        )
+        is_censored = bool(result.censored_exposures)
+        censored += int(is_censored)
+        results.append(
+            {
+                "trial_id": canonical_sha256(["stage2-translated-whole-set", index, dx, dy]),
+                "valid_completion": result.complete and not is_censored,
+                "links": len(result.links),
+                "overflow": not result.complete,
+                "censored": is_censored,
+                "templates_attempted": result.templates_attempted,
+                "hypotheses_evaluated": result.hypotheses_evaluated,
+                "whole_set": True,
+            }
+        )
+    return results, sum(bool(row["valid_completion"]) for row in results), censored
+
+
+def _dense_member_measurements(
+    link: dict[str, Any],
+    night: SyntheticNight,
+    times_absolute: tuple[float, ...],
+    origin: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Frame-indexed member measurements (NaN for non-members) from a whole-set link's peaks."""
+    count = len(times_absolute)
+    times = np.asarray(times_absolute, dtype=np.float64)
+    east = np.full(count, np.nan)
+    north = np.full(count, np.nan)
+    sigma = np.full(count, np.nan)
+    _, member_east, member_north, member_sigma, frames = _measure_link_members(
+        link, night, times_absolute, origin
+    )
+    for row, frame in enumerate(frames):
+        east[frame], north[frame], sigma[frame] = (
+            member_east[row],
+            member_north[row],
+            member_sigma[row],
+        )
+    return times, east, north, sigma
+
+
 def _make_complete_stage_ledger(
     *,
     stage1_queue: str,
@@ -1807,6 +1906,7 @@ def _make_complete_stage_ledger(
     stage1_results: str,
     stage2_prediction: str,
     stage2_queue: str,
+    stage1_corridor_commitment: str | None = None,
 ) -> dict[str, Any]:
     ledger = Phase06StageLedger(
         "phase06-package0-full-feasibility",
@@ -1815,7 +1915,15 @@ def _make_complete_stage_ledger(
     )
     start = datetime(2020, 1, 1, tzinfo=UTC)
     stages = (
-        ("stage1_metadata_sealed", stage1_queue, stage1_queue, False, False),
+        (
+            "stage1_metadata_sealed",
+            stage1_queue
+            if stage1_corridor_commitment is None
+            else {"queue": stage1_queue, "corridors": stage1_corridor_commitment},
+            stage1_queue,
+            False,
+            False,
+        ),
         ("stage1_product_queue_sealed", stage1_queue, stage1_queue, False, False),
         ("stage1_products_acquired", stage1_queue, stage1_queue, False, False),
         ("stage1_references_frozen", stage1_queue, stage1_queue, False, False),
@@ -2196,7 +2304,7 @@ def _apply_common_mode_screen(
         prediction = mode_predictions[date]
         rows: list[dict[str, Any]] = []
         kept = []
-        if result.links:
+        if any("member_peak_xy" not in link for link in result.links):
             _, east, north, sigma, frames = _measure_peaks(
                 result,
                 search_predictions[date],
@@ -2208,7 +2316,21 @@ def _apply_common_mode_screen(
             frame_row = {int(frame): row for row, frame in enumerate(frames)}
         for link in result.links:
             members = [int(frame) for frame in link["member_frames"]]
-            if any(frame not in frame_row for frame in members):
+            if "member_peak_xy" in link:
+                # Whole-set link: measured at its own chosen member peaks, never at a leaf label.
+                _, link_east, link_north, link_sigma, _ = _measure_link_members(
+                    link, fixture.night, abs_times[date], origin
+                )
+                link_frame_row = {frame: row for row, frame in enumerate(members)}
+                east_use, north_use, sigma_use, row_of = (
+                    link_east,
+                    link_north,
+                    link_sigma,
+                    link_frame_row,
+                )
+            else:
+                east_use, north_use, sigma_use, row_of = east, north, sigma, frame_row
+            if any(frame not in row_of for frame in members):
                 rows.append(
                     {
                         "hypothesis_id": link["hypothesis_id"],
@@ -2218,7 +2340,7 @@ def _apply_common_mode_screen(
                     }
                 )
                 continue
-            index = [frame_row[frame] for frame in members]
+            index = [row_of[frame] for frame in members]
             sources = tuple(
                 (mappings[date][frame] if mappings is not None else frame) for frame in members
             )
@@ -2227,8 +2349,8 @@ def _apply_common_mode_screen(
                 prediction.covariance_arcsec2,
                 prediction.available,
                 sources,
-                np.column_stack((east[index], north[index])),
-                sigma[index],
+                np.column_stack((east_use[index], north_use[index])),
+                sigma_use[index],
             )
             ids = [prediction.mode_ids[i] for i in np.flatnonzero(compatible)]
             row = {
@@ -2414,13 +2536,6 @@ class CorridorContext:
     amended_reviewer_approval_sha256: str | None
 
 
-class MultiCorridorSearchNotWired(RuntimeError):
-    """A complete multi-leaf corridor set reached a stage the fixture does not yet search.
-
-    This is an infrastructure/implementation stop, never a PASS or HOLD disposition.
-    """
-
-
 @dataclass(frozen=True)
 class _SequentialScene:
     """Explicit generator inputs of the sequential fixture (no hidden truth default).
@@ -2467,24 +2582,99 @@ def _historical_diagnostic_scene(assets: DynamicsAssets) -> _SequentialScene:
     )
 
 
+@dataclass(frozen=True)
+class CorridorStagePlan:
+    """The sealed corridor sets and request plan of one stage, consumed by acquisition and search.
+
+    ``sets`` is keyed by the governed block (a Stage-I date, or the Stage-II date). The plan is the
+    complete viable request plan sealed before any metadata/product/pixel exists; nothing here is
+    ever a subset chosen to manufacture a pass.
+    """
+
+    stage: str
+    sets: dict[str, CorridorSet]
+    plan: RequestPlan
+    evidence: dict[str, Any]
+
+    def searchable(self, key: str) -> bool:
+        """At least one certified leaf, and no set-level (area) limit that made the block unavailable."""
+        corridor_set = self.sets[key]
+        return not corridor_set.set_reasons and any(leaf.certified for leaf in corridor_set.leaves)
+
+    def complete(self, key: str) -> bool:
+        corridor_set = self.sets[key]
+        return corridor_set.all_leaves_certified() and corridor_set.status == "complete"
+
+
+def _stage_coverage_reasons(
+    sets: Mapping[str, CorridorSet], plan: RequestPlan, extra: tuple[str, ...] = ()
+) -> list[str]:
+    return sorted(
+        {
+            reason
+            for corridor_set in sets.values()
+            for reason in (*corridor_set.reasons, *corridor_set.set_reasons)
+        }
+        | set(plan.reasons)
+        | set(extra)
+    )
+
+
+def _seal_stage_corridors(
+    stage: str, sets: dict[str, CorridorSet], original_summary: dict[str, Any]
+) -> CorridorStagePlan:
+    """Plan and seal one stage; typed HOLD when nothing is searchable or the plan is over budget."""
+    plan = plan_stage_requests(
+        stage, [BlockRequestInput(corridor_set, key) for key, corridor_set in sets.items()]
+    )
+    evidence = {
+        "stage": stage,
+        "corridor_sets": {key: corridor_set.as_record() for key, corridor_set in sets.items()},
+        "corridor_set_digest": corridor_set_digest(list(sets.values())),
+        f"{stage}_request_plan_sha256": plan.digest(),
+        f"{stage}_request_plan_status": plan.status,
+        f"{stage}_request_plan_reasons": list(plan.reasons),
+        f"{stage}_requests": len(plan.requests),
+        "searchable_blocks": sorted(
+            key
+            for key, s_ in sets.items()
+            if not s_.set_reasons and any(leaf.certified for leaf in s_.leaves)
+        ),
+        "complete_blocks": sorted(
+            key for key, s_ in sets.items() if s_.all_leaves_certified() and s_.status == "complete"
+        ),
+    }
+    if not evidence["searchable_blocks"] or plan.status != "sealed":
+        extra = () if evidence["searchable_blocks"] else (f"no_complete_{stage}_corridor_set",)
+        raise PhysicalRefitHold(
+            f"{stage}_corridor_set_coverage_incomplete",
+            {
+                "original_family": original_summary,
+                "corridor_evidence": evidence,
+                "coverage_reasons": _stage_coverage_reasons(sets, plan, extra),
+            },
+        )
+    return CorridorStagePlan(stage, sets, plan, evidence)
+
+
 def _evaluate_stage1_corridor_sets(
     context: CorridorContext,
     original_ensemble: Any,
     origin: tuple[float, float],
     families: tuple[tuple[str, tuple[Any, ...]], ...],
     original_summary: dict[str, Any],
-) -> dict[str, Any]:
-    """Amended Stage-I corridor evaluation (before any Stage-I product exists).
+) -> CorridorStagePlan:
+    """Amended Stage-I corridor evaluation, before any Stage-I product exists.
 
-    Builds the certified corridor set of every Stage-I block, applies the global area limits,
-    seals the complete Stage-I request plan and applies the positive-fixture completeness rule.
-    Returns the evidence when the fixture can continue unchanged (every block is a complete
-    single-leaf set). Raises ``PhysicalRefitHold`` (typed coverage reason) when no Stage-I
-    opportunity can be complete, and ``MultiCorridorSearchNotWired`` when a complete multi-leaf
-    opportunity exists but the Stage-I search over a corridor set is not yet wired.
+    Builds the certified corridor set of every Stage-I block, applies the global area limits and
+    seals the complete Stage-I request plan. The returned plan is what the sequential core
+    searches: every certified leaf of every block. An over-budget plan, or a stage with no
+    certified leaf anywhere, is a typed coverage HOLD (nothing is searched, no subset is chosen).
+    A block with an unavailable leaf stays in the plan with all its membership; it can be searched
+    over its certified leaves but can never support a pass (the completeness gate).
     """
     chart = SkyOffsetChart(origin)
-    sets = {}
+    sets: dict[str, CorridorSet] = {}
     for date, family in families:
         _, _, _, mode_prediction, _ = family
         geometry = family_geometry_from_prediction(
@@ -2497,47 +2687,372 @@ def _evaluate_stage1_corridor_sets(
             amended_reviewer_approval_sha256=context.amended_reviewer_approval_sha256,
         )
         sets[date] = apply_area_limits(corridor_set)
-    plan = plan_stage_requests(
-        "stage1", [BlockRequestInput(corridor_set, date) for date, corridor_set in sets.items()]
+    return _seal_stage_corridors("stage1", sets, original_summary)
+
+
+@dataclass(frozen=True)
+class _DateSearchPlan:
+    """How one night is searched: one logical operation over the leaves of its corridor set.
+
+    ``whole_set`` False is the unchanged single-corridor path (one union disc per slot, searched
+    exactly as before). ``whole_set`` True searches every certified leaf of the set through the
+    whole-set machinery: shared difference maps, global caps, deduplicated peaks and links.
+    ``leaves`` carries (leaf id, slot predictions) and ``wide_rects`` the leaf geometry in the
+    night's nominal frame (degrees).
+    """
+
+    date: str
+    whole_set: bool
+    leaves: tuple[tuple[str, tuple[SlotPrediction, ...]], ...]
+    enclosing: tuple[SlotPrediction, ...]
+    wide_rects: tuple[Rect, ...]
+    leaf_mode_ids: tuple[tuple[str, ...], ...] = ()
+
+
+def _transform_predictions(
+    predictions: tuple[SlotPrediction, ...],
+    *,
+    shift: tuple[float, float] = (0.0, 0.0),
+    mapping: tuple[int, ...] | None = None,
+) -> tuple[SlotPrediction, ...]:
+    """One whole-bundle transformation: translate and/or permute the shutter prediction bundles.
+
+    Identity, time and support stay with the destination slot; centre, sigma and trail travel
+    with the source slot (the sealed permutation rule), so every leaf of the set is mapped alike.
+    """
+    out = []
+    for index, slot in enumerate(predictions):
+        source = predictions[mapping[index]] if mapping is not None else slot
+        out.append(
+            SlotPrediction(
+                slot.slot_id,
+                slot.utc_minutes,
+                source.x_arcsec + shift[0],
+                source.y_arcsec + shift[1],
+                source.sigma_arcsec,
+                source.trail_x_arcsec,
+                source.trail_y_arcsec,
+                slot.search_support,
+            )
+        )
+    return tuple(out)
+
+
+def _run_date_search(
+    night: SyntheticNight,
+    plan: _DateSearchPlan,
+    *,
+    shift: tuple[float, float] = (0.0, 0.0),
+    mapping: tuple[int, ...] | None = None,
+    reused_differences: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[SearchResult, dict[str, Any] | None]:
+    """The single search entry of the sequential core (target, translated and permuted controls).
+
+    The same global caps, static rejection, peak reconciliation, hypothesis deduplication and
+    linkage apply to the target and to every control; only the whole-set transformation differs.
+    """
+    identity = shift == (0.0, 0.0) and mapping is None
+    if not plan.whole_set:
+        predictions = (
+            plan.enclosing
+            if identity
+            else _transform_predictions(plan.enclosing, shift=shift, mapping=mapping)
+        )
+        return run_night_search(night, predictions, reused_differences=reused_differences), None
+    leaf_predictions = [
+        (
+            leaf_id,
+            predictions
+            if identity
+            else _transform_predictions(predictions, shift=shift, mapping=mapping),
+        )
+        for leaf_id, predictions in plan.leaves
+    ]
+    return run_corridor_set_search(night, leaf_predictions, reused_differences=reused_differences)
+
+
+def _leaf_square_rect(
+    discs: tuple[tuple[float, float, float], ...], nominal: tuple[float, float]
+) -> Rect:
+    """Bounding square of a leaf's certified discs in the night's nominal frame (degrees)."""
+    east = [(e - nominal[0], r) for e, _, r in discs]
+    north = [(n - nominal[1], r) for _, n, r in discs]
+    return Rect(
+        min(v - r for v, r in east) / 3600.0,
+        max(v + r for v, r in east) / 3600.0,
+        min(v - r for v, r in north) / 3600.0,
+        max(v + r for v, r in north) / 3600.0,
     )
-    complete_dates = sorted(
-        date
-        for date, corridor_set in sets.items()
-        if corridor_set.all_leaves_certified() and corridor_set.status == "complete"
+
+
+def _leaf_slot_predictions(
+    date: str,
+    local_times: tuple[float, ...],
+    discs: tuple[tuple[float, float, float], ...],
+    nominal: tuple[float, float],
+    supports: tuple[Rect, ...],
+) -> tuple[SlotPrediction, ...]:
+    """One leaf's search slots: 3 sigma equals the leaf's certified disc radius (same rule)."""
+    return tuple(
+        SlotPrediction(
+            f"{date}-{index:02d}",
+            local_time,
+            east - nominal[0],
+            north - nominal[1],
+            max(0.65, radius / 3.0),
+            2.0,
+            0.4,
+            supports[index],
+        )
+        for index, (local_time, (east, north, radius)) in enumerate(
+            zip(local_times, discs, strict=True)
+        )
     )
-    evidence = {
-        "corridor_sets": {date: corridor_set.as_record() for date, corridor_set in sets.items()},
-        "corridor_set_digest": corridor_set_digest(list(sets.values())),
-        "stage1_request_plan_sha256": plan.digest(),
-        "stage1_request_plan_status": plan.status,
-        "stage1_request_plan_reasons": list(plan.reasons),
-        "stage1_requests": len(plan.requests),
-        "complete_dates": complete_dates,
+
+
+def _enclosing_slot_predictions(
+    date: str,
+    local_times: tuple[float, ...],
+    leaf_discs: tuple[tuple[tuple[float, float, float], ...], ...],
+    nominal: tuple[float, float],
+    supports: tuple[Rect, ...],
+) -> tuple[SlotPrediction, ...]:
+    """Date-level disc enclosing every leaf disc (diagnostics only; never the search region)."""
+    rows = []
+    for index, local_time in enumerate(local_times):
+        centers = np.asarray([leaf[index][:2] for leaf in leaf_discs], dtype=np.float64)
+        center = centers.mean(axis=0)
+        radius = max(
+            float(np.hypot(leaf[index][0] - center[0], leaf[index][1] - center[1]) + leaf[index][2])
+            for leaf in leaf_discs
+        )
+        rows.append(
+            SlotPrediction(
+                f"{date}-{index:02d}",
+                local_time,
+                float(center[0] - nominal[0]),
+                float(center[1] - nominal[1]),
+                max(0.65, radius / 3.0),
+                2.0,
+                0.4,
+                supports[index],
+            )
+        )
+    return tuple(rows)
+
+
+def _leaf_bundle(
+    prediction: InitialModePrediction,
+    owned_mode_ids: tuple[str, ...],
+    nominal: tuple[float, float],
+    predictions: tuple[SlotPrediction, ...],
+) -> EnsembleBundle:
+    """Per-mode bundle of one leaf's owned modes in the night's nominal frame."""
+    owned = set(owned_mode_ids)
+    rows = [i for i, mode_id in enumerate(prediction.mode_ids) if mode_id in owned]
+    shift = np.asarray(nominal, dtype=np.float64)
+    return EnsembleBundle(
+        tuple(prediction.mode_ids[i] for i in rows),
+        tuple(item.slot_id for item in predictions),
+        tuple(item.utc_minutes for item in predictions),
+        prediction.centers_arcsec[rows] - shift[None, None, :],
+        prediction.covariance_arcsec2[rows],
+        prediction.available[rows],
+        tuple(item.search_support for item in predictions),
+    )
+
+
+def _measure_link_members(
+    link: dict[str, Any],
+    night: SyntheticNight,
+    times_absolute: tuple[float, ...],
+    origin: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Measure a link at its own chosen member peaks (whole-set links carry them)."""
+    frames = [int(frame) for frame in link["member_frames"]]
+    times, east, north, sigma = [], [], [], []
+    for frame, (x, y), snr in zip(
+        frames, link["member_peak_xy"], link["member_peak_snr"], strict=True
+    ):
+        ra, dec = night.wcs.pixel_to_world_values(x, y)
+        e, n = _offset_from_origin(origin, float(ra), float(dec))
+        times.append(times_absolute[frame])
+        east.append(e)
+        north.append(n)
+        sigma.append(max(0.25, 1.0 / max(float(snr), 1.0)))
+    return (
+        np.asarray(times, dtype=np.float64),
+        np.asarray(east, dtype=np.float64),
+        np.asarray(north, dtype=np.float64),
+        np.asarray(sigma, dtype=np.float64),
+        np.asarray(frames, dtype=int),
+    )
+
+
+def _stage1_coverage_record(
+    corridor_plan: CorridorStagePlan | None,
+    plans: dict[str, _DateSearchPlan],
+    searches: dict[str, SearchResult],
+    provenance: dict[str, dict[str, Any] | None],
+    unavailable: dict[str, list[str]],
+) -> dict[str, Any]:
+    """Per-date, per-leaf record of what was certified, planned, searched and censored."""
+    rows: dict[str, Any] = {}
+    for date, plan in plans.items():
+        result = searches[date]
+        detail = provenance.get(date)
+        rows[date] = {
+            "whole_set": plan.whole_set,
+            "searched_leaves": [leaf_id for leaf_id, _ in plan.leaves],
+            "leaf_censored_exposures": (
+                detail["per_leaf_censored_exposures"]
+                if detail is not None
+                else {plan.leaves[0][0]: list(result.censored_exposures)}
+            ),
+            "search_complete": result.complete,
+            "links": len(result.links),
+            "global_hypotheses_evaluated": result.hypotheses_evaluated,
+            "global_maxima_per_exposure": list(result.maxima_per_exposure),
+            "caps_multiplied_by_leaf_count": False,
+        }
+    return {
+        "searched_dates": rows,
+        "unavailable_dates": unavailable,
+        "complete_dates": []
+        if corridor_plan is None
+        else sorted(d for d in corridor_plan.sets if corridor_plan.complete(d)),
     }
-    if not complete_dates or plan.status != "sealed":
-        reasons = sorted(
-            {
-                reason
-                for corridor_set in sets.values()
-                for reason in (*corridor_set.reasons, *corridor_set.set_reasons)
-            }
-            | set(plan.reasons)
-            | ({"no_complete_stage1_corridor_set"} if not complete_dates else set())
+
+
+def _stage2_slot_geometry(
+    union: dict[str, Any],
+    leaf_discs: tuple[tuple[tuple[float, float, float], ...], ...],
+) -> tuple[tuple[tuple[float, float], ...], list[float]]:
+    """Stage-II slot centres and search sigmas: the sealed union disc, or the leaf-set enclosing disc.
+
+    The two-corridor representation seals the same per-slot geometry from its certified leaf
+    discs (centre = mean of leaf centres, radius = enclosing); the single-corridor path is the
+    unchanged union.
+    """
+    if not leaf_discs:
+        return (
+            tuple((slot["center_arcsec"][0], slot["center_arcsec"][1]) for slot in union["slots"]),
+            [max(0.65, slot["radius_arcsec"] / 3.0) for slot in union["slots"]],
         )
-        raise PhysicalRefitHold(
-            "stage1_corridor_set_coverage_incomplete",
-            {
-                "original_family": original_summary,
-                "corridor_evidence": evidence,
-                "coverage_reasons": reasons,
+    origins, sigmas = [], []
+    for index in range(len(leaf_discs[0])):
+        center = np.mean([leaf[index][:2] for leaf in leaf_discs], axis=0)
+        radius = max(
+            float(np.hypot(leaf[index][0] - center[0], leaf[index][1] - center[1]) + leaf[index][2])
+            for leaf in leaf_discs
+        )
+        origins.append((float(center[0]), float(center[1])))
+        sigmas.append(max(0.65, radius / 3.0))
+    return tuple(origins), sigmas
+
+
+def _product_ownership(
+    fixture: NightFixture,
+    plan: _DateSearchPlan,
+    origin: tuple[float, float],
+    nominal: tuple[float, float],
+) -> dict[str, Any]:
+    """Canonical-product ownership: each product is processed once; overlap goes to the first leaf.
+
+    Ownership (first sealed leaf whose geometry overlaps the product's actual footprint) is
+    shared-work provenance only; every overlapping leaf keeps its eligibility and its modes.
+    """
+    rows = {}
+    for product in fixture.products:
+        footprint = _full_product_support(product, origin, nominal)
+        overlapping = [
+            leaf_id
+            for (leaf_id, _), rect in zip(plan.leaves, plan.wide_rects, strict=True)
+            if footprint.overlaps(rect)
+        ]
+        rows[product.product_id] = {
+            "first_sealed_leaf_owner": overlapping[0] if overlapping else None,
+            "overlapping_leaves": overlapping,
+            "processed_once": True,
+        }
+    return rows
+
+
+def _multi_corridor_evidence(
+    *,
+    corridor_plan: CorridorStagePlan,
+    stage1_plans: dict[str, _DateSearchPlan],
+    stage1_fixtures: list[NightFixture],
+    stage1_nominals: dict[str, tuple[float, float]],
+    stage1_coverage: dict[str, Any],
+    stage1_completeness: dict[str, Any] | None,
+    stage1_selection: dict[str, Any],
+    stage1_control_decision: dict[str, Any],
+    stage1_translated_mode: Any,
+    stage1_search_provenance: dict[str, dict[str, Any] | None],
+    stage2_plan: CorridorStagePlan | None,
+    stage2_search_plan: _DateSearchPlan,
+    stage2_search_provenance: dict[str, Any] | None,
+    stage2_completeness: dict[str, Any] | None,
+    stage2_narrowing: dict[str, Any] | None,
+    stage2_stage: NightFixture,
+    stage2_nominal: tuple[float, float],
+    origin: tuple[float, float],
+    commitments: dict[str, Any],
+) -> dict[str, Any]:
+    """Audit record of the wired multi-corridor path (identities, memberships, plans, accounting)."""
+    return {
+        "amendment_commit": "e0242aabadfa924a747458756820f7e6a9c614ac",
+        "amendment_sha256": "6bc1217da965acc4cfc55301e0d144d15c129ace97b35d7355415aec8667de43",
+        "stage1": {
+            "corridor_evidence": corridor_plan.evidence,
+            "date_search": {
+                fixture.date: {
+                    "whole_set": stage1_plans[fixture.date].whole_set,
+                    "leaf_ids": [leaf_id for leaf_id, _ in stage1_plans[fixture.date].leaves],
+                    "selected_product_ids": list(fixture.selected_product_ids),
+                    "product_ownership": _product_ownership(
+                        fixture,
+                        stage1_plans[fixture.date],
+                        origin,
+                        stage1_nominals[fixture.date],
+                    ),
+                    "search_provenance": stage1_search_provenance[fixture.date],
+                }
+                for fixture in stage1_fixtures
             },
-        )
-    if len(complete_dates) != len(sets) or any(len(sets[d].leaves) != 1 for d in sets):
-        raise MultiCorridorSearchNotWired(
-            "a complete multi-leaf or partially unavailable Stage-I corridor set exists; "
-            "Stage-I search over a corridor set is not wired into the fixture"
-        )
-    return evidence
+            "coverage": stage1_coverage,
+            "selection": {
+                "selected_date": stage1_selection["selected_date"],
+                "qualifying_dates": stage1_selection["qualifying_dates"],
+                "status": stage1_selection["status"],
+                "rule": "first qualifying night by |midpoint - original midpoint|, frozen chronology",
+                "global_k": len(stage1_selection["links"]),
+            },
+            "completeness": stage1_completeness,
+            "whole_set_null_decision": {
+                "target_mapping_mode": stage1_control_decision["mode"],
+                "narrow_corridor_mode": stage1_translated_mode.mode.value,
+                "narrow_translated_feasible_count": stage1_translated_mode.translated_feasible_count,
+                "narrow_valid_permutation_count": stage1_translated_mode.valid_permutation_count,
+                "narrow_decision_sha256": stage1_translated_mode.decision_sha256,
+            },
+        },
+        "stage2": {
+            "representation": "corridor_set" if stage2_plan is not None else "single_corridor",
+            "corridor_evidence": None if stage2_plan is None else stage2_plan.evidence,
+            "whole_set": stage2_search_plan.whole_set,
+            "leaf_ids": [leaf_id for leaf_id, _ in stage2_search_plan.leaves],
+            "search_provenance": stage2_search_provenance,
+            "product_ownership": _product_ownership(
+                stage2_stage, stage2_search_plan, origin, stage2_nominal
+            ),
+            "completeness": stage2_completeness,
+            "narrowing": stage2_narrowing,
+        },
+        "commitments": commitments,
+        "caps_multiplied_by_leaf_count": False,
+    }
 
 
 def _run_full_sequential_feasibility(
@@ -2687,50 +3202,159 @@ def _run_full_sequential_feasibility(
             )
         return stage1_family_cache[date]
 
+    if _STAGE_PROBE is not None and _STAGE_PROBE(
+        "stage1_families",
+        {
+            "original_ensemble": original_ensemble,
+            "families": tuple(
+                (date, stage1_family(day_offset, date)) for day_offset, date in stage_dates
+            ),
+            "origin": origin,
+        },
+    ):
+        return {"stage_probe_stopped": "stage1_families"}
+    corridor_plan: CorridorStagePlan | None = None
     if scene.corridor_context is not None:
-        _evaluate_stage1_corridor_sets(
+        corridor_plan = _evaluate_stage1_corridor_sets(
             scene.corridor_context,
             original_ensemble,
             origin,
             tuple((date, stage1_family(day_offset, date)) for day_offset, date in stage_dates),
             original_ensemble.summary(),
         )
+    stage1_plans: dict[str, _DateSearchPlan] = {}
+    stage1_leaf_bundles: dict[str, list[EnsembleBundle]] = {}
+    stage1_unavailable: dict[str, list[str]] = {}
     for day_offset, date in stage_dates:
         times_abs, latent_positions, _stage_epochs, mode_prediction, family_union = stage1_family(
             day_offset, date
         )
-        if not family_union["within_two_degree_corridor"]:
+        corridor_set = corridor_plan.sets[date] if corridor_plan is not None else None
+        if (
+            corridor_set is not None
+            and corridor_plan is not None
+            and not corridor_plan.searchable(date)
+        ):
+            # Typed unavailable block: every leaf keeps its membership, nothing is reserved or
+            # searched, and it can never provide negative evidence.
+            stage1_unavailable[date] = sorted(
+                {*corridor_set.reasons, *corridor_set.set_reasons}
+                | {reason for leaf in corridor_set.leaves for reason in leaf.reasons}
+            )
+            continue
+        whole_set = corridor_set is not None and not (
+            len(corridor_set.leaves) == 1
+            and corridor_plan is not None
+            and corridor_plan.complete(date)
+        )
+        if corridor_set is None and not family_union["within_two_degree_corridor"]:
             raise PhysicalRefitHold(
                 "original_family_envelope_exceeds_two_degree_corridor",
                 {"original_family": original_ensemble.summary(), "union": family_union},
             )
         stage1_family_unions[date] = family_union
-        nominal_positions = tuple(tuple(slot["center_arcsec"]) for slot in family_union["slots"])
-        nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
-        generated = make_night(
-            date=date,
-            day_offset=day_offset,
-            origin_time=origin_time,
-            origin_ra_dec=origin,
-            nominal_center_arcsec=nominal_center,
-            latent_positions_arcsec=latent_positions,
-            search_seed_positions_arcsec=nominal_positions,
-            plant_mover=False,
-        )
-        fixture = generated.search_fixture
-        # Per-exposure support is derived from the pixels actually registered and searched.
-        predictions, slot_nominal = _slot_predictions_from_union(
-            date, local, family_union, fixture_slot_supports(fixture)
-        )
+        if not whole_set:
+            nominal_positions = tuple(
+                tuple(slot["center_arcsec"]) for slot in family_union["slots"]
+            )
+            nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
+            generated = make_night(
+                date=date,
+                day_offset=day_offset,
+                origin_time=origin_time,
+                origin_ra_dec=origin,
+                nominal_center_arcsec=nominal_center,
+                latent_positions_arcsec=latent_positions,
+                search_seed_positions_arcsec=nominal_positions,
+                plant_mover=False,
+            )
+            fixture = generated.search_fixture
+            # Per-exposure support is derived from the pixels actually registered and searched.
+            predictions, slot_nominal = _slot_predictions_from_union(
+                date, local, family_union, fixture_slot_supports(fixture)
+            )
+            leaf_id = corridor_set.leaves[0].leaf_id if corridor_set is not None else "legacy-union"
+            stage1_plans[date] = _DateSearchPlan(
+                date,
+                False,
+                ((leaf_id, predictions),),
+                predictions,
+                (Rect(-1.0, 1.0, -1.0, 1.0),),
+            )
+            stage1_ensembles[date] = _stage1_ensemble_bundle(
+                date, mode_prediction, slot_nominal, predictions
+            )
+            stage1_leaf_bundles[date] = [stage1_ensembles[date]]
+        else:
+            assert corridor_set is not None
+            certified = [leaf for leaf in corridor_set.leaves if leaf.certified]
+            leaf_discs = tuple(leaf_slot_discs(leaf) for leaf in certified)
+            nominal_positions = tuple(
+                tuple(np.mean([leaf[i][:2] for leaf in leaf_discs], axis=0).tolist())
+                for i in range(len(local))
+            )
+            nominal_center = tuple(np.mean(np.asarray(nominal_positions), axis=0).tolist())
+            corridor_by_shutter = {
+                f"{date}-s{i}": tuple(
+                    _leaf_square_rect((leaf[i],), nominal_center) for leaf in leaf_discs
+                )
+                for i in range(len(local))
+            }
+            try:
+                generated = make_night(
+                    date=date,
+                    day_offset=day_offset,
+                    origin_time=origin_time,
+                    origin_ra_dec=origin,
+                    nominal_center_arcsec=nominal_center,
+                    latent_positions_arcsec=latent_positions,
+                    search_seed_positions_arcsec=nominal_positions,
+                    plant_mover=False,
+                    corridor_by_shutter=corridor_by_shutter,
+                )
+            except NoCommonSupport as error:
+                raise PhysicalRefitHold(
+                    "stage1_no_common_support_for_corridor_set",
+                    {
+                        "original_family": original_ensemble.summary(),
+                        "corridor_evidence": corridor_plan.evidence if corridor_plan else None,
+                        "date": date,
+                        "detail": str(error),
+                    },
+                ) from error
+            fixture = generated.search_fixture
+            supports = fixture_slot_supports(fixture)
+            slot_nominal = nominal_center
+            leaf_predictions = tuple(
+                (leaf.leaf_id, _leaf_slot_predictions(date, local, discs, nominal_center, supports))
+                for leaf, discs in zip(certified, leaf_discs, strict=True)
+            )
+            predictions = _enclosing_slot_predictions(
+                date, local, leaf_discs, nominal_center, supports
+            )
+            stage1_plans[date] = _DateSearchPlan(
+                date,
+                True,
+                leaf_predictions,
+                predictions,
+                tuple(_leaf_square_rect(discs, nominal_center) for discs in leaf_discs),
+                tuple(leaf.owned_mode_ids for leaf in certified),
+            )
+            stage1_ensembles[date] = _stage1_ensemble_bundle(
+                date, mode_prediction, slot_nominal, predictions
+            )
+            stage1_leaf_bundles[date] = [
+                _leaf_bundle(mode_prediction, leaf.owned_mode_ids, nominal_center, leaf_preds)
+                for leaf, (_, leaf_preds) in zip(certified, leaf_predictions, strict=True)
+            ]
         stage1_nominals[date] = slot_nominal
         stage1_mode_predictions[date] = mode_prediction
-        stage1_ensembles[date] = _stage1_ensemble_bundle(
-            date, stage1_mode_predictions[date], slot_nominal, predictions
-        )
         stage1.append(fixture)
         stage1_generated.append(generated)
         stage1_predictions[date] = predictions
         stage1_abs_times[date] = times_abs
+    if not stage1:  # pragma: no cover - the sealed plan guarantees a searchable block
+        raise RuntimeError("no Stage-I block is searchable after the sealed corridor plan")
 
     # Geometry uses the full two-degree prediction envelope, while each local
     # pixel product supports only the footprint intersections it actually has.
@@ -2756,14 +3380,32 @@ def _run_full_sequential_feasibility(
         )
         for fixture in stage1
     }
-    mode = select_stage1_null_mode(
-        target_corridor=Rect(-1.0, 1.0, -1.0, 1.0),
-        support_by_exposure=support_by_exposure,
-        slots_by_date=slots_by_date,
-        queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
-        psf_fwhm_arcsec=2.5,
-        ensembles=stage1_ensembles,
-    )
+    any_whole_set = any(plan.whole_set for plan in stage1_plans.values())
+    if any_whole_set:
+        # One whole-set mapping decision: every leaf of every searched night is transformed
+        # alike, every mapped leaf must be supported, and effectiveness is universal over modes.
+        mode = select_whole_set_null_mode(
+            target_leaf_rects=tuple(
+                rect for plan in stage1_plans.values() for rect in plan.wide_rects
+            ),
+            support_by_exposure=support_by_exposure,
+            leaf_slots_by_date={
+                date: [predictions for _, predictions in plan.leaves]
+                for date, plan in stage1_plans.items()
+            },
+            leaf_bundles_by_date=stage1_leaf_bundles,
+            queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+            psf_fwhm_arcsec=2.5,
+        )
+    else:
+        mode = select_stage1_null_mode(
+            target_corridor=Rect(-1.0, 1.0, -1.0, 1.0),
+            support_by_exposure=support_by_exposure,
+            slots_by_date=slots_by_date,
+            queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+            psf_fwhm_arcsec=2.5,
+            ensembles=stage1_ensembles,
+        )
     # The approved control rule is applied as written. Under physically honest predictions the
     # search disc exceeds the motion across the night, so the time-permutation controls are
     # ineffective and the wide corridor admits no translated control: the rule STOPs and
@@ -2857,14 +3499,14 @@ def _run_full_sequential_feasibility(
         fixture.date: _leave_one_out(fixture.night, tuple(range(len(fixture.night.times_minutes))))
         for fixture in stage1
     }
-    stage1_searches = {
-        fixture.date: run_night_search(
+    stage1_search_provenance: dict[str, dict[str, Any] | None] = {}
+    stage1_searches = {}
+    for fixture in stage1:
+        stage1_searches[fixture.date], stage1_search_provenance[fixture.date] = _run_date_search(
             fixture.night,
-            stage1_predictions[fixture.date],
+            stage1_plans[fixture.date],
             reused_differences=stage1_differences[fixture.date],
         )
-        for fixture in stage1
-    }
     stage1_midpoints = {
         fixture.date: fixture.products[0].midpoint_utc
         + (fixture.products[-1].midpoint_utc - fixture.products[0].midpoint_utc) / 2
@@ -2899,8 +3541,57 @@ def _run_full_sequential_feasibility(
         stage1_midpoints,
         original_midpoint_utc=origin_time + timedelta(minutes=45.0),
     )
+    stage1_coverage_record = _stage1_coverage_record(
+        corridor_plan, stage1_plans, stage1_searches, stage1_search_provenance, stage1_unavailable
+    )
     if stage1_selection["selected_date"] is None:
+        if corridor_plan is not None:
+            raise PhysicalRefitHold(
+                "stage1_no_qualifying_opportunity_under_corridor_set_coverage",
+                {
+                    "original_family": original_ensemble.summary(),
+                    "corridor_evidence": corridor_plan.evidence,
+                    "stage1_coverage": stage1_coverage_record,
+                    "stage1_selection": {
+                        key: stage1_selection[key] for key in ("selected_date", "status")
+                    },
+                },
+            )
         raise RuntimeError("no synthetic Stage-I night qualified under the frozen link rule")
+    stage1_completeness: dict[str, Any] | None = None
+    if corridor_plan is not None:
+        # The mandatory completeness rule applies to every leaf required at the opportunity that
+        # the frozen first-qualifying-night rule actually selected, not to every date.
+        selected_provenance = stage1_search_provenance[stage1_selection["selected_date"]]
+        selected_result = stage1_searches[stage1_selection["selected_date"]]
+        searched_leaf_ids = [
+            leaf_id
+            for leaf_id, _ in stage1_plans[stage1_selection["selected_date"]].leaves
+            if selected_result.complete
+            and not (
+                selected_provenance["per_leaf_censored_exposures"][leaf_id]
+                if selected_provenance is not None
+                else selected_result.censored_exposures
+            )
+        ]
+        stage1_completeness = positive_fixture_completeness(
+            [corridor_plan.sets[stage1_selection["selected_date"]]],
+            corridor_plan.plan,
+            searched_leaf_ids,
+        )
+        if not stage1_completeness["pass_permitted"]:
+            raise PhysicalRefitHold(
+                "selected_stage1_opportunity_incomplete_physical_family_coverage",
+                {
+                    "original_family": original_ensemble.summary(),
+                    "corridor_evidence": corridor_plan.evidence,
+                    "stage1_coverage": stage1_coverage_record,
+                    "stage1_completeness": stage1_completeness,
+                    "stage1_selected_date": stage1_selection["selected_date"],
+                    "stage1_selected_links": len(stage1_selection["links"]),
+                    "stage1_control_decision_mode": mode.mode.value,
+                },
+            )
     qualifying = [
         fixture for fixture in stage1 if fixture.date in stage1_selection["qualifying_dates"]
     ]
@@ -2920,22 +3611,11 @@ def _run_full_sequential_feasibility(
         for fixture in stage1:
             canonical = stage1_predictions[fixture.date]
             mapping = trial.mappings[fixture.date]
-            permuted = tuple(
-                SlotPrediction(
-                    canonical[index].slot_id,
-                    canonical[index].utc_minutes,
-                    canonical[source].x_arcsec,
-                    canonical[source].y_arcsec,
-                    canonical[source].sigma_arcsec,
-                    canonical[source].trail_x_arcsec,
-                    canonical[source].trail_y_arcsec,
-                    canonical[index].search_support,
-                )
-                for index, source in enumerate(mapping)
-            )
-            replay_raw = run_night_search(
+            permuted = _transform_predictions(canonical, mapping=mapping)
+            replay_raw, _replay_provenance = _run_date_search(
                 fixture.night,
-                permuted,
+                stage1_plans[fixture.date],
+                mapping=mapping,
                 reused_differences=stage1_differences[fixture.date],
             )
             # The same mapping gates each link member against the mode prediction taken from
@@ -2991,14 +3671,19 @@ def _run_full_sequential_feasibility(
     chosen_search = stage1_searches[selected_date]
     selected_prediction = stage1_predictions[selected_date]
     chosen_times = stage1_abs_times[selected_date]
-    mt, me, mn, ms, measured_frames = _measure_peaks(
-        chosen_search,
-        selected_prediction,
-        selected_stage1.night,
-        times_absolute=chosen_times,
-        origin_ra_dec=origin,
-        return_frames=True,
-    )
+    if "member_peak_xy" in selected_links[0]:
+        mt, me, mn, ms, measured_frames = _measure_link_members(
+            selected_links[0], selected_stage1.night, chosen_times, origin
+        )
+    else:
+        mt, me, mn, ms, measured_frames = _measure_peaks(
+            chosen_search,
+            selected_prediction,
+            selected_stage1.night,
+            times_absolute=chosen_times,
+            origin_ra_dec=origin,
+            return_frames=True,
+        )
     selected_member_frames = tuple(selected_links[0]["member_frames"])
     # Measurements are returned only for shutters with a close peak; map members by shutter.
     frame_to_row = {int(frame): row for row, frame in enumerate(measured_frames)}
@@ -3064,6 +3749,10 @@ def _run_full_sequential_feasibility(
     stage2_date = stage2_selected.date().isoformat()
     stage2_day = (stage2_selected - origin_time).total_seconds() / 86400.0
     stage2_abs_times = tuple(stage2_day * 1440.0 + value - 37.5 for value in local)
+    if _STAGE_PROBE is not None and _STAGE_PROBE(
+        "stage2_before_seal", {"link_ensemble": link_ensemble, "origin": origin}
+    ):
+        return {"stage_probe_stopped": "stage2_before_seal"}
     physical_prediction = seal_stage2_prediction(
         link_ensemble,
         tuple(physical_epoch(origin_time, value) for value in stage2_abs_times),
@@ -3071,33 +3760,101 @@ def _run_full_sequential_feasibility(
         tangent_chart,
         reference_epoch_tai=original_ensemble.attributable.t0_tai,
     )
+    stage2_epochs = tuple(physical_epoch(origin_time, value) for value in stage2_abs_times)
+    before_stage2_prediction = None
+    if scene.corridor_context is not None:
+        before_stage2_prediction = propagate_initial_modes(
+            original_ensemble.fine.retained,
+            original_ensemble.attributable,
+            stage2_epochs,
+            assets,
+            tangent_chart,
+        )
     original_family_at_stage2 = original_family_slot_union(
         original_ensemble,
-        tuple(physical_epoch(origin_time, value) for value in stage2_abs_times),
+        stage2_epochs,
         assets,
         tangent_chart,
+        prediction=before_stage2_prediction,
     )
-    if (
-        scene.corridor_context is not None
-        and not physical_prediction.union["within_two_degree_corridor"]
-    ):
-        raise MultiCorridorSearchNotWired(
-            "Stage-II prediction requires the multi-corridor partition, which the fixture does "
-            "not yet search"
-        )
+    stage2_corridor_plan: CorridorStagePlan | None = None
+    stage2_leaf_discs: tuple[tuple[tuple[float, float, float], ...], ...] = ()
+    stage2_narrowing: dict[str, Any] | None = None
     if not physical_prediction.union["within_two_degree_corridor"]:
-        raise PhysicalRefitHold(
-            "stage2_prediction_envelope_exceeds_two_degree_corridor",
-            refit_evidence | {"stage2_union": physical_prediction.union},
+        if scene.corridor_context is None:
+            raise PhysicalRefitHold(
+                "stage2_prediction_envelope_exceeds_two_degree_corridor",
+                refit_evidence | {"stage2_union": physical_prediction.union},
+            )
+        # The complete Stage-II prediction does not certify as one corridor: apply the approved
+        # deterministic split to the complete sealed retained family, seal its request plan, and
+        # require every leaf (the positive fixture needs the complete Stage-II family).
+        stage2_geometry = family_geometry_from_link_prediction(
+            link_ensemble,
+            physical_prediction,
+            int(original_ensemble.fine.resolution),
+            f"stage2:{stage2_date}",
         )
-    stage2_predictions_origin = tuple(
-        (slot["center_arcsec"][0], slot["center_arcsec"][1])
-        for slot in physical_prediction.union["slots"]
+        if _STAGE_PROBE is not None and _STAGE_PROBE(
+            "stage2_corridor_geometry",
+            {
+                "geometry": stage2_geometry,
+                "chart": SkyOffsetChart(origin),
+                "identity": scene.corridor_context.identity,
+            },
+        ):
+            return {"stage_probe_stopped": "stage2_corridor_geometry"}
+        stage2_set = apply_area_limits(
+            build_corridor_set(
+                stage2_geometry,
+                SkyOffsetChart(origin),
+                identity=scene.corridor_context.identity,
+                amended_reviewer_approval_sha256=scene.corridor_context.amended_reviewer_approval_sha256,
+            )
+        )
+        stage2_corridor_plan = _seal_stage_corridors(
+            "stage2", {stage2_date: stage2_set}, link_ensemble.summary()
+        )
+        if not stage2_corridor_plan.complete(stage2_date):
+            raise PhysicalRefitHold(
+                "stage2_incomplete_physical_family_coverage",
+                refit_evidence
+                | {
+                    "stage2_corridor_evidence": stage2_corridor_plan.evidence,
+                    "coverage_reasons": _stage_coverage_reasons(
+                        stage2_corridor_plan.sets, stage2_corridor_plan.plan
+                    ),
+                },
+            )
+        stage2_leaf_discs = tuple(leaf_slot_discs(leaf) for leaf in stage2_set.leaves)
+    stage2_predictions_origin, stage2_sigma = _stage2_slot_geometry(
+        physical_prediction.union, stage2_leaf_discs
     )
-    stage2_sigma = [
-        max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
-    ]
     stage2_center = tuple(np.mean(np.asarray(stage2_predictions_origin), axis=0).tolist())
+    if stage2_corridor_plan is not None and before_stage2_prediction is not None:
+        if _STAGE_PROBE is not None and _STAGE_PROBE("stage2_narrowing_before_set", {}):
+            return {"stage_probe_stopped": "stage2_narrowing_before_set"}
+        before_set = apply_area_limits(
+            build_corridor_set(
+                family_geometry_from_prediction(
+                    original_ensemble, before_stage2_prediction, f"stage2-before:{stage2_date}"
+                ),
+                SkyOffsetChart(origin),
+                identity=scene.corridor_context.identity,
+                amended_reviewer_approval_sha256=scene.corridor_context.amended_reviewer_approval_sha256,
+            )
+        )
+        stage2_narrowing = compare_complete_unions(
+            [before_set], [stage2_corridor_plan.sets[stage2_date]]
+        ) | {
+            "before_union_area_deg2": complete_union_area_deg2(before_set),
+            "after_union_area_deg2": complete_union_area_deg2(
+                stage2_corridor_plan.sets[stage2_date]
+            ),
+            "governed_domain": f"stage2:{stage2_date}",
+            "before_set_status": before_set.status,
+            "comparison": "complete certified metadata unions; no leaf is omitted",
+        }
     # The Stage-II product queue seals before pixels exist; qualified support is derived from the
     # processed pixels after generation. The sealed commitment carries the derivation rule.
     stage2_support_rule = "full_product_qualified_pixel_support_v1"
@@ -3125,6 +3882,19 @@ def _run_full_sequential_feasibility(
                 "stage2_sigma_arcsec": stage2_sigma,
                 "stage2_support_rule": stage2_support_rule,
                 "stage2_center": list(stage2_center),
+                **(
+                    {
+                        "stage2_corridor_set_digest": stage2_corridor_plan.evidence[
+                            "corridor_set_digest"
+                        ],
+                        "stage2_request_plan_sha256": stage2_corridor_plan.plan.digest(),
+                        "stage2_leaf_discs": [
+                            [list(disc) for disc in leaf] for leaf in stage2_leaf_discs
+                        ],
+                    }
+                    if stage2_corridor_plan is not None
+                    else {}
+                ),
             }
         )
 
@@ -3132,16 +3902,41 @@ def _run_full_sequential_feasibility(
     full_mode_digest_at_seal = link_ensemble.mode_digest
     # Only after this seal are held-back products, reference rows and pixels built.
     stage2_positions = tuple(trajectory(value) for value in stage2_abs_times)
-    stage2_generated = make_night(
-        date=stage2_date,
-        day_offset=stage2_day,
-        origin_time=origin_time,
-        origin_ra_dec=origin,
-        nominal_center_arcsec=stage2_center,
-        latent_positions_arcsec=stage2_positions,
-        search_seed_positions_arcsec=stage2_predictions_origin,
-        plant_mover=False,
+    stage2_corridors = (
+        {
+            f"{stage2_date}-s{i}": tuple(
+                _leaf_square_rect((leaf[i],), stage2_center) for leaf in stage2_leaf_discs
+            )
+            for i in range(len(local))
+        }
+        if stage2_leaf_discs
+        else None
     )
+    try:
+        stage2_generated = make_night(
+            date=stage2_date,
+            day_offset=stage2_day,
+            origin_time=origin_time,
+            origin_ra_dec=origin,
+            nominal_center_arcsec=stage2_center,
+            latent_positions_arcsec=stage2_positions,
+            search_seed_positions_arcsec=stage2_predictions_origin,
+            plant_mover=False,
+            corridor_by_shutter=stage2_corridors,
+        )
+    except NoCommonSupport as error:
+        if stage2_corridors is None:
+            raise
+        raise PhysicalRefitHold(
+            "stage2_no_common_support_for_corridor_set",
+            refit_evidence
+            | {
+                "stage2_corridor_evidence": stage2_corridor_plan.evidence
+                if stage2_corridor_plan
+                else None,
+                "detail": str(error),
+            },
+        ) from error
     stage2_pixel_ledger = _pixel_ledger(stage2_generated.search_fixture)
 
     def _ledger_for(fixture: NightFixture) -> dict[str, Any]:
@@ -3178,14 +3973,39 @@ def _run_full_sequential_feasibility(
         )
         for index in range(6)
     )
+    if stage2_leaf_discs:
+        stage2_leaf_predictions = tuple(
+            (
+                leaf.leaf_id,
+                _leaf_slot_predictions(stage2_date, local, discs, stage2_center, stage2_supports),
+            )
+            for leaf, discs in zip(
+                stage2_corridor_plan.sets[stage2_date].leaves, stage2_leaf_discs, strict=True
+            )
+        )
+        stage2_plan = _DateSearchPlan(
+            stage2_date,
+            True,
+            stage2_leaf_predictions,
+            stage2_predictions,
+            tuple(_leaf_square_rect(discs, stage2_center) for discs in stage2_leaf_discs),
+        )
+    else:
+        stage2_plan = _DateSearchPlan(
+            stage2_date,
+            False,
+            (("legacy-union", stage2_predictions),),
+            stage2_predictions,
+            (Rect(-1.0, 1.0, -1.0, 1.0),),
+        )
     stage2_search_night = replace(stage2_fixture.night, predictions=stage2_predictions)
-    stage2_search = run_night_search(stage2_search_night, stage2_predictions)
+    stage2_search, stage2_search_provenance = _run_date_search(stage2_search_night, stage2_plan)
     perturbed_stage2_fixture = _materialize_full_mover_after_seal(stage2_perturbed_truth)
     perturbed_stage2_search_night = replace(
         perturbed_stage2_fixture.night,
         predictions=stage2_predictions,
     )
-    perturbed_stage2_search = run_night_search(perturbed_stage2_search_night, stage2_predictions)
+    perturbed_stage2_search, _ = _run_date_search(perturbed_stage2_search_night, stage2_plan)
     perturbed_stage2_fixture = perturbed_stage2_search_night = None
     stage2_generated = replace(
         stage2_generated,
@@ -3212,14 +4032,13 @@ def _run_full_sequential_feasibility(
         )
         == physical_prediction.digest,
         "sealed_commitment_unchanged": compute_sealed_digest() == sealed_prediction_digest,
-        "stage2_positions_unchanged": tuple(
-            (slot["center_arcsec"][0], slot["center_arcsec"][1])
-            for slot in physical_prediction.union["slots"]
-        )
+        "stage2_positions_unchanged": _stage2_slot_geometry(
+            physical_prediction.union, stage2_leaf_discs
+        )[0]
         == stage2_predictions_origin,
-        "stage2_envelopes_unchanged": [
-            max(0.65, slot["radius_arcsec"] / 3.0) for slot in physical_prediction.union["slots"]
-        ]
+        "stage2_envelopes_unchanged": _stage2_slot_geometry(
+            physical_prediction.union, stage2_leaf_discs
+        )[1]
         == stage2_sigma,
         "product_queue_unchanged": stage2_generated.search_fixture.selected_product_ids
         == stage2_perturbed_truth.search_fixture.selected_product_ids,
@@ -3231,9 +4050,14 @@ def _run_full_sequential_feasibility(
         and len(stage2_search.links) == 1
         and len(perturbed_stage2_search.links) == 0
     )
-    stage2_controls, stage2_valid_controls, stage2_censored = _stage2_translated_nulls(
-        stage2_search_night
-    )
+    if stage2_plan.whole_set:
+        stage2_controls, stage2_valid_controls, stage2_censored = _stage2_translated_nulls_set(
+            stage2_search_night, stage2_plan
+        )
+    else:
+        stage2_controls, stage2_valid_controls, stage2_censored = _stage2_translated_nulls(
+            stage2_search_night
+        )
     stage2_search_night = _release_night(stage2_search_night)
     stage2_fixture = _release_pixels(stage2_fixture, native=False, registered=True)
 
@@ -3246,13 +4070,30 @@ def _run_full_sequential_feasibility(
         min(rect.y_min_deg for rect in stage1_corridors),
         max(rect.y_max_deg for rect in stage1_corridors),
     )
-    translated_mode = select_stage1_null_mode(
-        target_corridor=stage1_narrow,
-        support_by_exposure=support_by_exposure,
-        slots_by_date=slots_by_date,
-        queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
-        psf_fwhm_arcsec=2.5,
-    )
+    if any_whole_set:
+        translated_mode = select_whole_set_null_mode(
+            target_leaf_rects=tuple(
+                _prediction_corridor(predictions)
+                for plan in stage1_plans.values()
+                for _, predictions in plan.leaves
+            ),
+            support_by_exposure=support_by_exposure,
+            leaf_slots_by_date={
+                date: [predictions for _, predictions in plan.leaves]
+                for date, plan in stage1_plans.items()
+            },
+            leaf_bundles_by_date=stage1_leaf_bundles,
+            queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+            psf_fwhm_arcsec=2.5,
+        )
+    else:
+        translated_mode = select_stage1_null_mode(
+            target_corridor=stage1_narrow,
+            support_by_exposure=support_by_exposure,
+            slots_by_date=slots_by_date,
+            queue_digest=canonical_sha256([fixture.selected_product_ids for fixture in stage1]),
+            psf_fwhm_arcsec=2.5,
+        )
     translated_trials = _evaluate_translated_controls(
         {fixture.date: fixture.night for fixture in stage1},
         stage1_predictions,
@@ -3260,14 +4101,17 @@ def _run_full_sequential_feasibility(
         translated_mode.translated_offsets_arcsec,
         selected_midpoints_utc=stage1_midpoints,
         original_midpoint_utc=origin_time + timedelta(minutes=45.0),
+        plans_by_date=stage1_plans if any_whole_set else None,
     )
     control_mask_hole = None
     if translated_mode.translated_offsets_arcsec:
         hole_dx, hole_dy = translated_mode.translated_offsets_arcsec[0]
+        hole_plan = stage1_plans[selected_date]
+        hole_source = (hole_plan.leaves[0][1] if hole_plan.whole_set else hole_plan.enclosing)[0]
         first_control_slot = replace(
-            stage1_predictions[selected_date][0],
-            x_arcsec=stage1_predictions[selected_date][0].x_arcsec + hole_dx,
-            y_arcsec=stage1_predictions[selected_date][0].y_arcsec + hole_dy,
+            hole_source,
+            x_arcsec=hole_source.x_arcsec + hole_dx,
+            y_arcsec=hole_source.y_arcsec + hole_dy,
         )
         hole_x, hole_y = _prediction_pixel(
             selected_stage1.night.wcs,
@@ -3277,15 +4121,9 @@ def _run_full_sequential_feasibility(
         control_masks = np.array(selected_stage1.night.masks, copy=True)
         control_masks[0, round(hole_y), round(hole_x)] = True
         control_hole_night = replace(selected_stage1.night, masks=control_masks)
-        control_hole_predictions = tuple(
-            replace(
-                slot,
-                x_arcsec=slot.x_arcsec + hole_dx,
-                y_arcsec=slot.y_arcsec + hole_dy,
-            )
-            for slot in stage1_predictions[selected_date]
+        control_mask_hole, _ = _run_date_search(
+            control_hole_night, hole_plan, shift=(hole_dx, hole_dy)
         )
-        control_mask_hole = run_night_search(control_hole_night, control_hole_predictions)
 
     stage1_differences = None
     stage1 = [_release_pixels(fixture, native=False, registered=True) for fixture in stage1]
@@ -3305,10 +4143,7 @@ def _run_full_sequential_feasibility(
         static_contaminant=True,
     )
     heldback_decoy_fixture = heldback_decoy_generated.search_fixture
-    heldback_decoy_search = run_night_search(
-        heldback_decoy_fixture.night,
-        stage2_predictions,
-    )
+    heldback_decoy_search, _ = _run_date_search(heldback_decoy_fixture.night, stage2_plan)
 
     # Exercise fail-closed maxima overflow through the actual pixel search.
     clutter_images = np.array(heldback_decoy_fixture.night.images, copy=True)
@@ -3323,7 +4158,7 @@ def _run_full_sequential_feasibility(
                 sigma=1.1,
             )
     clutter_night = replace(heldback_decoy_fixture.night, images=clutter_images)
-    clutter_search = run_night_search(clutter_night, stage2_predictions)
+    clutter_search, _ = _run_date_search(clutter_night, stage2_plan)
     clutter_night = clutter_images = None
     heldback_decoy_fixture = _release_pixels(heldback_decoy_fixture, registered=True)
     heldback_decoy_generated = None
@@ -3500,12 +4335,45 @@ def _run_full_sequential_feasibility(
     stage1_results_digest = canonical_sha256(
         {date: len(result.links) for date, result in stage1_searches.items()}
     )
+    stage1_corridor_commitment = (
+        None
+        if corridor_plan is None
+        else canonical_sha256(
+            {
+                "corridor_set_digest": corridor_plan.evidence["corridor_set_digest"],
+                "request_plan_sha256": corridor_plan.plan.digest(),
+                "unavailable_dates": stage1_unavailable,
+            }
+        )
+    )
+    stage2_completeness: dict[str, Any] | None = None
+    if stage2_corridor_plan is not None:
+        stage2_searched_leaves = [
+            leaf_id
+            for leaf_id, _ in stage2_plan.leaves
+            if stage2_search.complete
+            and not (
+                stage2_search_provenance["per_leaf_censored_exposures"][leaf_id]
+                if stage2_search_provenance is not None
+                else stage2_search.censored_exposures
+            )
+        ]
+        stage2_completeness = positive_fixture_completeness(
+            [stage2_corridor_plan.sets[stage2_date]],
+            stage2_corridor_plan.plan,
+            stage2_searched_leaves,
+        )
+    stage2_representation_certified = bool(
+        physical_prediction.union["within_two_degree_corridor"]
+        or (stage2_completeness is not None and stage2_completeness["pass_permitted"])
+    )
     full_ledger = _make_complete_stage_ledger(
         stage1_queue=stage1_queue_digest,
         stage1_mode=stage1_mode_digest,
         stage1_results=stage1_results_digest,
         stage2_prediction=sealed_prediction_digest,
         stage2_queue=stage2_queue_digest,
+        stage1_corridor_commitment=stage1_corridor_commitment,
     )
     full_ledger_verification = verify_stage_ledger(full_ledger)
 
@@ -3518,15 +4386,22 @@ def _run_full_sequential_feasibility(
         and len(selected_links) == 1
     ):
         stage2_member_frames = tuple(stage2_search.links[0]["member_frames"])
-        stage2_member_times, stage2_member_east, stage2_member_north, stage2_member_sigma = (
-            _measure_peaks(
-                stage2_search,
-                stage2_predictions,
-                stage2_search_night,
-                times_absolute=stage2_abs_times,
-                origin_ra_dec=origin,
+        if "member_peak_xy" in stage2_search.links[0]:
+            stage2_member_times, stage2_member_east, stage2_member_north, stage2_member_sigma = (
+                _dense_member_measurements(
+                    stage2_search.links[0], stage2_search_night, stage2_abs_times, origin
+                )
             )
-        )
+        else:
+            stage2_member_times, stage2_member_east, stage2_member_north, stage2_member_sigma = (
+                _measure_peaks(
+                    stage2_search,
+                    stage2_predictions,
+                    stage2_search_night,
+                    times_absolute=stage2_abs_times,
+                    origin_ra_dec=origin,
+                )
+            )
         # _measure_peaks returns measurements in shutter order, omitting only
         # missing peaks. The selected Stage-II link frames must all be present.
         if all(frame < len(stage2_member_times) for frame in stage2_member_frames):
@@ -3583,7 +4458,7 @@ def _run_full_sequential_feasibility(
         original_ensemble.fine.retained
         and link_ensemble.modes
         and link_ensemble.unresolved_seeds == 0
-        and physical_prediction.union["within_two_degree_corridor"]
+        and stage2_representation_certified
         and post_seal_firewall["passed"]
         and bool(stage2_common_mode_ids)
         and stage2_physical_link_separated
@@ -3629,9 +4504,41 @@ def _run_full_sequential_feasibility(
         and premature_denied
         and full_ledger_verification["record_sha256"] == full_ledger["record_sha256"]
         and approved_physical_refit_complete
+        and (stage1_completeness is None or stage1_completeness["pass_permitted"])
+        and stage2_representation_certified
     )
     positivity = bool(positive_path)
+    multi_corridor_record = (
+        None
+        if corridor_plan is None
+        else _multi_corridor_evidence(
+            corridor_plan=corridor_plan,
+            stage1_plans=stage1_plans,
+            stage1_fixtures=stage1,
+            stage1_nominals=stage1_nominals,
+            stage1_coverage=stage1_coverage_record,
+            stage1_completeness=stage1_completeness,
+            stage1_selection=stage1_selection,
+            stage1_control_decision=stage1_control_decision,
+            stage1_translated_mode=translated_mode,
+            stage1_search_provenance=stage1_search_provenance,
+            stage2_plan=stage2_corridor_plan,
+            stage2_search_plan=stage2_plan,
+            stage2_search_provenance=stage2_search_provenance,
+            stage2_completeness=stage2_completeness,
+            stage2_narrowing=stage2_narrowing,
+            stage2_stage=stage2_fixture,
+            stage2_nominal=stage2_center,
+            origin=origin,
+            commitments={
+                "stage1_corridor_commitment_sha256": stage1_corridor_commitment,
+                "sealed_stage2_prediction_sha256": sealed_prediction_digest,
+                "full_stage_ledger_sha256": full_ledger_verification["record_sha256"],
+            },
+        )
+    )
     return {
+        **({"multi_corridor": multi_corridor_record} if multi_corridor_record is not None else {}),
         "schema_name": "phase06_package0_full_sequential_feasibility",
         "schema_version": 2,
         "status": "PASS" if positivity else "HOLD",

@@ -83,10 +83,15 @@ def test_amended_freeze_contains_no_sealed_case_leaf_results(package):
     ):
         assert forbidden not in text
     status = package["fixture_wiring"]["integration_status"]
-    assert (
-        "MultiCorridorSearchNotWired"
-        in status["behaviour_when_a_complete_multi_leaf_stage1_set_exists"]
-    )
+    assert status["multi_corridor_search_not_wired_exception_exists"] is False
+    for key in (
+        "stage1_whole_set_target_search", "joint_product_selection", "whole_set_controls",
+        "global_accounting", "stage2_partition_search_narrowing", "required_leaf_completeness_gate",
+    ):  # fmt: skip
+        assert status[key].startswith("wired")
+    assert "MultiCorridorSearchNotWired" not in text
+    assert not hasattr(__import__("indoria.phase06.mosaic_fixture", fromlist=["x"]),
+                       "MultiCorridorSearchNotWired")  # fmt: skip
 
 
 def test_amended_freeze_is_deterministic_and_resource_limits_are_unchanged(package):

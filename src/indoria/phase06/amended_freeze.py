@@ -24,7 +24,7 @@ from indoria.phase06 import (
 )
 from indoria.phase06.contracts import canonical_sha256
 
-PACKAGE_SCHEMA = "phase06-package0-amended-multi-corridor-freeze-package-v1"
+PACKAGE_SCHEMA = "phase06-package0-amended-multi-corridor-freeze-package-v2-integrated"
 
 
 def _sha256_file(path: Path) -> str:
@@ -48,6 +48,8 @@ def build_amended_freeze_package(
     assets_manifest_sha256: str,
     uv_lock_sha256: str,
     engineering_evidence: dict[str, Any],
+    partial_checkpoint: dict[str, Any] | None = None,
+    integration_test_file_sha256: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     cs = corridor_set
     package: dict[str, Any] = {
@@ -231,27 +233,74 @@ def build_amended_freeze_package(
             ),
             "physical_ensemble_module_sha256": _sha256_file(Path(physical_ensemble.__file__)),
             "envelope_module_sha256": _sha256_file(Path(envelope.__file__)),
+            "wiring_source_sha256": {
+                name: _source_sha256(getattr(mosaic_fixture, name))
+                for name in (
+                    "_seal_stage_corridors",
+                    "_DateSearchPlan",
+                    "_transform_predictions",
+                    "_run_date_search",
+                    "_leaf_square_rect",
+                    "_leaf_slot_predictions",
+                    "_enclosing_slot_predictions",
+                    "_leaf_bundle",
+                    "_measure_link_members",
+                    "_stage1_coverage_record",
+                    "_stage2_slot_geometry",
+                    "_stage2_translated_nulls_set",
+                    "_dense_member_measurements",
+                    "_product_ownership",
+                    "_multi_corridor_evidence",
+                    "_make_full_night_products",
+                    "_apply_common_mode_screen",
+                    "_evaluate_translated_controls",
+                    "_make_complete_stage_ledger",
+                )
+            }
+            | {
+                "family_geometry_from_link_prediction": _source_sha256(
+                    cs.family_geometry_from_link_prediction
+                )
+            },
             "integration_status": {
-                "wired_into_sequential_core": [
-                    (
-                        "Stage-I corridor set, area limits, complete request plan and "
-                        "positive-fixture completeness decision before any Stage-I product exists"
-                    ),
-                    "typed coverage HOLD when no Stage-I opportunity can be complete",
-                    "arming guard before any pixel",
+                "stage1_whole_set_target_search": "wired: every certified leaf of a block is "
+                "searched as one logical operation (run_corridor_set_search) in the sequential core",
+                "joint_product_selection": "wired: per-shutter tuple of leaf rectangles, "
+                "deduplicated intersection area, applied once per date; single-corridor blocks "
+                "keep the unchanged fixed box",
+                "whole_set_controls": "wired: translated (one shift of every leaf, every shifted "
+                "leaf supported) and time-permutation (whole shutter bundles, every leaf "
+                "supported, universal effectiveness) through the same search entry as the target",
+                "global_accounting": "wired: peaks reconciled before the 64 cap; one hypothesis "
+                "ledger per whole execution; links deduplicated by members; one common mode; K=2 "
+                "global; first-qualifying-night selection over searched blocks",
+                "stage2_partition_search_narrowing": "wired: legacy single-corridor route kept when "
+                "certified; otherwise deterministic corridor set, sealed 4-IBE plan, joint "
+                "selection, whole-set held-back search and translated controls, complete-union "
+                "narrowing recorded (evidence; the legacy fixture has no narrowing gate)",
+                "required_leaf_completeness_gate": "wired at the selected Stage-I opportunity "
+                "(after frozen first-qualifying-night selection) and at Stage II; failure is a typed "
+                "HOLD and PASS is impossible",
+                "unavailable_blocks": "searched over certified leaves only; area-overflow blocks "
+                "reserve nothing and are not searched; over-budget plan or nothing searchable is "
+                "a typed coverage HOLD",
+                "typed_dispositions_replacing_the_infrastructure_stop": [
+                    "stage1_corridor_set_coverage_incomplete",
+                    "stage1_no_common_support_for_corridor_set",
+                    "stage1_no_qualifying_opportunity_under_corridor_set_coverage",
+                    "selected_stage1_opportunity_incomplete_physical_family_coverage",
+                    "stage2_corridor_set_coverage_incomplete",
+                    "stage2_incomplete_physical_family_coverage",
+                    "stage2_no_common_support_for_corridor_set",
                 ],
-                "implemented_and_engineering_tested_but_not_wired_into_the_fixture": [
-                    "whole-set Stage-I target search over leaf predictions",
-                    "whole-set translated and time-permutation controls",
-                    "multi-leaf joint product selection consumer",
-                    "Stage-II partition and complete-union narrowing in the fixture",
-                ],
-                "behaviour_when_a_complete_multi_leaf_stage1_set_exists": (
-                    "MultiCorridorSearchNotWired infrastructure stop: no PASS or HOLD is produced"
-                ),
-                "behaviour_when_stage2_requires_partition": "MultiCorridorSearchNotWired",
+                "multi_corridor_search_not_wired_exception_exists": False,
+                "ledger_commitment": "stage1_metadata_sealed input commits the corridor-set digest "
+                "and request-plan digest; the sealed Stage-II prediction digest commits the "
+                "Stage-II corridor-set digest, request-plan digest and leaf discs, before pixels",
             },
         },
+        "superseded_partial_checkpoint": partial_checkpoint,
+        "integration_test_file_sha256": integration_test_file_sha256,
         "resource_limits": acceptance_freeze.RESOURCE_LIMITS,
         "engineering_evidence": engineering_evidence,
         "evidence_schema": "phase06-package0-amended-evidence-v1: corridor-set record per block "

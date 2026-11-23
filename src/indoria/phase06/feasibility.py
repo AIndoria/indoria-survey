@@ -361,8 +361,14 @@ def run_night_search(
     exposure_indices: tuple[int, ...] | None = None,
     available_exposure_indices: tuple[int, ...] | None = None,
     reused_differences: tuple[np.ndarray, np.ndarray] | None = None,
+    record_member_peaks: bool = False,
 ) -> SearchResult:
-    """Run leave-one-out subtraction, fixed-template peaks, and bounded linkage."""
+    """Run leave-one-out subtraction, fixed-template peaks, and bounded linkage.
+
+    ``record_member_peaks`` (default off, so existing link records are byte-identical) adds the
+    chosen peak position and SNR of every member to each link; the multi-corridor search uses it
+    to measure and to deduplicate links by their actual members.
+    """
 
     if len(predictions) != len(night.times_minutes):
         raise ValueError("synthetic predictions do not map one-to-one to sealed shutters")
@@ -455,6 +461,14 @@ def run_night_search(
                     "minimum_span_minutes": max(night.times_minutes[frame] for frame, _ in chosen)
                     - min(night.times_minutes[frame] for frame, _ in chosen),
                     "minimum_snr": min(peak.snr for _, peak in chosen),
+                    **(
+                        {
+                            "member_peak_xy": [(float(p.x), float(p.y)) for _, p in chosen],
+                            "member_peak_snr": [float(p.snr) for _, p in chosen],
+                        }
+                        if record_member_peaks
+                        else {}
+                    ),
                 }
             )
 
