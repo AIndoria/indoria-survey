@@ -174,6 +174,33 @@ class LonLatOffsetChart:
         )
 
 
+class SkyOffsetChart:
+    """Production chart: spherical (east, north) offsets from the scene origin (astropy frame).
+
+    Sky positions of chart points are recovered exactly with ``spherical_offsets_by``. The chart
+    metric never exceeds the sky metric by the factor cos(latitude offset) <= 1 in the east
+    direction, so chart disk radii and chart areas remain outward bounds on the sky.
+    """
+
+    def __init__(self, origin_ra_dec_deg: tuple[float, float]) -> None:
+        self.origin_ra_dec_deg = (float(origin_ra_dec_deg[0]), float(origin_ra_dec_deg[1]))
+
+    def to_sky(self, east_arcsec: np.ndarray, north_arcsec: np.ndarray):
+        import astropy.units as u
+        from astropy.coordinates import SkyCoord
+
+        center = SkyCoord(
+            ra=self.origin_ra_dec_deg[0] * u.deg,
+            dec=self.origin_ra_dec_deg[1] * u.deg,
+            frame="icrs",
+        )
+        point = center.spherical_offsets_by(
+            np.atleast_1d(np.asarray(east_arcsec, dtype=np.float64)) * u.arcsec,
+            np.atleast_1d(np.asarray(north_arcsec, dtype=np.float64)) * u.arcsec,
+        )
+        return np.radians(point.ra.deg), np.radians(point.dec.deg)
+
+
 @dataclass(frozen=True, eq=False)
 class FamilyGeometry:
     """Retained family of one governed block with its per-mode evaluated predictions."""

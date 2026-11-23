@@ -37,6 +37,17 @@ from indoria.phase06.acceptance_truth import (
 )
 from indoria.phase06.chronology import EVENT_ORDER, Phase06StageLedger, verify_stage_ledger
 from indoria.phase06.contracts import StageOrderError, canonical_sha256
+from indoria.phase06.corridor_set import (
+    BlockRequestInput,
+    FamilyIdentity,
+    SkyOffsetChart,
+    apply_area_limits,
+    build_corridor_set,
+    corridor_set_digest,
+    family_geometry_from_prediction,
+    guard_corridor_computation,
+    plan_stage_requests,
+)
 from indoria.phase06.ephemeris import DynamicsAssets
 from indoria.phase06.feasibility import (
     SearchResult,
@@ -2396,6 +2407,21 @@ def run_full_sequential_feasibility(assets: DynamicsAssets | None = None) -> dic
 
 
 @dataclass(frozen=True)
+class CorridorContext:
+    """Amended multi-corridor mode: the identity and the new reviewer approval (never defaulted)."""
+
+    identity: FamilyIdentity
+    amended_reviewer_approval_sha256: str | None
+
+
+class MultiCorridorSearchNotWired(RuntimeError):
+    """A complete multi-leaf corridor set reached a stage the fixture does not yet search.
+
+    This is an infrastructure/implementation stop, never a PASS or HOLD disposition.
+    """
+
+
+@dataclass(frozen=True)
 class _SequentialScene:
     """Explicit generator inputs of the sequential fixture (no hidden truth default).
 
@@ -2412,6 +2438,7 @@ class _SequentialScene:
     ]
     stream_salts: tuple[int, int] | None
     truth_evidence: dict[str, Any]
+    corridor_context: CorridorContext | None = None
 
 
 def _historical_diagnostic_scene(assets: DynamicsAssets) -> _SequentialScene:
@@ -2438,6 +2465,79 @@ def _historical_diagnostic_scene(assets: DynamicsAssets) -> _SequentialScene:
         None,
         dict(MOVER_SPECIFICATION),
     )
+
+
+def _evaluate_stage1_corridor_sets(
+    context: CorridorContext,
+    original_ensemble: Any,
+    origin: tuple[float, float],
+    families: tuple[tuple[str, tuple[Any, ...]], ...],
+    original_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Amended Stage-I corridor evaluation (before any Stage-I product exists).
+
+    Builds the certified corridor set of every Stage-I block, applies the global area limits,
+    seals the complete Stage-I request plan and applies the positive-fixture completeness rule.
+    Returns the evidence when the fixture can continue unchanged (every block is a complete
+    single-leaf set). Raises ``PhysicalRefitHold`` (typed coverage reason) when no Stage-I
+    opportunity can be complete, and ``MultiCorridorSearchNotWired`` when a complete multi-leaf
+    opportunity exists but the Stage-I search over a corridor set is not yet wired.
+    """
+    chart = SkyOffsetChart(origin)
+    sets = {}
+    for date, family in families:
+        _, _, _, mode_prediction, _ = family
+        geometry = family_geometry_from_prediction(
+            original_ensemble, mode_prediction, f"stage1:{date}"
+        )
+        corridor_set = build_corridor_set(
+            geometry,
+            chart,
+            identity=context.identity,
+            amended_reviewer_approval_sha256=context.amended_reviewer_approval_sha256,
+        )
+        sets[date] = apply_area_limits(corridor_set)
+    plan = plan_stage_requests(
+        "stage1", [BlockRequestInput(corridor_set, date) for date, corridor_set in sets.items()]
+    )
+    complete_dates = sorted(
+        date
+        for date, corridor_set in sets.items()
+        if corridor_set.all_leaves_certified() and corridor_set.status == "complete"
+    )
+    evidence = {
+        "corridor_sets": {date: corridor_set.as_record() for date, corridor_set in sets.items()},
+        "corridor_set_digest": corridor_set_digest(list(sets.values())),
+        "stage1_request_plan_sha256": plan.digest(),
+        "stage1_request_plan_status": plan.status,
+        "stage1_request_plan_reasons": list(plan.reasons),
+        "stage1_requests": len(plan.requests),
+        "complete_dates": complete_dates,
+    }
+    if not complete_dates or plan.status != "sealed":
+        reasons = sorted(
+            {
+                reason
+                for corridor_set in sets.values()
+                for reason in (*corridor_set.reasons, *corridor_set.set_reasons)
+            }
+            | set(plan.reasons)
+            | ({"no_complete_stage1_corridor_set"} if not complete_dates else set())
+        )
+        raise PhysicalRefitHold(
+            "stage1_corridor_set_coverage_incomplete",
+            {
+                "original_family": original_summary,
+                "corridor_evidence": evidence,
+                "coverage_reasons": reasons,
+            },
+        )
+    if len(complete_dates) != len(sets) or any(len(sets[d].leaves) != 1 for d in sets):
+        raise MultiCorridorSearchNotWired(
+            "a complete multi-leaf or partially unavailable Stage-I corridor set exists; "
+            "Stage-I search over a corridor set is not wired into the fixture"
+        )
+    return evidence
 
 
 def _run_full_sequential_feasibility(
@@ -2557,23 +2657,47 @@ def _run_full_sequential_feasibility(
     stage1_nominals: dict[str, tuple[float, float]] = {}
     stage1_mode_predictions: dict[str, InitialModePrediction] = {}
     stage1_ensembles: dict[str, EnsembleBundle] = {}
-    for day_offset, date in stage_dates:
-        times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
-        latent_positions = tuple(trajectory(value) for value in times_abs)
-        stage_epochs = tuple(physical_epoch(origin_time, value) for value in times_abs)
-        mode_prediction = propagate_initial_modes(
-            original_ensemble.fine.retained,
-            original_ensemble.attributable,
-            stage_epochs,
-            assets,
-            tangent_chart,
-        )
-        family_union = original_family_slot_union(
+    stage1_family_cache: dict[str, tuple[Any, ...]] = {}
+
+    def stage1_family(day_offset: int, date: str) -> tuple[Any, ...]:
+        if date not in stage1_family_cache:
+            times_abs = tuple(day_offset * 1440.0 + value - 37.5 for value in local)
+            latent_positions = tuple(trajectory(value) for value in times_abs)
+            stage_epochs = tuple(physical_epoch(origin_time, value) for value in times_abs)
+            mode_prediction = propagate_initial_modes(
+                original_ensemble.fine.retained,
+                original_ensemble.attributable,
+                stage_epochs,
+                assets,
+                tangent_chart,
+            )
+            family_union = original_family_slot_union(
+                original_ensemble,
+                stage_epochs,
+                assets,
+                tangent_chart,
+                prediction=mode_prediction,
+            )
+            stage1_family_cache[date] = (
+                times_abs,
+                latent_positions,
+                stage_epochs,
+                mode_prediction,
+                family_union,
+            )
+        return stage1_family_cache[date]
+
+    if scene.corridor_context is not None:
+        _evaluate_stage1_corridor_sets(
+            scene.corridor_context,
             original_ensemble,
-            stage_epochs,
-            assets,
-            tangent_chart,
-            prediction=mode_prediction,
+            origin,
+            tuple((date, stage1_family(day_offset, date)) for day_offset, date in stage_dates),
+            original_ensemble.summary(),
+        )
+    for day_offset, date in stage_dates:
+        times_abs, latent_positions, _stage_epochs, mode_prediction, family_union = stage1_family(
+            day_offset, date
         )
         if not family_union["within_two_degree_corridor"]:
             raise PhysicalRefitHold(
@@ -2953,6 +3077,14 @@ def _run_full_sequential_feasibility(
         assets,
         tangent_chart,
     )
+    if (
+        scene.corridor_context is not None
+        and not physical_prediction.union["within_two_degree_corridor"]
+    ):
+        raise MultiCorridorSearchNotWired(
+            "Stage-II prediction requires the multi-corridor partition, which the fixture does "
+            "not yet search"
+        )
     if not physical_prediction.union["within_two_degree_corridor"]:
         raise PhysicalRefitHold(
             "stage2_prediction_envelope_exceeds_two_degree_corridor",
@@ -3882,6 +4014,7 @@ def build_acceptance_scene(
     measurement: SealedOriginalMeasurements,
     *,
     reviewer_approval_sha256: str,
+    amended_reviewer_approval_sha256: str | None = None,
     frozen_identities: Mapping[str, str],
     assets: DynamicsAssets,
 ) -> _SequentialScene:
@@ -3965,6 +4098,18 @@ def build_acceptance_scene(
         "mask_stream": "no stochastic mask generator exists in the full-product fixture",
         "historical_mover_used": False,
     }
+    # Amended multi-corridor mode: the sealed family's corridor set may be computed only after the
+    # amended freeze is approved. Refuse here, before any product or leaf exists.
+    corridor_identity = FamilyIdentity(
+        "acceptance",
+        "package0-acceptance-selected-truth",
+        state_sha,
+        measurement.table_sha256,
+        selection.orientation.get("orientation"),
+        selection.accepted_index,
+    )
+    guard_corridor_computation(corridor_identity, amended_reviewer_approval_sha256)
+    evidence["amended_reviewer_approval_sha256"] = amended_reviewer_approval_sha256
     return _SequentialScene(
         "full_product_acceptance",
         origin,
@@ -3973,6 +4118,7 @@ def build_acceptance_scene(
         search_positions,
         salts,
         evidence,
+        CorridorContext(corridor_identity, amended_reviewer_approval_sha256),
     )
 
 
@@ -3982,6 +4128,7 @@ def run_full_product_acceptance_fixture(
     layout: SceneLayout,
     measurement: SealedOriginalMeasurements,
     reviewer_approval_sha256: str,
+    amended_reviewer_approval_sha256: str | None = None,
     frozen_identities: Mapping[str, str],
     assets: DynamicsAssets,
 ) -> dict[str, Any]:
@@ -3996,6 +4143,7 @@ def run_full_product_acceptance_fixture(
         layout,
         measurement,
         reviewer_approval_sha256=reviewer_approval_sha256,
+        amended_reviewer_approval_sha256=amended_reviewer_approval_sha256,
         frozen_identities=frozen_identities,
         assets=assets,
     )

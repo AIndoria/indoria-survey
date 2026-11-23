@@ -24,6 +24,7 @@ from indoria.phase06.null_feasibility_truth import ORIGINAL_MINUTES, _epoch_utc
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src/indoria/phase06"
 APPROVAL = "ab" * 32  # toy reviewer-approval record hash
+AMENDED = "9a" * 32  # toy amended-freeze approval hash (engineering only)
 FROZEN = {
     "implementation_commit": "toy-commit",
     "freeze_package_sha256": "cd" * 32,
@@ -66,7 +67,7 @@ def _scene(sealed, assets):
     _, selection, layout, measurement = sealed
     return mf.build_acceptance_scene(
         selection, layout, measurement, reviewer_approval_sha256=APPROVAL,
-        frozen_identities=FROZEN, assets=assets,
+        amended_reviewer_approval_sha256=AMENDED, frozen_identities=FROZEN, assets=assets,
     )  # fmt: skip
 
 
@@ -419,3 +420,28 @@ def test_legacy_diagnostic_scene_is_unchanged_and_separate(assets):
     legacy = pt.PhysicalMoverTruth(scene.origin_time, assets)
     assert legacy.specification() == pt.MOVER_SPECIFICATION
     assert isinstance(legacy, pt.SealedStateTruth)
+
+
+# 16 ------------------------------------------------ amended corridor arming (new reviewer approval)
+def test_runner_refuses_before_any_pixel_without_the_amended_reviewer_approval(
+    sealed, assets, monkeypatch
+):
+    from indoria.phase06.corridor_set import CorridorAcceptanceNotAuthorized
+
+    _, selection, layout, measurement = sealed
+    monkeypatch.setattr(mf, "_make_full_night_products", lambda *a, **k: 1 / 0)
+    for approval in (None, "", "zz", "0" * 64):
+        with pytest.raises(CorridorAcceptanceNotAuthorized):
+            mf.run_full_product_acceptance_fixture(
+                selection=selection, layout=layout, measurement=measurement,
+                reviewer_approval_sha256=APPROVAL, amended_reviewer_approval_sha256=approval,
+                frozen_identities=FROZEN, assets=assets,
+            )  # fmt: skip
+
+
+def test_armed_scene_carries_the_acceptance_corridor_context(sealed, assets):
+    scene = _scene(sealed, assets)
+    assert scene.corridor_context is not None
+    assert scene.corridor_context.identity.kind == "acceptance"
+    assert scene.corridor_context.amended_reviewer_approval_sha256 == AMENDED
+    assert scene.truth_evidence["amended_reviewer_approval_sha256"] == AMENDED

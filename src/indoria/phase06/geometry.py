@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from datetime import date as calendar_date
@@ -436,6 +437,7 @@ def build_time_permutation_trials(
     retain: int = 20,
     ensembles: dict[str, EnsembleBundle] | None = None,
     measurement_floor_arcsec: float = PERMUTATION_MEASUREMENT_FLOOR_ARCSEC,
+    support_predicate: Callable[[str, tuple[int, ...]], bool] | None = None,
 ) -> tuple[TimePermutationTrial, ...]:
     if len(queue_digest) != 64 or any(char not in "0123456789abcdef" for char in queue_digest):
         raise SchemaError("sealed queue digest is malformed")
@@ -464,12 +466,19 @@ def build_time_permutation_trials(
         if any(slot.search_support is None for slot in slots):
             raise ProvenanceError("time permutation lacks frozen qualified-support geometry")
         values = [tuple(item) for item in itertools.permutations(range(len(slots)))]
+
+        def supported(permutation: tuple[int, ...], *, _date=date, _slots=slots) -> bool:
+            # A whole-corridor-set caller supplies the qualification of every required corridor.
+            if support_predicate is not None:
+                return support_predicate(_date, permutation)
+            return _permutation_supported(_slots, permutation)
+
         if ensembles is None:
             valid = [
                 permutation
                 for permutation in values
                 if all(destination != source for destination, source in enumerate(permutation))
-                and _permutation_supported(slots, permutation)
+                and supported(permutation)
                 and _permutation_is_effective(slots, permutation, psf_fwhm_arcsec)
             ]
         else:
@@ -481,7 +490,7 @@ def build_time_permutation_trials(
                 permutation
                 for permutation in values
                 if all(destination != source for destination, source in enumerate(permutation))
-                and _permutation_supported(slots, permutation)
+                and supported(permutation)
                 and ensemble_permutation_effective(
                     bundle, permutation, psf_fwhm_arcsec, measurement_floor_arcsec, table=table
                 )
@@ -672,7 +681,7 @@ class JointProductSelection:
     """Deterministic metadata-only Stage-I/II product selection result."""
 
     products: tuple[FootprintAlternative, ...]
-    supported_by_shutter: dict[str, Rect]
+    supported_by_shutter: dict[str, Rect | tuple[Rect, ...]]
     supported_area_by_shutter_deg2: dict[str, float]
     core_count: int
     ranked_core_ids: tuple[tuple[str, ...], ...]
@@ -680,9 +689,29 @@ class JointProductSelection:
     candidate_pairs_considered: int
 
 
+def _rect_union_area_deg2(rects: tuple[Rect, ...]) -> float:
+    """Deduplicated area of axis-aligned rectangles (a single rectangle returns its own area)."""
+    if len(rects) == 1:
+        return rects[0].area_deg2
+    xs = sorted({value for rect in rects for value in (rect.x_min_deg, rect.x_max_deg)})
+    ys = sorted({value for rect in rects for value in (rect.y_min_deg, rect.y_max_deg)})
+    total = 0.0
+    for x0, x1 in itertools.pairwise(xs):
+        for y0, y1 in itertools.pairwise(ys):
+            if any(
+                rect.x_min_deg <= x0
+                and rect.x_max_deg >= x1
+                and rect.y_min_deg <= y0
+                and rect.y_max_deg >= y1
+                for rect in rects
+            ):
+                total += (x1 - x0) * (y1 - y0)
+    return total
+
+
 def select_joint_product_set(
     alternatives: tuple[FootprintAlternative, ...],
-    corridor_by_shutter: dict[str, Rect],
+    corridor_by_shutter: dict[str, Rect | tuple[Rect, ...]],
     *,
     reference_midpoint_minutes: float,
     edge_erosion_arcsec: float = 30.0,
@@ -746,31 +775,40 @@ def select_joint_product_set(
 
     def score_set(
         chosen: tuple[FootprintAlternative, ...],
-    ) -> tuple[tuple[Any, ...], dict[str, Rect], dict[str, float]] | None:
-        support: dict[str, Rect] = {}
+    ) -> tuple[tuple[Any, ...], dict[str, Rect | tuple[Rect, ...]], dict[str, float]] | None:
+        support: dict[str, Rect | tuple[Rect, ...]] = {}
         areas: dict[str, float] = {}
         for item in chosen:
             own = eroded(item.footprint)
             if own is None:
                 continue
-            search_corridor = corridor_by_shutter[item.shutter_id]
-            best: Rect | None = None
+            declared = corridor_by_shutter[item.shutter_id]
+            multi = not isinstance(declared, Rect)
+            corridors: tuple[Rect, ...] = tuple(declared) if multi else (declared,)
+            best: tuple[Rect, ...] | None = None
+            best_area = 0.0
             others = [other for other in chosen if other.shutter_id != item.shutter_id]
             if len(others) < 3:
                 continue
             for peers in itertools.combinations(others, 3):
-                common: Rect | None = own.intersection(search_corridor)
-                for peer in peers:
-                    peer_footprint = eroded(peer.footprint)
-                    if common is None or peer_footprint is None:
-                        common = None
-                        break
-                    common = common.intersection(peer_footprint)
-                if common is not None and (best is None or common.area_deg2 > best.area_deg2):
-                    best = common
-            if best is not None and best.area_deg2 > 0:
-                support[item.shutter_id] = best
-                areas[item.shutter_id] = best.area_deg2
+                commons: list[Rect] = []
+                for search_corridor in corridors:
+                    common: Rect | None = own.intersection(search_corridor)
+                    for peer in peers:
+                        peer_footprint = eroded(peer.footprint)
+                        if common is None or peer_footprint is None:
+                            common = None
+                            break
+                        common = common.intersection(peer_footprint)
+                    if common is not None:
+                        commons.append(common)
+                if commons:
+                    area = _rect_union_area_deg2(tuple(commons))
+                    if best is None or area > best_area:
+                        best, best_area = tuple(commons), area
+            if best is not None and best_area > 0:
+                support[item.shutter_id] = best if multi else best[0]
+                areas[item.shutter_id] = best_area
         searched = len(support)
         supported_times = [
             item.utc_midpoint_minutes for item in chosen if item.shutter_id in support

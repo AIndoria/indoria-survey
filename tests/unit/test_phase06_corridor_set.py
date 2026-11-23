@@ -491,3 +491,23 @@ def test_engineering_identity_is_distinct_and_computes_without_approval():
     assert IDENTITY.label.startswith(cs.ENGINEERING_IDENTITY_PREFIX)
     assert not IDENTITY.is_sealed_acceptance_family()
     assert build(strip_geometry(SPLIT)).status == "complete"
+
+
+def test_production_sky_offset_chart_gives_a_rectangle_containing_the_chart_disk_and_wraps_ra():
+    for origin in ((250.0, -24.0), (359.95, 5.0)):
+        chart = cs.SkyOffsetChart(origin)
+        geometry = strip_geometry(SPLIT)
+        result = cs.build_corridor_set(geometry, chart, identity=IDENTITY)
+        assert result.status == "complete"
+        for leaf in result.leaves:
+            slot = leaf.slots[0]
+            ra, dec = chart.to_sky(
+                np.array([slot["center_arcsec"][0]]), np.array([slot["center_arcsec"][1]])
+            )
+            rect = leaf.metadata_rectangle
+            low = rect.ra_min_units * cs.RECT_ROUNDING_DEG
+            high = low + rect.ra_width_deg
+            centre_ra = math.degrees(float(ra[0])) % 360.0
+            assert (low <= centre_ra <= high) or (low <= centre_ra + 360.0 <= high)
+            assert rect.dec_min_units * cs.RECT_ROUNDING_DEG <= math.degrees(float(dec[0]))
+            assert rect.dec_max_units * cs.RECT_ROUNDING_DEG >= math.degrees(float(dec[0]))
