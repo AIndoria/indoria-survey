@@ -1,0 +1,69 @@
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp2_ab_and_stationary_leakage.py:107: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(np.stack(refs, axis=0), axis=0)
+=== EXP 2 SUMMARY ===
+Elapsed: 123.95s
+
+--- Pixel & Leave-One-Out Diff Verification (A, B vs K1, K2) ---
+
+[K1_known_34595]
+  mem=105040244 own_raw_snr= 23.94 own_diff_snr= 23.94 other5_raw_min/med/max=[-2.34, -1.47, 1.78] other5_ge3=0/5
+  mem=105041373 own_raw_snr= 33.05 own_diff_snr= 22.31 other5_raw_min/med/max=[7.33, 9.46, 10.71] other5_ge3=5/5
+  mem=105041916 own_raw_snr= 25.98 own_diff_snr= 23.37 other5_raw_min/med/max=[1.57, 4.07, 8.73] other5_ge3=4/5
+  mem=105042459 own_raw_snr= 24.82 own_diff_snr= 23.42 other5_raw_min/med/max=[-0.33, -0.1, 1.02] other5_ge3=0/5
+  mem=105043001 own_raw_snr= 21.57 own_diff_snr=  19.1 other5_raw_min/med/max=[-0.34, 0.62, 2.19] other5_ge3=0/5
+
+[B_unmatched]
+  mem=55728674 own_raw_snr=  6.99 own_diff_snr=  1.47 other5_raw_min/med/max=[4.13, 6.07, 6.36] other5_ge3=5/5
+  mem=55729222 own_raw_snr= 12.95 own_diff_snr= -0.59 other5_raw_min/med/max=[12.8, 13.48, 15.4] other5_ge3=5/5
+  mem=55729769 own_raw_snr= 38.72 own_diff_snr=  1.35 other5_raw_min/med/max=[37.01, 38.18, 40.24] other5_ge3=5/5
+  mem=55730909 own_raw_snr= 11.59 own_diff_snr= -1.63 other5_raw_min/med/max=[10.3, 13.39, 17.01] other5_ge3=5/5
+
+[K2_known_10873]
+  mem=109214982 own_raw_snr= 41.41 own_diff_snr= 37.78 other5_raw_min/med/max=[-0.62, -0.47, 3.49] other5_ge3=1/5
+  mem=109215523 own_raw_snr= 40.29 own_diff_snr= 37.67 other5_raw_min/med/max=[-1.56, 0.15, 2.24] other5_ge3=0/5
+  mem=109216107 own_raw_snr= 32.74 own_diff_snr= 34.55 other5_raw_min/med/max=[-1.52, -0.69, 3.02] other5_ge3=1/5
+  mem=109216649 own_raw_snr= 35.73 own_diff_snr= 33.02 other5_raw_min/med/max=[-0.01, 1.13, 2.33] other5_ge3=0/5
+  mem=109217189 own_raw_snr= 29.61 own_diff_snr= 29.75 other5_raw_min/med/max=[-0.69, 1.47, 4.95] other5_ge3=2/5
+
+[A_unmatched]
+  mem=89234099 own_raw_snr=  49.0 own_diff_snr=-11.27 other5_raw_min/med/max=[42.07, 76.51, 104.03] other5_ge3=5/5
+  mem=89235091 own_raw_snr= 17.32 own_diff_snr=-10.08 other5_raw_min/med/max=[25.57, 40.12, 50.11] other5_ge3=5/5
+  mem=89237989 own_raw_snr=  6.61 own_diff_snr=   0.1 other5_raw_min/med/max=[2.12, 6.42, 7.62] other5_ge3=4/5
+  mem=89238981 own_raw_snr= 10.63 own_diff_snr= -1.68 other5_raw_min/med/max=[7.24, 12.6, 14.93] other5_ge3=5/5
+
+--- Silent Drop Trace for A & B Missing Rows ---
+
+[B_unmatched] non-RETAINED cases:
+  mem=55729769 in exp=55728674: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55728674 in exp=55729222: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55728674 in exp=55729769: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55729222 in exp=55729769: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.194px)
+  mem=55729769 in exp=55730362: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55728674 in exp=55730909: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55729222 in exp=55730909: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.044px)
+  mem=55729769 in exp=55730909: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=55728674 in exp=55731458: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.323px)
+  mem=55729769 in exp=55731458: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+
+[A_unmatched] non-RETAINED cases:
+  mem=89237989 in exp=89234099: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=89238981 in exp=89234099: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.154px)
+  mem=89237989 in exp=89235091: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=NOT_IN_SEP_NOCLEAN (d=Nonepx)
+  mem=89238981 in exp=89235091: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.04px)
+  mem=89237989 in exp=89236039: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.378px)
+  mem=89238981 in exp=89236039: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.371px)
+  mem=89237989 in exp=89237033: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.185px)
+  mem=89237989 in exp=89238981: clean=NOT_IN_SEP_CLEAN (d=Nonepx, info={'status': 'NOT_IN_SEP_CLEAN'}) | noclean=RETAINED_ROW (d=0.109px)
+
+--- All-19-Window Stationary Leakage Aggregate ---
+{
+  "windows": 19,
+  "total_linker_input": 11816,
+  "total_li_with_row_1as_ge1_other": 9703,
+  "frac_li_fixed_ge1_other": 0.8212,
+  "total_li_with_row_1as_ge3_other": 5223,
+  "frac_li_fixed_ge3_other": 0.442,
+  "total_ineligible_rows": 95410,
+  "total_ineligible_sep_flag1": 82575,
+  "frac_inelig_sep_flag1": 0.8655
+}

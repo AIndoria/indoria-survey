@@ -1,0 +1,502 @@
+{
+  "experiment": "exp4b_exact_sealed_split",
+  "elapsed_seconds": 715.34,
+  "exact_sealed_retained_modes": 14097,
+  "exact_sealed_ablations_2026_09_14": {
+    "B1_exact_frozen_Nmax2_rate_first": {
+      "n_leaves": 2,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 7376,
+          "max_diameter_or_lb_arcsec": 3109.06,
+          "metadata_rectangle_area_deg2": 0.7461
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 6721,
+          "max_diameter_or_lb_arcsec": 9294.72,
+          "metadata_rectangle_area_deg2": null
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 7376,
+          "upper_count": 6721
+        }
+      ]
+    },
+    "B2_Nmax2_range_first": {
+      "n_leaves": 2,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 7352,
+          "max_diameter_or_lb_arcsec": 10802.54,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6745,
+          "max_diameter_or_lb_arcsec": 804.56,
+          "metadata_rectangle_area_deg2": 0.0568
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 7352,
+          "upper_count": 6745
+        }
+      ]
+    },
+    "B3_recursive_Nmax3_default_axis": {
+      "n_leaves": 3,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 7376,
+          "max_diameter_or_lb_arcsec": 3109.06,
+          "metadata_rectangle_area_deg2": 0.7461
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 3324,
+          "max_diameter_or_lb_arcsec": 9259.87,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3397,
+          "max_diameter_or_lb_arcsec": 531.48,
+          "metadata_rectangle_area_deg2": 0.0269
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 7376,
+          "upper_count": 6721
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3324,
+          "upper_count": 3397
+        }
+      ]
+    },
+    "B4_recursive_Nmax4_Opus_rec": {
+      "n_leaves": 4,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 7376,
+          "max_diameter_or_lb_arcsec": 3109.06,
+          "metadata_rectangle_area_deg2": 0.7461
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1934,
+          "max_diameter_or_lb_arcsec": 9259.87,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1390,
+          "max_diameter_or_lb_arcsec": 8299.66,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3397,
+          "max_diameter_or_lb_arcsec": 531.48,
+          "metadata_rectangle_area_deg2": 0.0269
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 7376,
+          "upper_count": 6721
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3324,
+          "upper_count": 3397
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 1934,
+          "upper_count": 1390
+        }
+      ]
+    },
+    "B5_recursive_Nmax4_range_first": {
+      "n_leaves": 4,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 4028,
+          "max_diameter_or_lb_arcsec": 3095.33,
+          "metadata_rectangle_area_deg2": 0.7395
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1934,
+          "max_diameter_or_lb_arcsec": 9259.87,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1390,
+          "max_diameter_or_lb_arcsec": 8299.66,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6745,
+          "max_diameter_or_lb_arcsec": 804.56,
+          "metadata_rectangle_area_deg2": 0.0568
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 7352,
+          "upper_count": 6745
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 4028,
+          "upper_count": 3324
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 1934,
+          "upper_count": 1390
+        }
+      ]
+    },
+    "B6_recursive_Nmax6_default_axis": {
+      "n_leaves": 6,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 7376,
+          "max_diameter_or_lb_arcsec": 3109.06,
+          "metadata_rectangle_area_deg2": 0.7461
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 492,
+          "max_diameter_or_lb_arcsec": 7208.72,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 388,
+          "max_diameter_or_lb_arcsec": 8844.85,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 1054,
+          "max_diameter_or_lb_arcsec": 1013.3,
+          "metadata_rectangle_area_deg2": 0.0922
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L4",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1390,
+          "max_diameter_or_lb_arcsec": 8299.66,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L5",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3397,
+          "max_diameter_or_lb_arcsec": 531.48,
+          "metadata_rectangle_area_deg2": 0.0269
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 7376,
+          "upper_count": 6721
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3324,
+          "upper_count": 3397
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 1934,
+          "upper_count": 1390
+        },
+        {
+          "step": 3,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 58,
+          "lower_count": 880,
+          "upper_count": 1054
+        },
+        {
+          "step": 4,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 191,
+          "lower_count": 492,
+          "upper_count": 388
+        }
+      ]
+    },
+    "B7_recursive_Nmax8_default_axis": {
+      "n_leaves": 8,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 7376,
+          "max_diameter_or_lb_arcsec": 3109.06,
+          "metadata_rectangle_area_deg2": 0.7461
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 237,
+          "max_diameter_or_lb_arcsec": 7073.23,
+          "metadata_rectangle_area_deg2": 3.8607
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 255,
+          "max_diameter_or_lb_arcsec": 1230.96,
+          "metadata_rectangle_area_deg2": 0.1379
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 167,
+          "max_diameter_or_lb_arcsec": 8340.85,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L4",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 221,
+          "max_diameter_or_lb_arcsec": 2351.36,
+          "metadata_rectangle_area_deg2": 0.4547
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L5",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 1054,
+          "max_diameter_or_lb_arcsec": 1013.3,
+          "metadata_rectangle_area_deg2": 0.0922
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L6",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1390,
+          "max_diameter_or_lb_arcsec": 8299.66,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L7",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3397,
+          "max_diameter_or_lb_arcsec": 531.48,
+          "metadata_rectangle_area_deg2": 0.0269
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 174,
+          "lower_count": 7376,
+          "upper_count": 6721
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3324,
+          "upper_count": 3397
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 1934,
+          "upper_count": 1390
+        },
+        {
+          "step": 3,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 58,
+          "lower_count": 880,
+          "upper_count": 1054
+        },
+        {
+          "step": 4,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 191,
+          "lower_count": 492,
+          "upper_count": 388
+        },
+        {
+          "step": 5,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 43,
+          "lower_count": 237,
+          "upper_count": 255
+        },
+        {
+          "step": 6,
+          "split_leaf_ordinal": 3,
+          "axis": "range",
+          "cut": 45,
+          "lower_count": 167,
+          "upper_count": 221
+        }
+      ]
+    }
+  }
+}

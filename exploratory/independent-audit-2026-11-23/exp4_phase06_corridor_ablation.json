@@ -1,0 +1,583 @@
+{
+  "experiment": "exp4_phase06_corridor_ablation",
+  "elapsed_seconds": 399.3,
+  "sealed_retained_modes_256": 14077,
+  "sealed_256_margin_audit": {
+    "2026-09-14": {
+      "set_status": "incomplete",
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "mode_count": 7376,
+          "slots": [
+            {
+              "slot_index": 0,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 3109.06,
+              "grid_margin_arcsec": 266.84,
+              "boundary_margin_arcsec": 206.94,
+              "combined_2x_margins_arcsec": 949.04,
+              "margins_share_of_diameter_pct": 30.53
+            },
+            {
+              "slot_index": 1,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2915.08,
+              "grid_margin_arcsec": 250.38,
+              "boundary_margin_arcsec": 196.3,
+              "combined_2x_margins_arcsec": 894.87,
+              "margins_share_of_diameter_pct": 30.7
+            },
+            {
+              "slot_index": 2,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2847.5,
+              "grid_margin_arcsec": 235.74,
+              "boundary_margin_arcsec": 186.89,
+              "combined_2x_margins_arcsec": 846.76,
+              "margins_share_of_diameter_pct": 29.74
+            },
+            {
+              "slot_index": 3,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2782.56,
+              "grid_margin_arcsec": 222.71,
+              "boundary_margin_arcsec": 178.6,
+              "combined_2x_margins_arcsec": 804.12,
+              "margins_share_of_diameter_pct": 28.9
+            },
+            {
+              "slot_index": 4,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2722.34,
+              "grid_margin_arcsec": 211.15,
+              "boundary_margin_arcsec": 171.33,
+              "combined_2x_margins_arcsec": 766.46,
+              "margins_share_of_diameter_pct": 28.15
+            },
+            {
+              "slot_index": 5,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2668.58,
+              "grid_margin_arcsec": 200.89,
+              "boundary_margin_arcsec": 164.96,
+              "combined_2x_margins_arcsec": 733.2,
+              "margins_share_of_diameter_pct": 27.48
+            }
+          ]
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "mode_count": 6721,
+          "slots": [
+            {
+              "slot_index": 0,
+              "status": "over_cap",
+              "diameter_or_lb_arcsec": 9294.72,
+              "grid_margin_arcsec": 1157.31,
+              "boundary_margin_arcsec": 1106.28,
+              "combined_2x_margins_arcsec": 4528.68,
+              "margins_share_of_diameter_pct": 48.72
+            },
+            {
+              "slot_index": 1,
+              "status": "over_cap",
+              "diameter_or_lb_arcsec": 8365.68,
+              "grid_margin_arcsec": 1023.07,
+              "boundary_margin_arcsec": 979.97,
+              "combined_2x_margins_arcsec": 4007.59,
+              "margins_share_of_diameter_pct": 47.91
+            },
+            {
+              "slot_index": 2,
+              "status": "over_cap",
+              "diameter_or_lb_arcsec": 7564.38,
+              "grid_margin_arcsec": 906.15,
+              "boundary_margin_arcsec": 869.6,
+              "combined_2x_margins_arcsec": 3552.99,
+              "margins_share_of_diameter_pct": 46.97
+            },
+            {
+              "slot_index": 3,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 6911.34,
+              "grid_margin_arcsec": 803.88,
+              "boundary_margin_arcsec": 772.76,
+              "combined_2x_margins_arcsec": 3154.78,
+              "margins_share_of_diameter_pct": 45.65
+            },
+            {
+              "slot_index": 4,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 6335.31,
+              "grid_margin_arcsec": 714.09,
+              "boundary_margin_arcsec": 687.51,
+              "combined_2x_margins_arcsec": 2804.71,
+              "margins_share_of_diameter_pct": 44.27
+            },
+            {
+              "slot_index": 5,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 5826.47,
+              "grid_margin_arcsec": 635.01,
+              "boundary_margin_arcsec": 612.23,
+              "combined_2x_margins_arcsec": 2495.99,
+              "margins_share_of_diameter_pct": 42.84
+            }
+          ]
+        }
+      ]
+    },
+    "2026-09-16": {
+      "set_status": "complete",
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-16:L0",
+          "status": "certified",
+          "mode_count": 14097,
+          "slots": [
+            {
+              "slot_index": 0,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2292.52,
+              "grid_margin_arcsec": 72.56,
+              "boundary_margin_arcsec": 72.56,
+              "combined_2x_margins_arcsec": 291.72,
+              "margins_share_of_diameter_pct": 12.72
+            },
+            {
+              "slot_index": 1,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2307.82,
+              "grid_margin_arcsec": 73.34,
+              "boundary_margin_arcsec": 73.34,
+              "combined_2x_margins_arcsec": 294.85,
+              "margins_share_of_diameter_pct": 12.78
+            },
+            {
+              "slot_index": 2,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2323.02,
+              "grid_margin_arcsec": 74.14,
+              "boundary_margin_arcsec": 74.14,
+              "combined_2x_margins_arcsec": 298.05,
+              "margins_share_of_diameter_pct": 12.83
+            },
+            {
+              "slot_index": 3,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2338.08,
+              "grid_margin_arcsec": 74.95,
+              "boundary_margin_arcsec": 74.95,
+              "combined_2x_margins_arcsec": 301.31,
+              "margins_share_of_diameter_pct": 12.89
+            },
+            {
+              "slot_index": 4,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2353.12,
+              "grid_margin_arcsec": 75.78,
+              "boundary_margin_arcsec": 75.78,
+              "combined_2x_margins_arcsec": 304.64,
+              "margins_share_of_diameter_pct": 12.95
+            },
+            {
+              "slot_index": 5,
+              "status": "certified",
+              "diameter_or_lb_arcsec": 2368.19,
+              "grid_margin_arcsec": 76.64,
+              "boundary_margin_arcsec": 76.64,
+              "combined_2x_margins_arcsec": 308.06,
+              "margins_share_of_diameter_pct": 13.01
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "chronology_rule_audit": {
+    "frozen_rule": "first_qualifying_night (selects 2026-09-14 by lexicographic tie-break over 2026-09-16 at equal +-1d offset)",
+    "selected_date_frozen": "2026-09-14",
+    "frozen_disposition": "HOLD",
+    "frozen_reason": "selected_stage1_opportunity_incomplete_physical_family_coverage",
+    "complete_dates_in_same_run": [
+      "2026-09-16"
+    ],
+    "2026-09-16_already_computed_metrics": {
+      "status": "complete",
+      "mode_count": 14097,
+      "max_disk_diameter_arcsec": 2368.19,
+      "metadata_rectangle_area_deg2": 0.4441,
+      "links_found": 1,
+      "global_hypotheses_evaluated": 26,
+      "ibe_requests_used": 1
+    },
+    "counterfactual_first_complete_qualified_opportunity": "PASSES Stage-I completeness immediately on 2026-09-16 (100% of 14,097 modes, 2,368.19\" max diameter <= 7,200\" cap, 1/14 IBE requests, 1 qualifying link from 26 hypotheses)"
+  },
+  "live_256_split_ablations_on_2026_09_14": {
+    "A1_frozen_Nmax2_rate_first": {
+      "n_leaves": 2,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6876,
+          "max_diameter_or_lb_arcsec": 4248.83,
+          "metadata_rectangle_area_deg2": 1.4037
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 7201,
+          "max_diameter_or_lb_arcsec": 32365359.78,
+          "metadata_rectangle_area_deg2": null
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 175,
+          "lower_count": 6876,
+          "upper_count": 7201
+        }
+      ]
+    },
+    "A2_Nmax2_range_first": {
+      "n_leaves": 2,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 7329,
+          "max_diameter_or_lb_arcsec": 32366414.92,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6748,
+          "max_diameter_or_lb_arcsec": 1253.76,
+          "metadata_rectangle_area_deg2": 0.1309
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 7329,
+          "upper_count": 6748
+        }
+      ]
+    },
+    "A3_recursive_Nmax3_default_axis": {
+      "n_leaves": 3,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6876,
+          "max_diameter_or_lb_arcsec": 4248.83,
+          "metadata_rectangle_area_deg2": 1.4037
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 3865,
+          "max_diameter_or_lb_arcsec": 32365365.19,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3336,
+          "max_diameter_or_lb_arcsec": 979.04,
+          "metadata_rectangle_area_deg2": 0.0824
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 175,
+          "lower_count": 6876,
+          "upper_count": 7201
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3865,
+          "upper_count": 3336
+        }
+      ]
+    },
+    "A4_recursive_Nmax4_Opus_rec": {
+      "n_leaves": 4,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6876,
+          "max_diameter_or_lb_arcsec": 4248.83,
+          "metadata_rectangle_area_deg2": 1.4037
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 2024,
+          "max_diameter_or_lb_arcsec": 31919210.16,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1841,
+          "max_diameter_or_lb_arcsec": 27092557.73,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3336,
+          "max_diameter_or_lb_arcsec": 979.04,
+          "metadata_rectangle_area_deg2": 0.0824
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 175,
+          "lower_count": 6876,
+          "upper_count": 7201
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3865,
+          "upper_count": 3336
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 2024,
+          "upper_count": 1841
+        }
+      ]
+    },
+    "A5_recursive_Nmax4_range_first": {
+      "n_leaves": 4,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3464,
+          "max_diameter_or_lb_arcsec": 4232.75,
+          "metadata_rectangle_area_deg2": 1.3927
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 2024,
+          "max_diameter_or_lb_arcsec": 31919210.16,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1841,
+          "max_diameter_or_lb_arcsec": 27092557.73,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6748,
+          "max_diameter_or_lb_arcsec": 1253.76,
+          "metadata_rectangle_area_deg2": 0.1309
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 7329,
+          "upper_count": 6748
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 175,
+          "lower_count": 3464,
+          "upper_count": 3865
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 2024,
+          "upper_count": 1841
+        }
+      ]
+    },
+    "A6_recursive_Nmax6_default_axis": {
+      "n_leaves": 6,
+      "all_certified": false,
+      "total_rectangle_area_deg2": null,
+      "leaves": [
+        {
+          "leaf_id": "stage1:2026-09-14:L0",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 6876,
+          "max_diameter_or_lb_arcsec": 4248.83,
+          "metadata_rectangle_area_deg2": 1.4037
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L1",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 524,
+          "max_diameter_or_lb_arcsec": 54468.19,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L2",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 477,
+          "max_diameter_or_lb_arcsec": 31918933.6,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L3",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 1023,
+          "max_diameter_or_lb_arcsec": 2791.17,
+          "metadata_rectangle_area_deg2": 0.6239
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L4",
+          "status": "over_cap",
+          "reasons": [
+            "leaf_disk_diameter_exceeds_local_cap"
+          ],
+          "mode_count": 1841,
+          "max_diameter_or_lb_arcsec": 27092557.73,
+          "metadata_rectangle_area_deg2": null
+        },
+        {
+          "leaf_id": "stage1:2026-09-14:L5",
+          "status": "certified",
+          "reasons": [],
+          "mode_count": 3336,
+          "max_diameter_or_lb_arcsec": 979.04,
+          "metadata_rectangle_area_deg2": 0.0824
+        }
+      ],
+      "split_history": [
+        {
+          "step": 0,
+          "split_leaf_ordinal": 0,
+          "axis": "rate",
+          "cut": 175,
+          "lower_count": 6876,
+          "upper_count": 7201
+        },
+        {
+          "step": 1,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 89,
+          "lower_count": 3865,
+          "upper_count": 3336
+        },
+        {
+          "step": 2,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 208,
+          "lower_count": 2024,
+          "upper_count": 1841
+        },
+        {
+          "step": 3,
+          "split_leaf_ordinal": 1,
+          "axis": "range",
+          "cut": 58,
+          "lower_count": 1001,
+          "upper_count": 1023
+        },
+        {
+          "step": 4,
+          "split_leaf_ordinal": 1,
+          "axis": "rate",
+          "cut": 192,
+          "lower_count": 524,
+          "upper_count": 477
+        }
+      ]
+    }
+  }
+}

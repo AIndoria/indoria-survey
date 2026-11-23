@@ -1,0 +1,22 @@
+Rehydrating sealed proposal-1 east inputs and running screen_original (256-grid)...
+screen_original complete in 111.5s: retained=14077 (expected 14097)
+Propagated 2026-09-14 (14077 modes) in 259.7s. Running split ablations...
+
+=== EXP 4 SUMMARY ===
+Elapsed: 399.3s | retained modes (256-grid): 14077
+
+--- Margin Inflation on 2026-09-14:L1 (Sealed Nov 23 Run) ---
+  slot 0: status=over_cap  diam/lb=9294.72" 2*(grid+bnd+pad)=4528.68" ( 48.7%)
+  slot 1: status=over_cap  diam/lb=8365.68" 2*(grid+bnd+pad)=4007.59" ( 47.9%)
+  slot 2: status=over_cap  diam/lb=7564.38" 2*(grid+bnd+pad)=3552.99" ( 47.0%)
+  slot 3: status=certified diam/lb=6911.34" 2*(grid+bnd+pad)=3154.78" ( 45.6%)
+  slot 4: status=certified diam/lb=6335.31" 2*(grid+bnd+pad)=2804.71" ( 44.3%)
+  slot 5: status=certified diam/lb=5826.47" 2*(grid+bnd+pad)=2495.99" ( 42.8%)
+
+--- Live 256-Grid Splitting Ablations on 2026-09-14 (7,200" local cap) ---
+  A1_frozen_Nmax2_rate_first         leaves=2 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap'] diams=[4248.83, 32365359.78]
+  A2_Nmax2_range_first               leaves=2 all_cert=False tot_rect_deg2=None statuses=['over_cap', 'certified'] diams=[32366414.92, 1253.76]
+  A3_recursive_Nmax3_default_axis    leaves=3 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'certified'] diams=[4248.83, 32365365.19, 979.04]
+  A4_recursive_Nmax4_Opus_rec        leaves=4 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified'] diams=[4248.83, 31919210.16, 27092557.73, 979.04]
+  A5_recursive_Nmax4_range_first     leaves=4 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified'] diams=[4232.75, 31919210.16, 27092557.73, 1253.76]
+  A6_recursive_Nmax6_default_axis    leaves=6 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified', 'over_cap', 'certified'] diams=[4248.83, 54468.19, 31918933.6, 2791.17, 27092557.73, 979.04]

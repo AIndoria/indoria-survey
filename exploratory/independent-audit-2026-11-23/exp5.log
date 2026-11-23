@@ -1,0 +1,28 @@
+Loaded Horizons truth for 69 numbered objects in Window B (20 initial + 49 overflow)
+Preparing 6 full 3072x3080 exposures for Window B (1249dd936a4c5c5c93c1ca49)...
+Full quadrant shape: 3080x3072; aligning all 6 exposures to exposure 0 WCS grid...
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp5_full_frame_diff_demo.py:113: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp5_full_frame_diff_demo.py:129: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+Full-frame difference stack built in 103.6s. Running 3x3 tiled extraction + linking...
+  tile t0_0 [0:1080, 0:1080] li=  19 t=0.01s matched=[] unm=0
+  tile t0_1 [996:2076, 0:1080] li=  24 t=0.07s matched=[60708] unm=0
+  tile t0_2 [1992:3072, 0:1080] li=   7 t=0.06s matched=[99282] unm=0
+  tile t1_0 [0:1080, 1000:2080] li=   2 t=0.00s matched=[] unm=0
+  tile t1_1 [996:2076, 1000:2080] li=   2 t=0.00s matched=[] unm=0
+  tile t1_2 [1992:3072, 1000:2080] li=   0 t=0.00s matched=[] unm=0
+  tile t2_0 [0:1080, 2000:3080] li=   8 t=0.06s matched=[30124] unm=0
+  tile t2_1 [996:2076, 2000:3080] li=  17 t=0.14s matched=[47213, 112522, 408335] unm=0
+  tile t2_2 [1992:3072, 2000:3080] li=   2 t=0.00s matched=[] unm=0
+
+=== EXP 5 SUMMARY (FULL-FRAME 3072x3080 WINDOW B) ===
+Elapsed: 117.31s (diff prep: 103.56s)
+Matched known asteroids (from initial 20 Horizons truth): 6 -> [30124, 47213, 60708, 99282, 112522, 408335]
+Unmatched tracklets (may include overflow 49 known asteroids or unnumbered): 0
+  {'tile': 't0_1', 'n_members': 6, 'speed_arcsec_min': 0.5613, 'reduced_chi2': 0.0537, 'origin_ra_deg': np.float64(283.393032), 'origin_dec_deg': np.float64(-26.401669), 'matched_object_number': 60708, 'truth_v_mag': 18.273, 'truth_speed': 0.5615, 'mean_truth_sep_arcsec': 0.065}
+  {'tile': 't0_2', 'n_members': 6, 'speed_arcsec_min': 0.6108, 'reduced_chi2': 0.1139, 'origin_ra_deg': np.float64(283.149206), 'origin_dec_deg': np.float64(-26.264825), 'matched_object_number': 99282, 'truth_v_mag': 17.257, 'truth_speed': 0.6117, 'mean_truth_sep_arcsec': 0.11}
+  {'tile': 't2_0', 'n_members': 6, 'speed_arcsec_min': 0.6395, 'reduced_chi2': 0.0286, 'origin_ra_deg': np.float64(283.765415), 'origin_dec_deg': np.float64(-26.872525), 'matched_object_number': 30124, 'truth_v_mag': 17.669, 'truth_speed': 0.6383, 'mean_truth_sep_arcsec': 0.118}
+  {'tile': 't2_1', 'n_members': 6, 'speed_arcsec_min': 0.6457, 'reduced_chi2': 0.0507, 'origin_ra_deg': np.float64(283.535822), 'origin_dec_deg': np.float64(-26.890462), 'matched_object_number': 47213, 'truth_v_mag': 17.553, 'truth_speed': 0.6465, 'mean_truth_sep_arcsec': 0.118}
+  {'tile': 't2_1', 'n_members': 6, 'speed_arcsec_min': 0.5872, 'reduced_chi2': 0.1509, 'origin_ra_deg': np.float64(283.416763), 'origin_dec_deg': np.float64(-26.857199), 'matched_object_number': 408335, 'truth_v_mag': 19.355, 'truth_speed': None, 'mean_truth_sep_arcsec': 0.217}
+  {'tile': 't2_1', 'n_members': 4, 'speed_arcsec_min': 0.4906, 'reduced_chi2': 0.1217, 'origin_ra_deg': np.float64(283.510082), 'origin_dec_deg': np.float64(-26.899663), 'matched_object_number': 112522, 'truth_v_mag': 19.85, 'truth_speed': 0.4985, 'mean_truth_sep_arcsec': 0.156}

@@ -1,0 +1,14 @@
+Running sealed acceptance fixture up to stage1_families probe...
+/home/aindoria/Projects/indoria-survey/.venv/lib64/python3.12/site-packages/astropy/wcs/wcsapi/fitswcs.py:367: UserWarning: 'WCS.all_world2pix' failed to converge to the requested accuracy.
+After 2 iterations, the solution is diverging at least for one input point.
+  warnings.warn(str(e))
+Captured EXACT sealed family: retained=14097 (expected 14097), elapsed=674.7s
+
+=== EXP 4b EXACT SEALED 14,097-MODE SPLIT ABLATION (2026-09-14, 7,200" CAP) ===
+  B1_exact_frozen_Nmax2_rate_first   leaves=2 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap'] diams=[3109.06, 9294.72]
+  B2_Nmax2_range_first               leaves=2 all_cert=False tot_rect_deg2=None statuses=['over_cap', 'certified'] diams=[10802.54, 804.56]
+  B3_recursive_Nmax3_default_axis    leaves=3 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'certified'] diams=[3109.06, 9259.87, 531.48]
+  B4_recursive_Nmax4_Opus_rec        leaves=4 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified'] diams=[3109.06, 9259.87, 8299.66, 531.48]
+  B5_recursive_Nmax4_range_first     leaves=4 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified'] diams=[3095.33, 9259.87, 8299.66, 804.56]
+  B6_recursive_Nmax6_default_axis    leaves=6 all_cert=False tot_rect_deg2=None statuses=['certified', 'over_cap', 'over_cap', 'certified', 'over_cap', 'certified'] diams=[3109.06, 7208.72, 8844.85, 1013.3, 8299.66, 531.48]
+  B7_recursive_Nmax8_default_axis    leaves=8 all_cert=False tot_rect_deg2=None statuses=['certified', 'certified', 'certified', 'over_cap', 'certified', 'certified', 'over_cap', 'certified'] diams=[3109.06, 7073.23, 1230.96, 8340.85, 2351.36, 1013.3, 8299.66, 531.48]

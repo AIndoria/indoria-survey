@@ -1,0 +1,86 @@
+
+=== Phase 03 case=1a4e02ca3f673c0f8971e28a obj=153002 strata=['faint'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  136 t= 0.70s st=ok               rec=False unm=0
+  V3_R4_merged_R1_R3         li=   72 t= 0.19s st=ok               rec=False unm=0
+  V4_DIFF_cleanFalse         li=    2 t= 0.00s st=ok               rec=False unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=   71 t= 0.15s st=ok               rec=False unm=0
+
+=== Phase 03 case=ffd9068e7106b4eb6c0ba7b7 obj=215255 strata=['slow', 'crowded'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  869 t=43.92s st=ok               rec=False unm=0
+  V3_R4_merged_R1_R3         li=  838 t=40.28s st=ok               rec=True  unm=0
+  V4_DIFF_cleanFalse         li=   12 t= 0.01s st=ok               rec=True  unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  774 t=32.39s st=ok               rec=True  unm=0
+
+=== Phase 03 case=533ef0ef5f29b7781d5350d0 obj=553371 strata=['slow', 'faint', 'crowded'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li= 1153 t=45.09s st=linking_capacity_exceeded:deadline rec=False unm=0
+  V3_R4_merged_R1_R3         li= 1914 t=45.23s st=linking_capacity_exceeded:deadline rec=False unm=0
+  V4_DIFF_cleanFalse         li=    5 t= 0.00s st=ok               rec=False unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li= 2092 t=45.27s st=linking_capacity_exceeded:deadline rec=False unm=0
+
+=== Phase 03 case=a370541b15016a876114fdd9 obj=215255 strata=['slow', 'bright_clean'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  890 t=43.57s st=ok               rec=False unm=0
+  V3_R4_merged_R1_R3         li=  805 t=33.57s st=ok               rec=False unm=0
+  V4_DIFF_cleanFalse         li=   14 t= 0.08s st=ok               rec=True  unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  802 t=33.55s st=ok               rec=False unm=0
+
+=== Phase 03 case=50eb277f38aeb8dd542d1cb5 obj=131381 strata=['slow', 'crowded'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li= 1405 t=45.12s st=linking_capacity_exceeded:deadline rec=False unm=0
+  V3_R4_merged_R1_R3         li= 1933 t=45.23s st=linking_capacity_exceeded:deadline rec=False unm=0
+  V4_DIFF_cleanFalse         li=    7 t= 0.01s st=ok               rec=True  unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li= 2100 t=45.26s st=linking_capacity_exceeded:deadline rec=False unm=0
+
+=== Phase 03 case=99894b3040c7c93c7365deb0 obj=33744 strata=['slow', 'bright_clean'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  514 t= 8.39s st=ok               rec=False unm=0
+  V3_R4_merged_R1_R3         li=  445 t= 6.41s st=ok               rec=True  unm=0
+  V4_DIFF_cleanFalse         li=   13 t= 0.09s st=ok               rec=True  unm=1
+  V5_RAW_cleanFalse_R4_R1_R3 li=  372 t= 4.98s st=ok               rec=True  unm=0
+
+=== Phase 03 case=36b416888b93d4db4c3e4a57 obj=22106 strata=['bright_clean'] (frozen rec=False) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  307 t= 2.73s st=ok               rec=False unm=0
+  V3_R4_merged_R1_R3         li=  203 t= 1.05s st=ok               rec=False unm=0
+  V4_DIFF_cleanFalse         li=   11 t= 0.02s st=ok               rec=True  unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  156 t= 0.70s st=ok               rec=False unm=0
+
+=== Phase 03 case=6589e20c2d30af60589516ba obj=33316 strata=['slow'] (frozen rec=True) ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  681 t=15.86s st=ok               rec=True  unm=0
+  V3_R4_merged_R1_R3         li=  632 t= 9.65s st=ok               rec=True  unm=0
+  V4_DIFF_cleanFalse         li=    9 t= 0.07s st=ok               rec=True  unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  486 t= 7.90s st=ok               rec=True  unm=0
+
+=== EXP 3b AGGREGATE (ALL 8 PHASE-03 WINDOWS) ===
+V0_baseline                rec=1/8 (bright_clean=0/3) unm=0 li= 5955 t=205.39s objs=['33316(6589e2)']
+V3_R4_merged_R1_R3         rec=3/8 (bright_clean=1/3) unm=0 li= 6842 t=181.63s objs=['215255(ffd906)', '33744(99894b)', '33316(6589e2)']
+V4_DIFF_cleanFalse         rec=6/8 (bright_clean=3/3) unm=1 li=   73 t=  0.26s objs=['215255(ffd906)', '215255(a37054)', '131381(50eb27)', '33744(99894b)', '22106(36b416)', '33316(6589e2)']
+V5_RAW_cleanFalse_R4_R1_R3 rec=3/8 (bright_clean=1/3) unm=0 li= 6853 t=170.19s objs=['215255(ffd906)', '33744(99894b)', '33316(6589e2)']

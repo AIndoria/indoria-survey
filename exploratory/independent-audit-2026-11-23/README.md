@@ -1,0 +1,32 @@
+# Independent Audit Offline Experiments (2026-11-23)
+
+Standalone, read-only offline experiments verifying and falsifying Indoria Survey claims on local ZTF FITS/catalog/truth assets and sealed Phase-06 Package-0 evidence.
+
+- **Parent code commit:** `e9e6f3c` (`feat/phase06-multi-corridor-amendment`); `main` (`cc606ea`) and all historical branches/evidence remain unmodified.
+- **Working branch:** `audit/independent-investigation-2026-11-23`
+- **Python environment:** `/home/aindoria/Projects/indoria-survey/.venv/bin/python` (`Python 3.12.16`, `numpy 2.5.4`, `scipy 1.18.1`, `astropy 7.2.3`, `sep`).
+- **Unit-test health check:** `pytest tests/unit/test_motion_*.py tests/unit/test_phase06_corridor_set.py tests/unit/test_phase06_wrap_safe_neighbors.py tests/unit/test_phase06_stage2_wrap_safe.py -q` → `134 passed in 143.27s` (`832/838` unit tests collected).
+
+## Experiment Index
+
+| Experiment | Script | Outputs & Logs | Key Demonstrated Result |
+|---|---|---|---|
+| **Exp 1** — Phase-05 Known-Object Forensics & Full-Frame Census | `exp1_known_object_forensics.py` | `exp1_known_object_forensics.json`, `exp1_full_frame_census.csv`, `exp1.log` | Offline frozen replay of the 3 crashed Phase-05 windows recovers only 1/5 (`87205`), missing SNR-99 `5796` (5/6 killed by `sep_flags=1`) and SNR-45 `69471` (3/5 killed by `sep_flags=1`). Across all 22 downloaded `3072×3080` quadrants, 84 Horizons asteroids satisfy `0.3–30"/min, V≤21.5, ≥4 frames` (73/84 discarded by the 1024px ROI crop); 51/84 have leave-one-out diff `SNR≥5` in `≥4/6` frames. |
+| **Exp 2 & 2b** — A/B Pixel Verification, Missing-Row Root Cause, & 19-Window Census | `exp2_ab_and_stationary_leakage.py` | `exp2_ab_and_stationary_leakage.json`, `exp2_window_census.csv`, `exp2.log`, `exp2b_b55729769_trace.json` | Leave-one-out diff SNR separates K1/K2 (`+19.1` to `+37.8`) from A (`-11.3` to `+0.1`) and B (`-1.6` to `+1.5`). Solves `ROOT-CAUSE-REPORT.md:60`: `clean=True` dropped 9/18 missing A/B rows (all reappear at `0.04–0.38 px` with `clean=False`), while SNR 36–39 star `B 55729769` was absorbed into a `897–958 px`, `~400k ADU` bright-star halo 27 px away (`~0.45% < deblend_cont=0.005`) in all 4 missing frames. Across all 19 completed Phase-05 windows: `9,703/11,816` (`82.12%`) linker inputs have a retained row `≤1"` in `≥1` other frame; `82,575/95,410` (`86.55%`) ineligible rows carry `SEP_OBJ_MERGED` (flag 1). |
+| **Exp 3** — Phase-05 8-Window Pipeline Remedy Ablation | `exp3_pipeline_remedies_ablation.py` | `exp3_pipeline_remedies_ablation.json`, `exp3_ablation_summary.csv`, `exp3.log` | Across 8 real Phase-05 windows (A, B, K1, K2, `102626`, 3 crashed), `V4_DIFF_cleanFalse` (cubic leave-one-out median diff + dipole filter + `clean=False` + allow `OBJ_MERGED`) cuts linker inputs from `6,040` → `64` (`94×`), raw pairs from `2,891,157` → `210`, linker time from `559.86s` → `0.33s` (`1,697×`), eliminates A & B (`0` unmatched), and doubles bright recall from `3/8` → `6/8` (`5796, 10873, 34595, 69471, 87205, 126731`). Naive raw-pixel veto (`V2_R3`) falsely kills real asteroid `34595`; raw `R4`/`clean=False` without differencing (`V3`/`V5`) hit 45s linker timeouts on 3/8 crowded windows. |
+| **Exp 3b** — Phase-03 All-8-Window Pipeline Remedy Ablation | `exp3b_phase03_ablation.py` | `exp3b_phase03_ablation.json`, `exp3b_phase03_summary.csv`, `exp3b.log` | Across all 8 Phase-03 windows, `V4_DIFF_cleanFalse` boosts primary recovery from `1/8` (`0/3` bright-clean) → **`6/8` (`3/3` bright-clean, `6/6` non-faint)**, cuts linker inputs `5,955` → `73` (`82×`) and linker time `205.39s` → `0.26s` (`790×`), and eliminates hidden false tracklet `1e66cac59f41` in `50eb277f`. **Independent verification (#29):** the sole "unmatched" tracklet in `99894b` is confirmed to be a real co-located known asteroid — **`(245948) 2006 SJ19`** (`V=19.78`, 5/5 members, mean Horizons sep `0.144"`, `chi2_red=0.077`) — yielding **0 false positives** across all 8 Phase-03 windows (`7` genuine asteroids recovered). |
+| **Exp 4 & 4b** — Sealed Phase-06 Package-0 Multi-Corridor & Chronology Ablation | `exp4_phase06_corridor_ablation.py`, `exp4b_exact_sealed_split.py` | `exp4_phase06_corridor_ablation.json`, `exp4.log`, `exp4b_exact_sealed_split.json`, `exp4b.log` | On the sealed Nov 23 `report.json`, uniform margins `2*(grid+bnd+pad)` account for `42.8–48.7%` (`4,528.68"` of `9,294.72"` in slot 0) of `2026-09-14:L1`'s diameter, while `2026-09-16` was already certified complete (`2,368.19"`, 1 link, 26 hypotheses). `exp4b` captures the exact `14,097`-mode family via `_STAGE_PROBE` (reproducing `L0=3,109.06"`, `L1=9,294.72"` bit-for-bit) and falsifies `N_max=4` (and `N_max=8`) under existing index-space `plan_split` + unpartitioned `_growth_factor` rules (2 over-cap leaves remain even at `N_max=8`). `exp4` shows a `~0.01"` input difference (`meas` direct vs `_measure_peaks`, `14,077` modes) admits near-range Earth-crossing modes on `2026-09-14`, blowing `_certify_leaf` up `3,482×` to `32,365,359.78"`. |
+| **Exp 5** — Full-Quadrant (`3072×3080`) Tiled Diff Blind Recovery on Window B | `exp5_full_frame_diff_demo.py` | `exp5_full_frame_diff_demo.json`, `exp5.log` | 100% blind 3×3 tiled `V4_DIFF_cleanFalse` across the full `3080×3072` quadrant of crowded Galactic-bulge Window B (`1249dd936a`, where frozen Phase 05 found `0` real objects and `1` fake tracklet from `1,392` center-tile inputs): `81` total linker inputs across all 9 tiles (`2` in center tile), `0.34s` total linking (`117.3s` end-to-end), **`0` false positives**, and **6 genuine Horizons-confirmed asteroids blindly recovered** (`99282, 47213, 30124, 60708, 408335, 112522`; `V=17.26–19.85`; mean Horizons separation `0.065–0.217"`). |
+
+## Reproduction
+
+```bash
+cd /home/aindoria/Projects/indoria-survey
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp1_known_object_forensics.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp2_ab_and_stationary_leakage.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp3b_phase03_ablation.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp4_phase06_corridor_ablation.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp4b_exact_sealed_split.py
+.venv/bin/python -u exploratory/independent-audit-2026-11-23/exp5_full_frame_diff_demo.py
+```

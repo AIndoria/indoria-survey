@@ -1,0 +1,33 @@
+Downloaded Phase-05 windows: 22, ROI-eligible objects: 11
+Running frozen Phase-02 pipeline offline on crashed window 07bb2397dcfb5b7c60b71de5 (0201b3c065)...
+  -> 07bb2397dcfb5b7c60b71de5: 0 tracklets, recovered=[] / expected=[69471], time=68.67s
+Running frozen Phase-02 pipeline offline on crashed window d32bc400db2f8b65441e6a6d (011b2e62ee)...
+  -> d32bc400db2f8b65441e6a6d: 0 tracklets, recovered=[] / expected=[126731], time=215.97s
+Running frozen Phase-02 pipeline offline on crashed window c172f57498f93e552ca4c395 (034d5b6d71)...
+  -> c172f57498f93e552ca4c395: 2 tracklets, recovered=[87205] / expected=[5796, 87205, 197680], time=139.13s
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp1_known_object_forensics.py:140: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(np.stack(ref_stack, axis=0), axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp1_known_object_forensics.py:140: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(np.stack(ref_stack, axis=0), axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp1_known_object_forensics.py:140: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(np.stack(ref_stack, axis=0), axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp1_known_object_forensics.py:140: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(np.stack(ref_stack, axis=0), axis=0)
+
+=== EXP 1 SUMMARY ===
+Elapsed: 812.27s
+ROI-eligible (11): sealed recovered = 2/11, with crashed-window offline replay = 3/11, diff-SNR>=5 in >=4 frames = 8/11
+Full-frame (84): outside ROI = 73/84, diff-SNR>=5 in >=4 frames = 51/84 (completed windows: 26)
+
+--- All 11 ROI-eligible objects ---
+obj=  5796 V=17.12 maglim=20.45 win=failed  med_raw_snr= 91.56 med_diff_snr= 99.17 diff>=5:6/6 sealed=0/0/False replay=False
+obj= 69471 V=18.01 maglim=20.46 win=failed  med_raw_snr= 44.14 med_diff_snr= 45.53 diff>=5:6/6 sealed=0/0/False replay=False
+obj= 34595 V=18.39 maglim=20.005 win=success med_raw_snr=  24.7 med_diff_snr= 23.62 diff>=5:6/6 sealed=6/5/True replay=None
+obj= 10873 V=18.46 maglim=20.52 win=success med_raw_snr= 36.08 med_diff_snr= 35.09 diff>=5:6/6 sealed=6/5/True replay=None
+obj=126731 V=19.42 maglim=20.715 win=failed  med_raw_snr= 13.04 med_diff_snr= 11.29 diff>=5:6/6 sealed=0/0/False replay=False
+obj= 87205 V=19.43 maglim=20.45 win=failed  med_raw_snr= 15.36 med_diff_snr= 14.07 diff>=5:6/6 sealed=0/0/False replay=True
+obj=197680 V=19.56 maglim=20.45 win=failed  med_raw_snr= 19.67 med_diff_snr= 10.91 diff>=5:4/6 sealed=0/0/False replay=False
+obj=102626 V=19.77 maglim=20.445 win=success med_raw_snr=   6.8 med_diff_snr=  6.14 diff>=5:5/6 sealed=4/3/False replay=None
+obj=213623 V=21.00 maglim=20.405 win=success med_raw_snr=  1.42 med_diff_snr=  2.79 diff>=5:0/6 sealed=0/0/False replay=None
+obj=415882 V=21.21 maglim=20.76 win=success med_raw_snr=  4.89 med_diff_snr=  5.18 diff>=5:3/6 sealed=0/0/False replay=None
+obj=771444 V=21.42 maglim=20.25 win=success med_raw_snr=  1.12 med_diff_snr=  1.27 diff>=5:0/6 sealed=0/0/False replay=None

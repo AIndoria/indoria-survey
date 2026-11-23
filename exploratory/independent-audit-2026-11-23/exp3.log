@@ -1,0 +1,104 @@
+
+=== [A_false] case=8725c120771c09b0c11e20d8 expected_roi_elig=[] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=11972 t=404.91s st=retained_frozen    rec=[] unm=1
+  V2_R3_pixel_veto           li=11972 t=404.91s st=retained_frozen+R3 rec=[] unm=0
+  V1_R1_allrow_veto          li= 1033 t= 35.12s st=ok                 rec=[] unm=0
+  V3_R4_merged_plus_R1_R3    li= 1631 t= 45.28s st=linking_capacity_exceeded:deadline rec=[] unm=0
+  V4_DIFF_cleanFalse         li=    1 t=  0.00s st=ok                 rec=[] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li= 1179 t= 45.09s st=linking_capacity_exceeded:deadline rec=[] unm=0
+
+=== [B_false] case=1249dd936a4c5c5c93c1ca49 expected_roi_elig=[213623] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=12851 t= 93.19s st=retained_frozen    rec=[] unm=1
+  V2_R3_pixel_veto           li=12851 t= 93.19s st=retained_frozen+R3 rec=[] unm=0
+  V1_R1_allrow_veto          li=  743 t= 21.17s st=ok                 rec=[] unm=0
+  V3_R4_merged_plus_R1_R3    li= 1344 t= 45.12s st=linking_capacity_exceeded:deadline rec=[] unm=0
+  V4_DIFF_cleanFalse         li=    2 t=  0.00s st=ok                 rec=[] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li= 1330 t= 45.12s st=linking_capacity_exceeded:deadline rec=[] unm=0
+
+=== [K1_34595] case=df187a8f9c6a08f8e9a54d10 expected_roi_elig=[34595] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li= 5406 t=  1.67s st=retained_frozen    rec=[34595] unm=0
+  V2_R3_pixel_veto           li= 5406 t=  1.67s st=retained_frozen+R3 rec=[] unm=0
+  V1_R1_allrow_veto          li=  122 t=  0.60s st=ok                 rec=[34595] unm=0
+  V3_R4_merged_plus_R1_R3    li=  149 t=  0.89s st=ok                 rec=[] unm=0
+  V4_DIFF_cleanFalse         li=    8 t=  0.06s st=ok                 rec=[34595] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=   92 t=  0.28s st=ok                 rec=[34595] unm=0
+
+=== [K2_10873] case=ba15a8a9c1aeefe65824c41f expected_roi_elig=[10873] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li= 5622 t=  2.11s st=retained_frozen    rec=[10873] unm=0
+  V2_R3_pixel_veto           li= 5622 t=  2.11s st=retained_frozen+R3 rec=[10873] unm=0
+  V1_R1_allrow_veto          li=  142 t=  0.56s st=ok                 rec=[10873] unm=0
+  V3_R4_merged_plus_R1_R3    li=  171 t=  0.94s st=ok                 rec=[10873] unm=0
+  V4_DIFF_cleanFalse         li=    7 t=  0.06s st=ok                 rec=[10873] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  143 t=  0.72s st=ok                 rec=[10873] unm=0
+
+=== [M_102626] case=dd3624eb35427260cd90c1d4 expected_roi_elig=[102626] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  894 t=  0.16s st=retained_frozen    rec=[] unm=0
+  V2_R3_pixel_veto           li=  894 t=  0.16s st=retained_frozen+R3 rec=[] unm=0
+  V1_R1_allrow_veto          li=   41 t=  0.05s st=ok                 rec=[] unm=0
+  V3_R4_merged_plus_R1_R3    li=   41 t=  0.05s st=ok                 rec=[] unm=0
+  V4_DIFF_cleanFalse         li=    3 t=  0.00s st=ok                 rec=[] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=   42 t=  0.06s st=ok                 rec=[102626] unm=0
+
+=== [C1_69471] case=07bb2397dcfb5b7c60b71de5 expected_roi_elig=[69471] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  553 t=  9.72s st=ok                 rec=[] unm=0
+  V2_R3_pixel_veto           li=  553 t=  9.72s st=ok                 rec=[] unm=0
+  V1_R1_allrow_veto          li=  254 t=  1.40s st=ok                 rec=[] unm=0
+  V3_R4_merged_plus_R1_R3    li=  347 t=  2.61s st=ok                 rec=[69471] unm=0
+  V4_DIFF_cleanFalse         li=   18 t=  0.07s st=ok                 rec=[69471] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  271 t=  2.26s st=ok                 rec=[69471] unm=0
+
+=== [C2_126731] case=d32bc400db2f8b65441e6a6d expected_roi_elig=[126731] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  743 t= 31.92s st=ok                 rec=[] unm=0
+  V2_R3_pixel_veto           li=  743 t= 31.92s st=ok                 rec=[] unm=0
+  V1_R1_allrow_veto          li=  364 t=  6.59s st=ok                 rec=[] unm=0
+  V3_R4_merged_plus_R1_R3    li=  940 t= 45.06s st=linking_capacity_exceeded:deadline rec=[] unm=0
+  V4_DIFF_cleanFalse         li=   10 t=  0.03s st=ok                 rec=[126731] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  907 t= 45.06s st=linking_capacity_exceeded:deadline rec=[] unm=0
+
+=== [C3_5796_3obj] case=c172f57498f93e552ca4c395 expected_roi_elig=[5796, 87205, 197680] ===
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:310: RuntimeWarning: All-NaN slice encountered
+  med_all = np.nanmedian(stack, axis=0)
+/home/aindoria/Projects/indoria-survey/exploratory/independent-audit-2026-11-23/exp3_pipeline_remedies_ablation.py:330: RuntimeWarning: All-NaN slice encountered
+  ref_med = np.nanmedian(others, axis=0)
+  V0_baseline                li=  639 t= 16.17s st=ok                 rec=[87205] unm=0
+  V2_R3_pixel_veto           li=  639 t= 16.17s st=ok                 rec=[87205] unm=0
+  V1_R1_allrow_veto          li=  338 t=  3.78s st=ok                 rec=[87205] unm=0
+  V3_R4_merged_plus_R1_R3    li=  627 t= 14.00s st=ok                 rec=[87205] unm=0
+  V4_DIFF_cleanFalse         li=   15 t=  0.11s st=ok                 rec=[5796, 87205] unm=0
+  V5_RAW_cleanFalse_R4_R1_R3 li=  616 t= 13.70s st=ok                 rec=[87205] unm=0
+
+=== EXP 3 AGGREGATE BY VARIANT (8 REAL PHASE-05 WINDOWS) ===
+V0_baseline               sum_li=38680 sum_pairs=  2891157 sum_link_s=559.86s rec=3 ([10873, 34595, 87205]) unmatched=2
+V2_R3_pixel_veto          sum_li=38680 sum_pairs=  2891157 sum_link_s=559.86s rec=2 ([10873, 87205]) unmatched=0
+V1_R1_allrow_veto         sum_li= 3037 sum_pairs=   613258 sum_link_s= 69.28s rec=3 ([10873, 34595, 87205]) unmatched=0
+V3_R4_merged_plus_R1_R3   sum_li= 5250 sum_pairs=   141132 sum_link_s=153.94s rec=3 ([10873, 69471, 87205]) unmatched=0
+V4_DIFF_cleanFalse        sum_li=   64 sum_pairs=      210 sum_link_s=  0.33s rec=6 ([5796, 10873, 34595, 69471, 87205, 126731]) unmatched=0
+V5_RAW_cleanFalse_R4_R1_R3 sum_li= 4580 sum_pairs=   126536 sum_link_s=152.29s rec=5 ([10873, 34595, 69471, 87205, 102626]) unmatched=0

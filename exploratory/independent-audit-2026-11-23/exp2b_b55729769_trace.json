@@ -1,0 +1,277 @@
+{
+  "target": "B_55729769",
+  "ra_deg": 283.34400641819633,
+  "dec_deg": -26.64087278230802,
+  "per_exposure": [
+    {
+      "exposure_id": "55728674",
+      "target_roi_xy": [
+        749.38,
+        483.53
+      ],
+      "local_sub_val": 277.9,
+      "local_rms": 8.58,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 2141,
+        "x": 772.0,
+        "y": 498.43,
+        "dist_px": 27.084,
+        "npix": 931,
+        "flag": 0,
+        "peak": 42136.4,
+        "cpeak": 14456.4,
+        "flux": 378431.3
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3783,
+        "x": 772.0,
+        "y": 498.43,
+        "dist_px": 27.084,
+        "npix": 931,
+        "flag": 0,
+        "peak": 42136.4,
+        "cpeak": 14456.4,
+        "flux": 378431.3
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 9.117,
+        "x": 750.34,
+        "y": 492.59,
+        "npix": 15,
+        "flag": 0,
+        "peak": 94.8
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 9.117,
+        "flag": 0,
+        "peak": 94.8
+      }
+    },
+    {
+      "exposure_id": "55729222",
+      "target_roi_xy": [
+        749.15,
+        483.76
+      ],
+      "local_sub_val": 405.6,
+      "local_rms": 8.75,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 2070,
+        "x": 749.13,
+        "y": 483.78,
+        "dist_px": 0.034,
+        "npix": 35,
+        "flag": 1,
+        "peak": 405.6,
+        "cpeak": 211.3,
+        "flux": 1982.9
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3588,
+        "x": 749.13,
+        "y": 483.78,
+        "dist_px": 0.034,
+        "npix": 35,
+        "flag": 1,
+        "peak": 405.6,
+        "cpeak": 211.3,
+        "flux": 1982.9
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 0.034,
+        "x": 749.13,
+        "y": 483.78,
+        "npix": 35,
+        "flag": 1,
+        "peak": 405.6
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 0.034,
+        "flag": 1,
+        "peak": 405.6
+      }
+    },
+    {
+      "exposure_id": "55729769",
+      "target_roi_xy": [
+        749.57,
+        483.47
+      ],
+      "local_sub_val": 240.5,
+      "local_rms": 8.77,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 2008,
+        "x": 749.72,
+        "y": 483.53,
+        "dist_px": 0.161,
+        "npix": 28,
+        "flag": 0,
+        "peak": 369.8,
+        "cpeak": 196.2,
+        "flux": 1862.8
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3540,
+        "x": 749.72,
+        "y": 483.53,
+        "dist_px": 0.161,
+        "npix": 28,
+        "flag": 0,
+        "peak": 369.8,
+        "cpeak": 196.2,
+        "flux": 1862.8
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 0.161,
+        "x": 749.72,
+        "y": 483.53,
+        "npix": 28,
+        "flag": 0,
+        "peak": 369.8
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 0.161,
+        "flag": 0,
+        "peak": 369.8
+      }
+    },
+    {
+      "exposure_id": "55730362",
+      "target_roi_xy": [
+        749.86,
+        483.76
+      ],
+      "local_sub_val": 415.9,
+      "local_rms": 8.65,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 2211,
+        "x": 772.2,
+        "y": 498.78,
+        "dist_px": 26.922,
+        "npix": 897,
+        "flag": 0,
+        "peak": 39596.9,
+        "cpeak": 17262.2,
+        "flux": 432787.6
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3863,
+        "x": 772.2,
+        "y": 498.78,
+        "dist_px": 26.922,
+        "npix": 897,
+        "flag": 0,
+        "peak": 39596.9,
+        "cpeak": 17262.2,
+        "flux": 432787.6
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 9.231,
+        "x": 745.69,
+        "y": 492.0,
+        "npix": 7,
+        "flag": 0,
+        "peak": 58.5
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 9.231,
+        "flag": 0,
+        "peak": 58.5
+      }
+    },
+    {
+      "exposure_id": "55730909",
+      "target_roi_xy": [
+        749.49,
+        483.67
+      ],
+      "local_sub_val": 301.3,
+      "local_rms": 8.86,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 2091,
+        "x": 771.93,
+        "y": 498.43,
+        "dist_px": 26.861,
+        "npix": 898,
+        "flag": 0,
+        "peak": 34720.4,
+        "cpeak": 11492.7,
+        "flux": 388109.2
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3636,
+        "x": 771.93,
+        "y": 498.43,
+        "dist_px": 26.861,
+        "npix": 898,
+        "flag": 0,
+        "peak": 34720.4,
+        "cpeak": 11492.7,
+        "flux": 388109.2
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 8.861,
+        "x": 749.29,
+        "y": 492.52,
+        "npix": 24,
+        "flag": 0,
+        "peak": 75.7
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 8.861,
+        "flag": 0,
+        "peak": 75.7
+      }
+    },
+    {
+      "exposure_id": "55731458",
+      "target_roi_xy": [
+        749.18,
+        483.91
+      ],
+      "local_sub_val": 318.3,
+      "local_rms": 9.1,
+      "bad_mask_at_pixel": false,
+      "seg_obj_clean": {
+        "seg_label": 1979,
+        "x": 771.47,
+        "y": 498.8,
+        "dist_px": 26.806,
+        "npix": 958,
+        "flag": 0,
+        "peak": 38148.6,
+        "cpeak": 13791.8,
+        "flux": 396947.8
+      },
+      "seg_obj_noclean": {
+        "seg_label": 3498,
+        "x": 771.47,
+        "y": 498.8,
+        "dist_px": 26.806,
+        "npix": 958,
+        "flag": 0,
+        "peak": 38148.6,
+        "cpeak": 13791.8,
+        "flux": 396947.8
+      },
+      "nearest_noclean_any_dist": {
+        "dist_px": 8.889,
+        "x": 745.15,
+        "y": 491.83,
+        "npix": 6,
+        "flag": 0,
+        "peak": 40.6
+      },
+      "nearest_deblend_0001_noclean": {
+        "dist_px": 8.889,
+        "flag": 0,
+        "peak": 40.6
+      }
+    }
+  ]
+}
