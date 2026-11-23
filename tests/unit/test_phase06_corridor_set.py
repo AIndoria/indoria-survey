@@ -140,7 +140,7 @@ def test_cross_cut_neighbour_is_charged_to_both_leaves():
 
 def test_artificial_cut_creates_no_boundary_allowance_but_true_edges_do():
     result = build(_cut_gap_geometry())
-    lower, upper = result.leaves
+    lower, _upper = result.leaves
     for leaf in result.leaves:
         slot = leaf.slots[0]
         # True retained-family edge displacement is SPLIT; the cut gap (1300) must not appear.
