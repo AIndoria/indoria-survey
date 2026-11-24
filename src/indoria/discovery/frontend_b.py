@@ -106,6 +106,8 @@ def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig 
             per_exposure[e.exposure_id].extend(owned)
             tot = accounting[e.exposure_id]
             tot.sep_objects += acct.sep_objects
+            tot.invalid_rms_masked_pixels += acct.invalid_rms_masked_pixels
+            tot.invalid_rms_masked_pixels += acct.invalid_rms_masked_pixels
             for k, v in acct.dropped.items():
                 tot.dropped[k] = tot.dropped.get(k, 0) + v
             tile_log.append({"exposure": e.exposure_id, "tile": tile.name, "owned": len(owned)})
@@ -143,6 +145,6 @@ def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig 
     return fa.ArmAResult(
         "B", detections, stat_ids, len(groups), link_input, result, [], tile_log, coverage,
         {k: {"sep_objects": v.sep_objects, "detections": v.detections, "eligible": v.eligible, "dropped": v.dropped,
-             "reasons": v.reasons} for k, v in accounting.items()},
+             "reasons": v.reasons, "invalid_rms_masked_pixels": v.invalid_rms_masked_pixels} for k, v in accounting.items()},
         timings, fa._peak_rss(), sha, [e.exposure_id for e in usable],
     )

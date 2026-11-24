@@ -42,6 +42,7 @@ class ExtractionAccounting:
     dropped: dict[str, int] = field(default_factory=dict)
     dropped_objects: list[dict] = field(default_factory=list)
     reasons: dict[str, int] = field(default_factory=dict)
+    invalid_rms_masked_pixels: int = 0
 
     def drop(self, reason: str, x: float, y: float, snr: float | None = None) -> None:
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
@@ -96,9 +97,18 @@ def extract_difference_detections(
     ox, oy = origin_xy
     background = sep.Background(data, mask=bad, bw=cfg.background_mesh_px, bh=cfg.background_mesh_px)
     rms = np.ascontiguousarray(background.rms().astype(np.float64))
-    if np.any(~np.isfinite(rms)) or np.any(rms <= 0):
-        raise ValueError("invalid background rms")
-    sub = np.ascontiguousarray(data - background.back().astype(np.float64))
+    back = background.back().astype(np.float64)
+    invalid_rms = ~np.isfinite(rms) | (rms <= 0) | ~np.isfinite(back)
+    if invalid_rms.all():
+        raise ValueError("invalid background rms everywhere")
+    if invalid_rms.any():
+        # Mesh cells that are entirely masked (large NaN/bad regions in archive differences) carry no
+        # background estimate. They are masked, never filled with signal, and counted.
+        acct.invalid_rms_masked_pixels += int(invalid_rms.sum())
+        bad = bad | invalid_rms
+        rms = np.where(invalid_rms, float(np.median(rms[~invalid_rms])), rms)
+        back = np.where(invalid_rms, 0.0, back)
+    sub = np.ascontiguousarray(np.where(invalid_rms, 0.0, data - back))
     kernel = np.array(cfg.filter_kernel, dtype=np.float64) / cfg.filter_kernel_divisor
     objects = sep.extract(
         sub, cfg.threshold_sigma, err=rms, mask=bad, minarea=cfg.min_area_px,

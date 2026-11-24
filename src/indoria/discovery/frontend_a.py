@@ -133,6 +133,7 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
             kept[exp.exposure_id] = {"extracted": len(found), "owned": len(owned)}
             total = accounting[exp.exposure_id]
             total.sep_objects += acct.sep_objects
+            total.invalid_rms_masked_pixels += acct.invalid_rms_masked_pixels
             for key, value in acct.dropped.items():
                 total.dropped[key] = total.dropped.get(key, 0) + value
         tile_log.append({"tile": tile.name, "core": tile.core, "outer": tile.outer, "per_exposure": kept,
@@ -176,6 +177,6 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
     return ArmAResult(
         "A", detections, stat_ids, len(groups), link_input, result, scales, tile_log, coverage,
         {k: {"sep_objects": v.sep_objects, "detections": v.detections, "eligible": v.eligible,
-             "dropped": v.dropped, "reasons": v.reasons} for k, v in accounting.items()},
+             "dropped": v.dropped, "reasons": v.reasons, "invalid_rms_masked_pixels": v.invalid_rms_masked_pixels} for k, v in accounting.items()},
         timings, _peak_rss(), sha, [e.exposure_id for e in prepared],
     )
