@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
-from indoria.discovery import linker
+from indoria.discovery import linker, metadata
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SELECTION_RULE_ID, SelectionRule
 
@@ -39,6 +39,9 @@ def main() -> None:
     ap.add_argument("--plandoc", required=True)
     ap.add_argument("--resources", required=True)
     ap.add_argument("--retrospective", required=True)
+    ap.add_argument("--exclusions", required=True)
+    ap.add_argument("--provider-validation", required=True)
+    ap.add_argument("--supersedes", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs")
@@ -47,15 +50,33 @@ def main() -> None:
     base = git("merge-base", "HEAD", "main")
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v1",
+        "schema": "indoria-discovery-preexecution-freeze-v2",
+        "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
                  "historical_code_modified": bool(historical_diff), "historical_diff_stat": historical_diff},
         "configuration": {"sha256": FROZEN.sha256(), "values": asdict(FROZEN)},
         "linker_defect_fixes": list(linker.DEFECT_FIXES),
         "selection": {"rule_id": SELECTION_RULE_ID, "rule": asdict(SelectionRule()),
-                      "seed": "SHA-256 of this freeze package file after review approval (never chosen before)",
-                      "inputs": "IRSA ZTF exposure metadata only; no pixels, catalogs, truth or candidate outcomes"},
+                      "seed": "SHA-256 of the approved freeze package file (the seed is derived by the runner, never supplied)",
+                      "inputs": "IRSA ZTF exposure metadata only; no pixels, catalogs, truth or candidate outcomes",
+                      "metadata": {"endpoint": metadata.TAP_URL, "table": metadata.TABLE, "columns": list(metadata.COLUMNS),
+                                   "ccds": list(metadata.CENTRAL_CCDS), "qid": 1, "chunk_days": metadata.CHUNK_DAYS,
+                                   "dec_prefilter": list(metadata.DEC_BAND),
+                                   "adql_template": metadata.build_adql(SelectionRule(), 0.0, 1.0),
+                                   "canonicalisation": "numeric columns fixed-decimal, rows sorted by (obsjd, field, ccdid, qid, pid), "
+                                                       "malformed rows rejected with reasons, duplicates resolved to the smallest pid"},
+                      "exclusion_manifest_sha256": json.loads(Path(args.exclusions).read_text())["sha256"],
+                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill"},
+        "production_runner": {"entry_point": "tools/run_discovery_benchmark.py", "entry_point_sha256": sha(ROOT / "tools/run_discovery_benchmark.py"),
+                              "modules": {p.name: sha(p) for p in sorted((ROOT / "src/indoria/discovery").glob("*.py"))},
+                              "authorisation": "requires an authorisation record naming this exact package SHA-256 and the frozen code commit",
+                              "per_window_process": True, "offline_fixture_mode_tested": True},
+        "truth": {"provider": "indoria.discovery.truth_provider.SkybotTruthProvider",
+                  "classes": ["numbered_asteroid", "provisional_asteroid", "comet"],
+                  "artificial_objects": "ArtificialObjectProvider: final-candidate-disposition only; ships as NOT_CHECKED; never a gate input",
+                  "coverage_rule": "WindowTruth.coverage_complete defaults False; only a fully certified provider run sets it; incomplete truth => INCONCLUSIVE",
+                  "validation_against_horizons_inventory_sha256": sha(Path(args.provider_validation))},
         "acceptance_thresholds": json.loads(Path(args.acceptance).read_text()),
         "development_regression": {"summary_file_sha256": sha(Path(args.regression_summary)),
                                    "note": "development data only; never prospective validation"},
