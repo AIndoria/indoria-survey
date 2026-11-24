@@ -37,7 +37,7 @@ def test_packet_separates_a_real_mover_from_a_stationary_chain(tmp_path):
     summary = build_candidate_packet(exposures, result, cand, tmp_path)
     names = set(summary["files"])
     assert {"fixed-position-raw.png", "fixed-position-diff.png", "fixed-position-measurements.csv",
-            "fixed-position-blink-row1.gif", "packet-summary.json"} <= names
+            "fixed-position-blink-first-row.gif", "packet-summary.json"} <= names
     for row in summary["rows"]:
         assert row["own_epoch_diff_snr"] > 8.0
         assert row["median_other_epoch_diff_snr"] < 4.0

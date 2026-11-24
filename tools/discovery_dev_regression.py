@@ -114,7 +114,7 @@ def main() -> None:
     manifest = {"windows": [{"label": lab, "window_id": results[DEV_WINDOWS[lab]], "case_id": DEV_WINDOWS[lab]} for lab in args.windows],
                 "kind": "development-regression"}
     selection_sha = records.sha256_text(records.canonical(manifest))
-    prepared_by_window, resources = {}, {}
+    prepared_by_window, resources, packet_errors = {}, {}, []
     for w in manifest["windows"]:
         t0 = time.monotonic()
         prepared = load_prepared_window(ROOT, observation_set(w["case_id"]))
@@ -144,7 +144,10 @@ def main() -> None:
                     continue
                 lookup = {d.detection_id: d for d in res.detections}
                 for t in res.link.tracklets:
-                    build_candidate_packet(prepared, res, records.candidate_row(t, lookup), out / "packets" / arm / w["label"])
+                    try:
+                        build_candidate_packet(prepared, res, records.candidate_row(t, lookup), out / "packets" / arm / w["label"])
+                    except Exception as err:  # reported, never silent; packets are evidence, not discovery
+                        packet_errors.append({"window": w["label"], "arm": arm, "error": repr(err)})
         print(w["label"], "sealed in", resources[w["label"]]["seconds"], "s", flush=True)
     # ---- truth opens only now
     gate = TruthGate(out / "sealed", manifest)
@@ -158,7 +161,7 @@ def main() -> None:
             scores[(w["label"], arm)] = scoring.score_window(payload, truth[w["window_id"]])
     summary = {arm: scoring.summarize([s for (lab, a), s in scores.items() if a == arm]) for arm in "AB"}
     (out / "dev-regression-summary.json").write_text(json.dumps(
-        {"selection_manifest_sha256": selection_sha, "config_sha256": FROZEN.sha256(), "resources": resources,
+        {"selection_manifest_sha256": selection_sha, "config_sha256": FROZEN.sha256(), "resources": resources, "packet_errors": packet_errors,
          "summary": summary, "per_window": {f"{lab}.{arm}": s for (lab, arm), s in scores.items()}}, indent=1, default=float))
     print(json.dumps(summary, indent=1, default=float))
 

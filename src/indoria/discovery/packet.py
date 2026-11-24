@@ -129,9 +129,10 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
                              (gap + k * (cw + gap), gap + r * (cw + gap)))
             canvas.save(out_dir / f"{name}.png")
         frames = []
-        for k, e in enumerate(prepared):  # unmarked blink of the first member's fixed sky position
-            frames.append(Image.fromarray(_u8(cut_raw[(0, k)], lo, hi)).convert("RGB").resize((328, 328), Image.NEAREST))
-        frames[0].save(out_dir / "fixed-position-blink-row1.gif", save_all=True, append_images=frames[1:], duration=700, loop=0)
+        first_row = min(r for r, _ in cut_raw)
+        for k, e in enumerate(prepared):  # unmarked blink of the first measurable member position
+            frames.append(Image.fromarray(_u8(cut_raw[(first_row, k)], lo, hi)).convert("RGB").resize((328, 328), Image.NEAREST))
+        frames[0].save(out_dir / "fixed-position-blink-first-row.gif", save_all=True, append_images=frames[1:], duration=700, loop=0)
     with open(out_dir / "fixed-position-measurements.csv", "w", newline="") as f:
         cols = sorted({k for x in measured for k in x})
         w = csv.DictWriter(f, fieldnames=cols)
