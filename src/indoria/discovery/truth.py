@@ -36,4 +36,6 @@ class WindowTruth:
     # exposure_id -> bool per object key: object lies inside the usable quadrant footprint
     in_footprint: dict = field(default_factory=dict)
     sources_queried: tuple[str, ...] = ()
-    coverage_complete: bool = True
+    # Never defaults to complete: only a provider that certified every required query may set it.
+    coverage_complete: bool = False
+    coverage_certificate: dict = field(default_factory=dict)

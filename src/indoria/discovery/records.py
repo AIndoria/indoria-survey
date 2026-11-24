@@ -54,7 +54,7 @@ def build_arm_payload(arm: str, window_id: str, result, *, include_detection_row
     link = result.link
     return {
         "arm": arm, "window_id": window_id, "config_sha256": result.config_sha256,
-        "exposures": result.exposures,
+        "status": "EXECUTED", "exposures": result.exposures, "usable_exposure_ids": list(result.exposures),
         "detections": [detection_row(d) for d in result.detections] if include_detection_rows else [],
         "detection_count": len(result.detections),
         "stationary_flagged": len(result.stationary_ids),

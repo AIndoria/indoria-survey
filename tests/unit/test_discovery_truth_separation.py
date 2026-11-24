@@ -138,7 +138,7 @@ def _track_payload(window, positions, *, ids_prefix="t", flag_ineligible=()):
 
 def _truth(window_id, exposures, objects):
     inside = {o.key: {e: True for e in exposures} for o in objects}
-    return WindowTruth(window_id, tuple(objects), exposures, inside, ("test",), True)
+    return WindowTruth(window_id, tuple(objects), exposures, inside, ("test",), True, {"certified": True})
 
 
 def _obj(key, kind, v, start, step, exposures):
@@ -158,7 +158,7 @@ def test_known_object_kinds_are_validated_and_recovered():
         d, c = _track_payload(ex, o.positions, ids_prefix=o.key)
         dets += d
         cands.append(c)
-    payload = {"arm": "A", "window_id": "w", "detections": dets, "candidates": cands}
+    payload = {"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": dets, "candidates": cands}
     score = scoring.score_window(payload, _truth("w", ex, objs))
     rec = {o["key"]: o["recovered_by_candidate"] for o in score["objects"]}
     assert rec["num:1"] and rec["prov:2"] and rec["comet:3"] is None
@@ -178,10 +178,10 @@ def test_unmatched_candidates_are_counted_in_every_window_not_only_one():
         d, c = _track_payload(ex, obj.positions, ids_prefix="k")
         far = {e: (151.0 + 1e-3 * k, 21.0) for k, e in enumerate(ex)}  # nowhere near any known object
         d2, c2 = _track_payload(ex, far, ids_prefix="u")
-        scores.append(scoring.score_window({"arm": "A", "window_id": w, "detections": d + d2, "candidates": [c, c2]},
+        scores.append(scoring.score_window({"arm": "A", "window_id": w, "usable_exposure_ids": list(ex), "detections": d + d2, "candidates": [c, c2]},
                                            _truth(w, ex, [obj])))
-    assert [s["candidates_unmatched"] for s in scores] == [1, 1, 1]
-    assert scoring.summarize(scores)["candidates_unmatched"] == 3
+    assert [s["candidates_unresolved"] for s in scores] == [1, 1, 1]
+    assert scoring.summarize(scores)["candidates_unresolved"] == 3
 
 
 def test_legacy_phase03_scorer_defect_is_still_present_for_reproducibility():
@@ -195,7 +195,7 @@ def test_raw_and_eligible_metrics_are_distinct_and_named_for_what_they_count():
     ex = _window()
     obj = _obj("num:1", "numbered_asteroid", 17.0, 0.0, 1e-3, ex)
     d, c = _track_payload(ex, obj.positions, ids_prefix="k", flag_ineligible=(0, 1))
-    score = scoring.score_window({"arm": "A", "window_id": "w", "detections": d, "candidates": [c]},
+    score = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": d, "candidates": [c]},
                                  _truth("w", ex, [obj]))
     row = score["objects"][0]
     assert row["raw_extraction_appearances"] == 5
@@ -211,8 +211,8 @@ def test_raw_and_eligible_metrics_are_distinct_and_named_for_what_they_count():
 def test_ineligible_objects_are_reported_not_dropped():
     ex = _window()
     short = _obj("num:9", "numbered_asteroid", 17.0, 0.0, 1e-3, {k: v for k, v in list(ex.items())[:3]})
-    truth = WindowTruth("w", (short,), ex, {"num:9": {e: True for e in ex}}, ("test",), True)
-    score = scoring.score_window({"arm": "A", "window_id": "w", "detections": [], "candidates": []}, truth)
+    truth = WindowTruth("w", (short,), ex, {"num:9": {e: True for e in ex}}, ("test",), True, {"certified": True})
+    score = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": [], "candidates": []}, truth)
     assert score["objects"][0]["eligible"] is False
     assert score["objects"][0]["ineligible_reason"] == "fewer_than_4_footprint_appearances"
     assert scoring.summarize([score])["known_objects_ineligible"] == 1
@@ -225,6 +225,67 @@ def test_tracklet_must_meet_purity_and_span_to_count_as_a_recovery():
     d, c = _track_payload(ex, obj.positions, ids_prefix="k")
     for k in (2, 3, 4):
         d[k]["ra_deg"] += 0.05
-    score = scoring.score_window({"arm": "A", "window_id": "w", "detections": d, "candidates": [c]}, _truth("w", ex, [obj]))
+    score = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": d, "candidates": [c]}, _truth("w", ex, [obj]))
     assert score["objects"][0]["recovered_by_candidate"] is None
     assert json.dumps(score)  # JSON-serialisable
+
+
+# ---------------------------------------------------------------- amended semantics -------------
+def test_truth_coverage_never_defaults_to_complete():
+    assert WindowTruth("w", ()).coverage_complete is False
+
+
+def test_false_four_member_tracklet_with_one_accidental_overlap_stays_unresolved():
+    ex = _window()
+    obj = _obj("num:1", "numbered_asteroid", 17.0, 0.0, 1e-3, ex)
+    far = {e: (151.0 + 1e-3 * k, 21.0) for k, e in enumerate(ex)}
+    d, c = _track_payload(ex, far, ids_prefix="u")
+    # exactly one member lands within 2 arcsec of the known object at its epoch
+    first = next(iter(ex))
+    d[0]["ra_deg"], d[0]["dec_deg"] = obj.positions[first][0] + 0.0002, obj.positions[first][1]
+    score = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": d, "candidates": [c]},
+                                 _truth("w", ex, [obj]))
+    assert score["candidates_matched_known"] == 0 and score["candidates_unresolved"] == 1
+    assert score["partial_overlap_candidate_ids"] == [c["candidate_id"]]
+    assert score["unresolved_breakdown"]["partial_known_object_overlap"] == 1
+    assert scoring.summarize([score])["candidates_partial_overlap"] == 1
+
+
+def test_duplicate_conflicting_candidates_around_one_object_leave_one_unresolved():
+    ex = _window()
+    obj = _obj("num:1", "numbered_asteroid", 17.0, 0.0, 1e-3, ex)
+    d1, c1 = _track_payload(ex, obj.positions, ids_prefix="a")
+    d2, c2 = _track_payload(ex, obj.positions, ids_prefix="b")
+    score = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": d1 + d2, "candidates": [c1, c2]},
+                                 _truth("w", ex, [obj]))
+    assert score["candidates_matched_known"] == 1 and score["candidates_unresolved"] == 1
+    assert score["unresolved_breakdown"]["qualifying_but_unassigned_conflict"] == 1
+    assert len(score["qualifying_unassigned_candidate_ids"]) == 1
+
+
+
+
+def test_object_eligibility_is_projected_onto_the_arms_usable_exposures():
+    ex = {f"e{k}": 61000.0 + 10 * k / 1440.0 for k in range(6)}
+    obj = _obj("num:1", "numbered_asteroid", 17.0, 0.0, 1e-3, ex)
+    truth = _truth("w", ex, [obj])
+    keys = list(ex)
+    for usable, eligible in (((0, 1, 2, 3, 4, 5), True), ((0, 1, 2, 3, 4), True), ((0, 1, 2, 3), True), ((0, 1, 2), False)):
+        score = scoring.score_window({"arm": "B", "window_id": "w", "usable_exposure_ids": [keys[i] for i in usable],
+                                      "detections": [], "candidates": []}, truth)
+        row = score["objects"][0]
+        assert row["eligible"] is eligible and row["footprint_appearances"] == len(usable)
+    # four usable exposures spanning under 20 minutes are ineligible even though the full window is not
+    short = {f"s{k}": 61000.0 + 4 * k / 1440.0 for k in range(6)}
+    o2 = _obj("num:2", "numbered_asteroid", 17.0, 0.0, 1e-3, short)
+    t2 = _truth("w2", short, [o2])
+    s2 = scoring.score_window({"arm": "B", "window_id": "w2", "usable_exposure_ids": list(short)[:4], "detections": [], "candidates": []}, t2)
+    assert s2["objects"][0]["ineligible_reason"] == "span_below_20_min"
+
+
+def test_rate_gate_uses_usable_exposures_only():
+    ex = {f"e{k}": 61000.0 + 10 * k / 1440.0 for k in range(6)}
+    slow = _obj("num:1", "numbered_asteroid", 17.0, 0.0, 1e-6, ex)  # essentially stationary
+    truth = _truth("w", ex, [slow])
+    s = scoring.score_window({"arm": "A", "window_id": "w", "usable_exposure_ids": list(ex), "detections": [], "candidates": []}, truth)
+    assert s["objects"][0]["ineligible_reason"] == "rate_outside_0.3_30_arcsec_min"

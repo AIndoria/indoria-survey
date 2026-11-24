@@ -132,7 +132,7 @@ def main() -> None:
         for arm, res in (("A", res_a), ("B", res_b)):
             if isinstance(res, dict):  # arm unavailable: recorded, never substituted
                 seal_arm_output(out / "sealed", arm, w["window_id"], {"arm": arm, "window_id": w["window_id"], "config_sha256": FROZEN.sha256(),
-                                "unavailable": res, "detections": [], "candidates": []}, selection_sha)
+                                "status": "ARM_B_UNAVAILABLE", "unavailable": res, "usable_exposure_ids": [], "detections": [], "candidates": []}, selection_sha)
             else:
                 seal_arm_output(out / "sealed", arm, w["window_id"], build_arm_payload(arm, w["window_id"], res), selection_sha)
         resources[w["label"]] = {"seconds": round(time.monotonic() - t0, 1),

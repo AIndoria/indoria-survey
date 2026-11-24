@@ -22,6 +22,7 @@ from indoria.discovery.differencing import (
     warp,
 )
 from indoria.discovery.extraction import ExtractionAccounting, extract_difference_detections, renumber
+from indoria.discovery.registration import measure_registration
 from indoria.discovery.tiling import Tile, coverage_report, plan_tiles
 from indoria.motion.extract import Detection
 
@@ -42,6 +43,7 @@ class ArmAResult:
     peak_rss_bytes: int
     config_sha256: str
     exposures: list[str] = field(default_factory=list)
+    registration: dict = field(default_factory=dict)
 
 
 def _peak_rss() -> int:
@@ -104,6 +106,9 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
     reg = cfg.registration
     sub_native = [background_subtract(e.image, e.mask.astype(bool), reg) for e in prepared]
     timings = {"background_subtract": time.monotonic() - t_start}
+    t0 = time.monotonic()
+    registration = measure_registration(prepared, sub_native)  # typed RegistrationError fails the window
+    timings["registration"] = time.monotonic() - t0
 
     t0 = time.monotonic()
     scales = window_scales(prepared, sub_native, reg)
@@ -128,7 +133,7 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
             acct = ExtractionAccounting()
             found = extract_difference_detections(
                 diff, dbad, ref.wcs, exposure_id=exp.exposure_id, time_tai_mjd=exp.midpoint_tai_mjd,
-                seeing_fwhm_px=exp.seeing_fwhm_px, registration_scatter_arcsec=0.2,
+                seeing_fwhm_px=exp.seeing_fwhm_px, registration_scatter_arcsec=registration.effective_arcsec,
                 exposure_seconds=exp.exposure_seconds, time_source=exp.quality["source_time_keyword"],
                 config_sha256=sha, cfg=cfg.extraction, origin_xy=origin, accounting=acct,
             )
@@ -184,4 +189,6 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
         {k: {"sep_objects": v.sep_objects, "detections": v.detections, "eligible": v.eligible,
              "dropped": v.dropped, "reasons": v.reasons, "invalid_rms_masked_pixels": v.invalid_rms_masked_pixels} for k, v in accounting.items()},
         timings, _peak_rss(), sha, [e.exposure_id for e in prepared],
+        {"scatter_arcsec": registration.scatter_arcsec, "effective_arcsec": registration.effective_arcsec,
+         "per_exposure": registration.per_exposure},
     )

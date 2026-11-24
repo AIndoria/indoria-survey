@@ -37,13 +37,14 @@ def operational_summary(payloads: list[dict]) -> dict:
     }
 
 
-def adjudicated_false_rate(window_scores: list[dict], adjudications: dict[str, str]) -> dict:
-    """False-tracklet rate among candidates NOT explained by known objects, after human/pixel review.
+def adjudication_report(window_scores: list[dict], adjudications: dict[str, str]) -> dict:
+    """Human/pixel adjudication of the unresolved candidates. REPORTED ONLY: it never removes a
+    candidate from the quantitative unresolved-candidate burden used by acceptance gate P2.
 
     ``adjudications`` maps candidate_id -> label from ADJUDICATION_LABELS. Undecided stays in the
     denominator and is reported separately; nothing is dropped.
     """
-    unmatched = [c for w in window_scores for c in w["unmatched_candidate_ids"]]
+    unmatched = [c for w in window_scores for c in w["unresolved_candidate_ids"]]
     bad = [a for a in adjudications.values() if a not in ADJUDICATION_LABELS]
     if bad:
         raise ValueError(f"unknown adjudication labels {sorted(set(bad))}")
@@ -53,7 +54,7 @@ def adjudicated_false_rate(window_scores: list[dict], adjudications: dict[str, s
     n_false = sum(counts[k] for k in false_labels)
     total_candidates = sum(w["candidates_total"] for w in window_scores)
     return {
-        "candidates_total": total_candidates, "unmatched_candidates": len(unmatched), "label_counts": counts,
+        "candidates_total": total_candidates, "unresolved_candidates": len(unmatched), "label_counts": counts,
         "false_tracklets": n_false, "false_tracklets_per_window": n_false / max(1, len(window_scores)),
         "false_fraction_of_all_candidates": n_false / total_candidates if total_candidates else None,
         "undecided": counts["undecided"],
@@ -80,6 +81,6 @@ def compare_arms(scores_a: list[dict], scores_b: list[dict]) -> dict:
         "recovered_by_neither": sum(1 for r in rows if not r[2] and not r[3]),
         "candidates_a": sum(by_a[w]["candidates_total"] for w in shared),
         "candidates_b": sum(by_b[w]["candidates_total"] for w in shared),
-        "unmatched_a": sum(by_a[w]["candidates_unmatched"] for w in shared),
-        "unmatched_b": sum(by_b[w]["candidates_unmatched"] for w in shared),
+        "unresolved_a": sum(by_a[w]["candidates_unresolved"] for w in shared),
+        "unresolved_b": sum(by_b[w]["candidates_unresolved"] for w in shared),
     }

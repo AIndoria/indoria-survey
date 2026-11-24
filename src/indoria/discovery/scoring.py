@@ -50,18 +50,32 @@ class EligibleObject:
     reason_ineligible: str | None
 
 
-def object_eligibility(obj: KnownObject, truth: WindowTruth) -> EligibleObject:
-    usable = [e for e in truth.exposure_times_tai_mjd if truth.in_footprint.get(obj.key, {}).get(e, False) and e in obj.positions]
+def object_eligibility(obj: KnownObject, truth: WindowTruth, usable_exposures: set[str] | None = None) -> EligibleObject:
+    """Eligibility projected onto the exposures that actually exist for the arm being scored.
+
+    ``usable_exposures`` is the sealed arm's usable exposure IDs (all six for Arm A; 4-6 for Arm B).
+    Footprint, >=4 appearances, >=20 min span and the 0.3-30 arcsec/min rate are all evaluated on
+    that subset only; the full-window truth record is left intact.
+    """
+    allowed = set(truth.exposure_times_tai_mjd) if usable_exposures is None else set(usable_exposures)
+    usable = sorted(
+        (e for e in truth.exposure_times_tai_mjd
+         if e in allowed and truth.in_footprint.get(obj.key, {}).get(e, False) and e in obj.positions),
+        key=lambda e: truth.exposure_times_tai_mjd[e],
+    )
     times = [truth.exposure_times_tai_mjd[e] for e in usable]
     span = (max(times) - min(times)) * 1440.0 if len(times) >= 2 else 0.0
+    rate = None
+    if len(usable) >= 2 and span > 0:
+        rate = sep_arcsec(*obj.positions[usable[0]], *obj.positions[usable[-1]]) / span
     reason = None
     if len(usable) < MIN_MATCHED_MEMBERS:
         reason = "fewer_than_4_footprint_appearances"
     elif span < MIN_MATCHED_SPAN_MIN:
         reason = "span_below_20_min"
-    elif obj.sky_rate_arcsec_min is not None and not SPEED_RANGE[0] <= obj.sky_rate_arcsec_min <= SPEED_RANGE[1]:
+    elif rate is None or not SPEED_RANGE[0] <= rate <= SPEED_RANGE[1]:
         reason = "rate_outside_0.3_30_arcsec_min"
-    return EligibleObject(obj, tuple(sorted(usable)), span, reason)
+    return EligibleObject(obj, tuple(usable), span, reason)
 
 
 def _per_exposure_match(detections: list[dict], objects: list[KnownObject], exposure_id: str, radius: float):
@@ -88,8 +102,9 @@ def score_window(payload: dict, truth: WindowTruth, *, radius: float = ASSOCIATI
     detections = payload["detections"]
     eligible_rows = [d for d in detections if d["eligible"]]
     objects = list(truth.objects)
-    elig = {o.key: object_eligibility(o, truth) for o in objects}
-    exposures = list(truth.exposure_times_tai_mjd)
+    usable_ids = set(payload["usable_exposure_ids"])  # the sealed arm's own usable exposures
+    elig = {o.key: object_eligibility(o, truth, usable_ids) for o in objects}
+    exposures = [e for e in truth.exposure_times_tai_mjd if e in usable_ids]
     raw_match: dict[str, dict[str, tuple]] = {o.key: {} for o in objects}
     eligible_match: dict[str, dict[str, tuple]] = {o.key: {} for o in objects}
     for e in exposures:
@@ -132,8 +147,12 @@ def score_window(payload: dict, truth: WindowTruth, *, radius: float = ASSOCIATI
             if cost[i, j] < 1e8:
                 assign[okeys[i]] = tkeys[j]
     recovered_tracklets = set(assign.values())
-    unmatched = [t for t in tracklet_ids if not any(k[1] == t and v["matched"] > 0 for k, v in edges.items())]
-    explained_not_assigned = [t for t in tracklet_ids if t not in recovered_tracklets and t not in unmatched]
+    # A candidate is explained ONLY by a qualifying, assigned, one-to-one known-object association.
+    unresolved = [t for t in tracklet_ids if t not in recovered_tracklets]
+    touching = {k[1] for k, v in edges.items() if v["matched"] > 0}
+    partial_overlap = [t for t in unresolved if t in touching]
+    qualifying_unassigned = [t for t in unresolved if any(k[1] == t for k in qualifying)]
+    no_overlap = [t for t in unresolved if t not in touching]
     per_object = []
     for o in objects:
         e = elig[o.key]
@@ -148,10 +167,15 @@ def score_window(payload: dict, truth: WindowTruth, *, radius: float = ASSOCIATI
     return {
         "window_id": truth.window_id, "arm": payload["arm"], "objects": per_object,
         "candidates_total": len(tracklet_ids), "candidates_matched_known": len(recovered_tracklets),
-        "candidates_with_partial_known_overlap": len(explained_not_assigned),
-        "candidates_unmatched": len(unmatched), "unmatched_candidate_ids": unmatched,
+        "candidates_unresolved": len(unresolved), "unresolved_candidate_ids": unresolved,
+        "unresolved_breakdown": {"no_known_object_overlap": len(no_overlap),
+                                 "partial_known_object_overlap": len(partial_overlap) - len(qualifying_unassigned),
+                                 "qualifying_but_unassigned_conflict": len(qualifying_unassigned)},
+        "partial_overlap_candidate_ids": partial_overlap, "qualifying_unassigned_candidate_ids": qualifying_unassigned,
+        "usable_exposure_ids": sorted(usable_ids),
         "association": {"radius_arcsec": radius, "min_members": MIN_MATCHED_MEMBERS, "min_purity": MIN_PURITY, "min_span_min": MIN_MATCHED_SPAN_MIN},
         "truth_coverage_complete": truth.coverage_complete, "truth_sources": list(truth.sources_queried),
+        "truth_coverage_certificate": truth.coverage_certificate,
     }
 
 
@@ -169,7 +193,9 @@ def summarize(window_scores: list[dict]) -> dict:
     out["by_kind_eligible"] = {k: sum(1 for o in allobj if o["kind"] == k and o["eligible"]) for k in sorted({o["kind"] for o in allobj})}
     out["candidates_total"] = sum(w["candidates_total"] for w in window_scores)
     out["candidates_matched_known"] = sum(w["candidates_matched_known"] for w in window_scores)
-    out["candidates_unmatched"] = sum(w["candidates_unmatched"] for w in window_scores)
+    out["candidates_unresolved"] = sum(w["candidates_unresolved"] for w in window_scores)
+    out["candidates_partial_overlap"] = sum(len(w["partial_overlap_candidate_ids"]) for w in window_scores)
+    out["truth_coverage_incomplete_windows"] = sorted(w["window_id"] for w in window_scores if not w["truth_coverage_complete"])
     out["raw_extraction_appearance_fraction"] = _frac(allobj, "raw_extraction_appearances")
     out["eligible_unsuppressed_detection_appearance_fraction"] = _frac(allobj, "eligible_unsuppressed_detection_appearances")
     return out

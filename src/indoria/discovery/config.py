@@ -35,6 +35,12 @@ class RegistrationConfig:
     min_reference_frames: int = 3  # leave-one-out reference needs >=3 finite frames per pixel
     bright_core_exclusion_adu: float = 15000.0  # six-frame median above this is marked bad
     reference_statistic: str = "nanmedian_of_other_frames"
+    # measured registration scatter (V4: max(0.2 arcsec, measured), Phase-02 measurement rule)
+    scatter_floor_arcsec: float = 0.2
+    scatter_max_arcsec: float = 0.5
+    scatter_min_matches: int = 20
+    scatter_match_radius_arcsec: float = 2.0
+    scatter_min_peak_snr: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,16 @@ class LinkingConfig:
 
 
 @dataclass(frozen=True)
+class ArmBConfig:
+    min_usable_products: int = 4  # below this the window is ARM_B_UNAVAILABLE (typed, sealed, not a crash)
+    required_status: int = 1
+    wcs_tolerance_arcsec: float = 0.05  # difference-product WCS must match the science WCS within this
+    wcs_check_lattice: int = 5  # 5 x 5 pixel lattice over the grid
+    reference_proxy: str = "background_subtracted_science_image"  # frozen Arm-B proxy for the reference peak
+    magzp_required: bool = False  # not used by the pipeline, so not an availability contract
+
+
+@dataclass(frozen=True)
 class ResourceBounds:
     window_wall_seconds: int = 3600
     window_peak_rss_gib: float = 8.0
@@ -131,6 +147,7 @@ class FrozenBenchmarkConfig:
     tiling: TilingConfig = field(default_factory=TilingConfig)
     stationary: StationaryConfig = field(default_factory=StationaryConfig)
     linking: LinkingConfig = field(default_factory=LinkingConfig)
+    arm_b: ArmBConfig = field(default_factory=ArmBConfig)
     resources: ResourceBounds = field(default_factory=ResourceBounds)
 
     def canonical_json(self) -> str:

@@ -51,7 +51,7 @@ def render(shape, sources, rng, *, background=200.0, noise=8.0, sigma=1.1, trans
 
 def make_window(
     *, shape=(1600, 1792), n_stars=120, movers=(), seed=7, minutes=(0, 8, 16, 24, 32, 40),
-    flicker=False, extra_static=(),
+    flicker=False, extra_static=(), star_jitter_px=(), bulk_shift_arcsec=(),
 ):
     """Six exposures. ``movers``: iterable of (x0, y0, vx_px_per_min, vy_px_per_min, flux)."""
     rng = np.random.default_rng(seed)
@@ -61,14 +61,17 @@ def make_window(
     ]
     stars += list(extra_static)
     exposures = []
+    rng_j = np.random.default_rng(seed + 1000)
     for k, t in enumerate(minutes):
         shift = (0.15 * k, -0.1 * k)  # sub-pixel registration offsets, in arcsec
+        misreg = bulk_shift_arcsec[k] / SCALE_ARCSEC if k < len(bulk_shift_arcsec) else 0.0  # sources move, WCS does not
         wcs = make_wcs(shape, offset_arcsec=shift)
         px_shift = (-shift[0] / SCALE_ARCSEC * -1.0, shift[1] / SCALE_ARCSEC)
         sources = []
         for x, y, f in stars:
             ff = f * (1.0 + 0.15 * rng.uniform(-1, 1)) if flicker else f
-            sources.append((x + px_shift[0], y - px_shift[1], ff))
+            jx, jy = (rng_j.normal(0, star_jitter_px[k], 2) if k < len(star_jitter_px) and star_jitter_px[k] else (0.0, 0.0))
+            sources.append((x + px_shift[0] + jx + misreg, y - px_shift[1] + jy, ff))
         for x0, y0, vx, vy, flux in movers:
             sources.append((x0 + vx * t + px_shift[0], y0 + vy * t - px_shift[1], flux))
         transparency = [1.0, 1.02, 0.97, 1.01, 0.99, 1.03][k % 6]

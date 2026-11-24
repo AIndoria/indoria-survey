@@ -16,15 +16,15 @@ def test_operational_summary_and_unavailable_arm_is_skipped():
 
 
 def test_false_rate_keeps_undecided_and_rejects_unknown_labels():
-    scores = [{"candidates_total": 4, "unmatched_candidate_ids": ["a", "b", "c"]}, {"candidates_total": 2, "unmatched_candidate_ids": []}]
-    r = metrics.adjudicated_false_rate(scores, {"a": "stationary_chain", "b": "plausible_unidentified_mover"})
+    scores = [{"candidates_total": 4, "unresolved_candidate_ids": ["a", "b", "c"]}, {"candidates_total": 2, "unresolved_candidate_ids": []}]
+    r = metrics.adjudication_report(scores, {"a": "stationary_chain", "b": "plausible_unidentified_mover"})
     assert r["false_tracklets"] == 1 and r["undecided"] == 1 and r["false_fraction_of_all_candidates"] == pytest.approx(1 / 6)
     with pytest.raises(ValueError):
-        metrics.adjudicated_false_rate(scores, {"a": "nonsense"})
+        metrics.adjudication_report(scores, {"a": "nonsense"})
 
 
 def _score(wid, rec):
-    return {"window_id": wid, "candidates_total": 1, "candidates_unmatched": 0,
+    return {"window_id": wid, "candidates_total": 1, "candidates_unresolved": 0,
             "objects": [{"key": k, "eligible": True, "recovered_by_candidate": v} for k, v in rec.items()]}
 
 
