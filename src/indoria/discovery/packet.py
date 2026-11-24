@@ -21,6 +21,8 @@ from PIL import Image, ImageDraw
 from indoria.discovery.config import FROZEN, FrozenBenchmarkConfig
 from indoria.discovery.differencing import background_subtract, leave_one_out, warp
 from indoria.discovery.frontend_a import window_scales
+from indoria.discovery.frontend_b import load_difference
+from indoria.discovery.visual import framed, save_gif, stretch_bounds, to_grey
 
 HALF = 20  # 41 x 41 reference-grid pixels per cutout
 AP_R, ANN_IN, ANN_OUT = 3.0, 8.0, 14.0  # fixed aperture/annulus (px); declared, not tuned
@@ -51,7 +53,95 @@ def _phot(img, bad, cx, cy):
             "masked_aperture_px": int((ap & bad).sum())}
 
 
-def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg: FrozenBenchmarkConfig = FROZEN) -> dict:
+ZOOM_HALF = 15  # native-pixel zoom is 31 x 31 detector pixels, shown at 8x nearest-neighbour
+ZOOM_UP = 8
+PSF_MAX_STARS = 3
+PSF_FLUX_RATIO = (0.5, 2.0)  # comparison stars: aperture flux within this factor of the candidate's
+PSF_MIN_SEPARATION_PX = 15.0
+_STAR_CACHE: dict = {}
+
+
+def _cut(img, x, y, half):
+    """Native cutout centred on integer pixel (x, y); out-of-range pixels are NaN."""
+    xi, yi = int(round(x)), int(round(y))
+    out = np.full((2 * half + 1, 2 * half + 1), np.nan)
+    y0, y1, x0, x1 = max(0, yi - half), min(img.shape[0], yi + half + 1), max(0, xi - half), min(img.shape[1], xi + half + 1)
+    if y1 > y0 and x1 > x0:
+        out[y0 - (yi - half): y1 - (yi - half), x0 - (xi - half): x1 - (xi - half)] = img[y0:y1, x0:x1]
+    return out
+
+
+def native_morphology(cut: np.ndarray) -> dict:
+    """Simple native-pixel sharpness/morphology numbers on a background-subtracted cutout (descriptive, advisory)."""
+    c = np.where(np.isfinite(cut), cut, 0.0)
+    h = c.shape[0] // 2
+    yy, xx = np.mgrid[-h: h + 1, -h: h + 1]
+    iy, ix = np.unravel_index(int(np.argmax(np.where(np.hypot(xx, yy) <= 3, c, -np.inf))), c.shape)
+    peak = float(c[iy, ix])
+    near = np.hypot(xx - (ix - h), yy - (iy - h)) <= 5
+    pos = np.where(near & (c > 0), c, 0.0)
+    flux5 = float(pos.sum())
+    ap3 = float(c[np.hypot(xx - (ix - h), yy - (iy - h)) <= 3].sum())
+    if flux5 <= 0 or peak <= 0:
+        return {"peak": peak, "aperture3_flux": ap3, "peak_over_flux5": None, "second_moment_sigma_px": None, "pixels_above_half_peak": 0}
+    cx, cy = float((pos * xx).sum() / flux5), float((pos * yy).sum() / flux5)
+    var = float((pos * ((xx - cx) ** 2 + (yy - cy) ** 2)).sum() / flux5) / 2.0
+    return {"peak": peak, "aperture3_flux": ap3, "peak_over_flux5": peak / flux5, "second_moment_sigma_px": math.sqrt(max(var, 0.0)),
+            "pixels_above_half_peak": int(((c >= 0.5 * peak) & near).sum())}
+
+
+def _stars(exposure, sub) -> np.ndarray:
+    """Isolated, unmasked, unflagged native-frame stars of this exposure: rows (x, y, aperture3 flux)."""
+    key = (exposure.exposure_id, exposure.image.shape)
+    if key not in _STAR_CACHE:
+        import sep
+
+        bad = exposure.mask.astype(bool) | ~np.isfinite(sub)
+        data = np.ascontiguousarray(np.where(bad, 0.0, sub), dtype=np.float64)
+        rms = float(np.std(data[~bad])) if (~bad).any() else 1.0
+        objs = sep.extract(data, 8.0, err=np.full(data.shape, rms), mask=np.ascontiguousarray(bad), minarea=5, clean=False)
+        rows = []
+        for o in objs:
+            if o["flag"] != 0:
+                continue
+            xi, yi = int(round(o["x"])), int(round(o["y"]))
+            c = _cut(data, xi, yi, 5)
+            m = _cut(bad.astype(float), xi, yi, 5)
+            yy, xx = np.mgrid[-5:6, -5:6]
+            ap = np.hypot(xx, yy) <= 3
+            if np.nansum(m[ap]) > 0:
+                continue
+            rows.append((o["x"], o["y"], float(np.nansum(c[ap]))))
+        _STAR_CACHE[key] = np.array(rows) if rows else np.empty((0, 3))
+    return _STAR_CACHE[key]
+
+
+def psf_comparison(exposure, sub, x, y, cand_morph) -> tuple[list[dict], list[np.ndarray]]:
+    """Same-exposure stars of similar brightness nearest to the candidate (never the candidate itself)."""
+    stars = _stars(exposure, sub)
+    flux = cand_morph["aperture3_flux"]
+    if len(stars) == 0 or flux is None or flux <= 0:
+        return [], []
+    d = np.hypot(stars[:, 0] - x, stars[:, 1] - y)
+    ok = (d >= PSF_MIN_SEPARATION_PX) & (stars[:, 2] >= PSF_FLUX_RATIO[0] * flux) & (stars[:, 2] <= PSF_FLUX_RATIO[1] * flux)
+    idx = np.argsort(np.where(ok, d, np.inf))[:PSF_MAX_STARS]
+    chosen = [i for i in idx if ok[i]]
+    cuts = [_cut(sub, stars[i, 0], stars[i, 1], ZOOM_HALF) for i in chosen]
+    return [{"x": float(stars[i, 0]), "y": float(stars[i, 1]), "aperture3_flux": float(stars[i, 2]), **native_morphology(c)} for i, c in zip(chosen, cuts, strict=True)], cuts
+
+
+def _tile_strip(rows_of_cuts: list[list[np.ndarray]], lo_hi: list[tuple[float, float]], up=ZOOM_UP, gap=3) -> Image.Image:
+    n_rows, n_cols = len(rows_of_cuts), max(len(r) for r in rows_of_cuts)
+    cw = rows_of_cuts[0][0].shape[0] * up
+    canvas = Image.new("L", (n_cols * (cw + gap) + gap, n_rows * (cw + gap) + gap), 70)
+    for r, cuts in enumerate(rows_of_cuts):
+        lo, hi = lo_hi[r]
+        for c, cut in enumerate(cuts):
+            canvas.paste(Image.fromarray(to_grey(cut, lo, hi)).resize((cw, cw), Image.NEAREST), (gap + c * (cw + gap), gap + r * (cw + gap)))  # +y up
+    return canvas
+
+
+def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg: FrozenBenchmarkConfig = FROZEN, diff_paths: dict | None = None) -> dict:
     prepared = sorted(prepared, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))
     out_dir = Path(out_dir) / candidate["candidate_id"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -61,6 +151,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
     scales = result.scales or window_scales(prepared, sub, reg)  # Arm B results carry no scales
     members = candidate["member_sky_icrs_deg"]
     rows, cut_raw, cut_diff, cut_bad = [], {}, {}, {}
+    row_sets: dict = {}
     for r, (ra, dec) in enumerate(members):
         x, y = (float(v) for v in ref.wcs.world_to_pixel_values(ra, dec))
         x0, y0 = int(round(x)) - HALF, int(round(y)) - HALF
@@ -82,6 +173,25 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
                 aligned.append(v)
                 bads.append(b)
         diffs = leave_one_out(aligned, bads, scales, reg)
+        armb = None
+        if diff_paths:
+            armb = []
+            for e in prepared:
+                dp = diff_paths.get(e.exposure_id)
+                if dp is None:
+                    armb.append(None)
+                    continue
+                key = ("armb", str(dp))
+                if key not in _STAR_CACHE:
+                    _STAR_CACHE[key] = load_difference(Path(dp), e.image.shape, e.wcs, cfg.arm_b)[0]
+                data = _STAR_CACHE[key]
+                if data is None:
+                    armb.append(None)
+                    continue
+                xi_, yi_ = e.wcs.world_to_pixel_values(wra, wdec)
+                v, _ = warp(data, e.mask.astype(bool) | ~np.isfinite(data), xi_, yi_, reg)
+                armb.append(v)
+        row_sets[r] = {"science": aligned, "residual": [np.where(d[1], np.nan, d[0]) for d in diffs], "reference": [d[2] for d in diffs], "armb": armb}
         cx, cy = x - x0, y - y0
         for k, e in enumerate(prepared):
             raw = _phot(aligned[k], bads[k], cx, cy)
@@ -116,6 +226,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
             "own_epoch_raw_snr": own["raw_snr"], "other_epochs_raw_snr_ge_3": sum(1 for s in persist if s >= 3.0),
             "other_epochs_measured": len(persist),
         })
+    evidence = _evidence_products(prepared, sub, candidate, row_sets, out_dir)
     if cut_raw:
         n_rows = len({r for r, _ in cut_raw})
         lo, hi = _stretch(list(cut_raw.values()))
@@ -143,7 +254,58 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
               "sep_flags": detections[m].flags, "snr": detections[m].snr,
               "quality_reasons": list(detections[m].quality_reasons)}
              for m in candidate["member_detection_ids"] if m in detections]
-    summary = {"candidate_id": candidate["candidate_id"], "rows": summary_rows, "morphology": morph,
-               "note": "descriptive evidence only; not a veto", "files": sorted({*(p.name for p in out_dir.iterdir()), "packet-summary.json"})}
+    summary = {"candidate_id": candidate["candidate_id"], "rows": summary_rows, "morphology": morph, "native_evidence": evidence,
+               "note": "descriptive evidence only; radiation-mask bits, PSF-catalogue absence and single-frame occurrence are advisory and never a rejection rule", "files": sorted({*(p.name for p in out_dir.iterdir()), "packet-summary.json"})}
     (out_dir / "packet-summary.json").write_text(json.dumps(summary, indent=1, default=float))
     return summary
+
+
+def _evidence_products(prepared, sub, candidate: dict, row_sets: dict, out_dir: Path) -> dict:
+    """Chronological blinks (science, Arm A residual, Arm B difference), reference context, native zoom with mask
+    context for each member epoch, and same-exposure PSF comparison with native sharpness numbers. Advisory only."""
+    ref = prepared[0]
+    index = {e.exposure_id: k for k, e in enumerate(prepared)}
+    out = {"rows": {}}
+    for r, sets in sorted(row_sets.items()):
+        files = {}
+        idents = [f"{k + 1}/{len(prepared)} exp {e.exposure_id}" for k, e in enumerate(prepared)]
+        for name, key in (("science", "science"), ("arm-a-residual", "residual"), ("reference-context", "reference")):
+            arrays = sets[key]
+            lo, hi = stretch_bounds(arrays)
+            frames = [framed(to_grey(a, lo, hi), [f"cand {candidate['candidate_id'][:16]} member-row {r + 1}", f"{name} frame {idents[k]}", "shared stretch; unmarked"]) for k, a in enumerate(arrays)]
+            save_gif(frames, out_dir / f"{name}-blink-row{r + 1}.gif")
+            files[name] = f"{name}-blink-row{r + 1}.gif"
+        if sets["armb"] and any(a is not None for a in sets["armb"]):
+            arrays = [a if a is not None else np.full_like(sets["science"][0], np.nan) for a in sets["armb"]]
+            lo, hi = stretch_bounds(arrays)
+            frames = [framed(to_grey(a, lo, hi), [f"cand {candidate['candidate_id'][:16]} member-row {r + 1}", f"arm-b-difference frame {idents[k]}" + ("" if sets["armb"][k] is not None else " (unavailable)"), "shared stretch; unmarked"])
+                      for k, a in enumerate(arrays)]
+            save_gif(frames, out_dir / f"arm-b-difference-blink-row{r + 1}.gif")
+            files["arm-b-difference"] = f"arm-b-difference-blink-row{r + 1}.gif"
+        else:
+            files["arm-b-difference"] = "UNAVAILABLE"
+        # native science-pixel zoom of this member's own epoch, with mask context and neighbouring same-exposure stars
+        eid = candidate["member_exposure_ids"][r]
+        e = prepared[index[eid]]
+        ra, dec = candidate["member_sky_icrs_deg"][r]
+        nx_, ny_ = (float(v) for v in e.wcs.world_to_pixel_values(ra, dec))
+        cut = _cut(sub[index[eid]], nx_, ny_, ZOOM_HALF)
+        maskcut = _cut(e.mask.astype(float), nx_, ny_, ZOOM_HALF)
+        morph = native_morphology(cut)
+        stars, star_cuts = psf_comparison(e, sub[index[eid]], nx_, ny_, morph)
+        lo, hi = stretch_bounds([cut] + star_cuts)
+        strip = _tile_strip([[cut] + star_cuts, [np.where(np.nan_to_num(maskcut, nan=0.0) > 0, 1.0, 0.0)] + [np.zeros_like(cut)] * len(star_cuts)], [(lo, hi), (0.0, 1.0)])
+        strip.save(out_dir / f"native-zoom-row{r + 1}.png")
+        files["native_zoom"] = f"native-zoom-row{r + 1}.png"
+        ratios = {}
+        if stars:
+            for key in ("peak_over_flux5", "second_moment_sigma_px", "pixels_above_half_peak"):
+                vals = [s[key] for s in stars if s.get(key) is not None]
+                if morph.get(key) is not None and vals:
+                    ratios[key + "_candidate_over_median_star"] = morph[key] / float(np.median(vals)) if np.median(vals) else None
+        mask_vals = sorted({int(v) for v in np.unique(maskcut[~np.isnan(maskcut)]) if v})
+        out["rows"][str(r + 1)] = {"member_exposure_id": eid, "native_xy": [nx_, ny_], "files": files, "candidate_native_morphology": morph,
+                                    "comparison_stars": stars, "comparison": ratios, "mask_values_in_31x31": mask_vals,
+                                    "note": "advisory: a lone sharp native-pixel profile is not an automatic rejection and a lone epoch is not an automatic artifact"}
+    del ref
+    return out

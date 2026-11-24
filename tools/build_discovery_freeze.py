@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 3) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -17,6 +17,7 @@ from pathlib import Path
 from indoria.discovery import linker, metadata
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SELECTION_RULE_ID, SelectionRule
+from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
 
 ROOT = Path(__file__).resolve().parents[1]
 HISTORICAL = ["src/indoria/motion", "src/indoria/experiments", "src/indoria/benchmark", "src/indoria/phase05",
@@ -37,6 +38,9 @@ def main() -> None:
     ap.add_argument("--test-report", required=True)
     ap.add_argument("--acceptance", required=True)
     ap.add_argument("--plandoc", required=True)
+    ap.add_argument("--plandoc-path", required=True, help="repository-relative path of the PlanDoc file being pinned")
+    ap.add_argument("--visual-demo-summary", required=True)
+    ap.add_argument("--visual-cost", required=True)
     ap.add_argument("--resources", required=True)
     ap.add_argument("--retrospective", required=True)
     ap.add_argument("--exclusions", required=True)
@@ -50,7 +54,7 @@ def main() -> None:
     base = git("merge-base", "HEAD", "main")
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v2",
+        "schema": "indoria-discovery-preexecution-freeze-v3",
         "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
@@ -81,7 +85,7 @@ def main() -> None:
         "development_regression": {"summary_file_sha256": sha(Path(args.regression_summary)),
                                    "note": "development data only; never prospective validation"},
         "test_report_sha256": sha(Path(args.test_report)),
-        "plandoc": {"path": "plans/PHASE-07-DISCOVERY-PIPELINE-REPAIR-BENCHMARK.md", "sha256": sha(Path(args.plandoc))},
+        "plandoc": {"path": args.plandoc_path, "sha256": sha(Path(args.plandoc))},
         "resource_estimate_sha256": sha(Path(args.resources)),
         "retrospective_comparison_sha256": sha(Path(args.retrospective)),
         "arm_semantics": {
@@ -91,6 +95,15 @@ def main() -> None:
             "linker": "indoria.discovery.linker (DEFECT_FIXES list), gates identical to configs/phase02/detect-link.toml",
             "candidate_reporting": "indoria.discovery.packet (reporting only, no veto)",
             "truth_separation": "indoria.discovery.sealing.TruthGate + indoria.discovery.truth/scoring (post-seal only)",
+        },
+        "visual_serendipity_lane": {
+            "spec": asdict(VISUAL), "spec_sha256": VISUAL.sha256(), "products": list(PRODUCTS), "review_categories": list(CATEGORIES),
+            "modules": ["visual_spec.py", "visual.py", "visual_worker.py", "review.py", "serendipity.py"],
+            "state_machine": ["execute: metadata, selection, selection seal, acquisition, Arm A/B, packets, arm seals, seal verification, blind visual products, STOP (no truth)",
+                              "review add* then review seal | review waive (optional; windows not declared reviewed are NOT_REVIEWED)",
+                              "finalize: verifies seals, visual stage record and (if requested) review seal/waiver; only then truth, scoring, P1-P5, then exploratory disposition"],
+            "is_detector_gate_or_p1_p5_input": False, "human_findings_alter_candidates_or_reprocess": False,
+            "cost_accounting": "reported separately from P4", "demo_summary_sha256": sha(Path(args.visual_demo_summary)), "cost_estimate_sha256": sha(Path(args.visual_cost)),
         },
         "execution_authorised": False,
     }

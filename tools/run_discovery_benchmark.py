@@ -4,8 +4,15 @@
 It accepts only file paths and the exact freeze SHA-256; every scientific value is frozen in code and in
 the freeze package. Refuses to run without an authorisation record naming this exact freeze package.
 
-    run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR
-    run_discovery_benchmark.py finalize --out DIR --adjudications J   (re-evaluates; no new science)
+State machine (a real fresh run): execute -> [review add ... ; review seal | review waive] -> finalize
+
+    run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR [--no-blind-review]
+        metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth)
+    run_discovery_benchmark.py review add  --out DIR --window W --tile r1c1 --products P... --frames N... --category C --reviewer R [--text T] [--xy X Y]
+    run_discovery_benchmark.py review seal --out DIR --reviewer R [--reviewed W ...|--reviewed-all]   (unlisted windows -> NOT_REVIEWED)
+    run_discovery_benchmark.py review waive --out DIR --reviewer R --reason T
+    run_discovery_benchmark.py finalize --out DIR --adjudications J
+        the only command that may open truth; refuses until sealing, the visual stage and (if requested) the review seal/waiver are complete
 """
 
 from __future__ import annotations
@@ -16,7 +23,9 @@ import sys
 from pathlib import Path
 
 from indoria.discovery import exclusions
-from indoria.discovery.execution import ARMS, AuthorisationError, evaluate_outputs, run_benchmark
+from indoria.discovery import review as review_mod
+from indoria.discovery.execution import ARMS, AuthorisationError, finalize, run_execute
+from indoria.discovery.visual_spec import PRODUCTS
 from indoria.discovery.truth_provider import default_transport
 
 
@@ -36,6 +45,24 @@ def main(argv=None) -> int:
     ex.add_argument("--authorisation", required=True)
     ex.add_argument("--exclusions", required=True)
     ex.add_argument("--out", required=True)
+    ex.add_argument("--no-blind-review", action="store_true")
+    rv = sub.add_parser("review")
+    rsub = rv.add_subparsers(dest="action", required=True)
+    ra = rsub.add_parser("add")
+    for flag in ("--out", "--window", "--tile", "--category", "--reviewer"):
+        ra.add_argument(flag, required=True)
+    ra.add_argument("--products", nargs="+", required=True, choices=PRODUCTS)
+    ra.add_argument("--frames", nargs="*", type=int, default=[])
+    ra.add_argument("--text", default="")
+    ra.add_argument("--xy", nargs=2, type=float)
+    rs = rsub.add_parser("seal")
+    rs.add_argument("--out", required=True)
+    rs.add_argument("--reviewer", required=True)
+    rs.add_argument("--reviewed", nargs="*", default=[])
+    rs.add_argument("--reviewed-all", action="store_true")
+    rw = rsub.add_parser("waive")
+    for flag in ("--out", "--reviewer", "--reason"):
+        rw.add_argument(flag, required=True)
     fin = sub.add_parser("finalize")
     fin.add_argument("--out", required=True)
     fin.add_argument("--adjudications", required=True)
@@ -45,15 +72,24 @@ def main(argv=None) -> int:
         package = json.loads(Path(args.freeze).read_text())
         if exclusions.digest(manifest) != manifest["sha256"] or manifest["sha256"] != package["selection"]["exclusion_manifest_sha256"]:
             raise AuthorisationError("exclusion manifest does not match the frozen digest")
-        receipt = run_benchmark(Path(args.out), Path(args.freeze), Path(args.authorisation), metadata_transport=tap_transport,
-                                skybot_transport=default_transport(), exposure_exclusions=manifest)
+        receipt = run_execute(Path(args.out), Path(args.freeze), Path(args.authorisation), metadata_transport=tap_transport,
+                              exposure_exclusions=manifest, blind_review=not args.no_blind_review)
+    elif args.command == "review":
+        out = Path(args.out)
+        windows = [w["window_id"] for w in json.loads((out / "selection" / "selection-manifest.json").read_text())["windows"]]
+        if args.action == "add":
+            receipt = review_mod.add_mark(out, window_id=args.window, tile=args.tile, products=args.products, frames=args.frames, category=args.category,
+                                          text=args.text, reviewer=args.reviewer, tile_xy=tuple(args.xy) if args.xy else None)
+        elif args.action == "seal":
+            receipt = review_mod.seal_review(out, reviewer=args.reviewer, reviewed_windows=windows if args.reviewed_all else args.reviewed, all_windows=windows)
+        else:
+            receipt = review_mod.waive_review(out, reviewer=args.reviewer, reason=args.reason)
     else:
         out = Path(args.out)
-        selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
         labels = json.loads(Path(args.adjudications).read_text())
         assert set(labels) <= set(ARMS)
-        receipt = evaluate_outputs(out, selection, default_transport(), adjudications=labels)
-        receipt = {"verdicts": {a: receipt["verdicts"][a]["verdict"] for a in ARMS}}
+        receipt = finalize(out, default_transport(), adjudications=labels)
+        receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"]}
     print(json.dumps(receipt, indent=1, sort_keys=True))
     return 0
 

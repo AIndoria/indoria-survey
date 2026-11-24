@@ -58,3 +58,36 @@ def test_packet_is_reporting_only_and_json_clean(tmp_path):
     data = json.loads((tmp_path / cand["candidate_id"] / "packet-summary.json").read_text())
     assert "veto" not in json.dumps(data).replace("not a veto", "")
     assert np.isfinite([r["other_epochs_measured"] for r in data["rows"]]).all()
+
+
+def test_packet_has_native_zoom_blinks_reference_mask_context_and_psf_comparison_without_vetoes(tmp_path):
+    mover = (700.0, 500.0, 8.0, 3.0, 9000.0)
+    exposures, _ = make_window(movers=[mover], n_stars=60, seed=5)
+    result = run_arm_a(exposures)
+    tracks = [t for t in result.link.tracklets if t.speed_arcsec_min > 5]
+    cand = candidate_row(tracks[0], {d.detection_id: d for d in result.detections})
+    summary = build_candidate_packet(exposures, result, cand, tmp_path)
+    names = set(summary["files"])
+    row1 = summary["native_evidence"]["rows"]["1"]
+    for f in ("science-blink-row1.gif", "arm-a-residual-blink-row1.gif", "reference-context-blink-row1.gif", "native-zoom-row1.png"):
+        assert f in names, f
+    assert row1["files"]["arm-b-difference"] == "UNAVAILABLE"  # no archive difference supplied: explicit, not substituted
+    assert row1["mask_values_in_31x31"] == [] and row1["candidate_native_morphology"]["peak_over_flux5"] > 0
+    assert row1["comparison_stars"], "similar-brightness same-exposure comparison stars are reported"
+    assert all(0.5 * row1["candidate_native_morphology"]["aperture3_flux"] <= s["aperture3_flux"] <= 2.0 * row1["candidate_native_morphology"]["aperture3_flux"] for s in row1["comparison_stars"])
+    from PIL import Image
+    assert Image.open(tmp_path / cand["candidate_id"] / "science-blink-row1.gif").n_frames == 6
+    assert "advisory" in row1["note"] and "veto" not in json.dumps(summary).lower().replace("rejection rule", "")
+
+
+def test_native_morphology_distinguishes_a_two_pixel_spike_from_a_psf_without_rejecting_it():
+    from indoria.discovery.packet import native_morphology
+
+    yy, xx = np.mgrid[-15:16, -15:16]
+    star = 1000.0 * np.exp(-(xx**2 + yy**2) / (2 * 1.3**2))
+    spike = np.zeros_like(star)
+    spike[15, 15], spike[15, 16] = 1000.0, 800.0
+    ms, mk = native_morphology(star), native_morphology(spike)
+    assert mk["peak_over_flux5"] > 1.5 * ms["peak_over_flux5"] and mk["second_moment_sigma_px"] < ms["second_moment_sigma_px"]
+    assert set(mk) == set(ms)  # same descriptive numbers, no pass/fail field
+    assert not any("reject" in k or "veto" in k or "pass" in k for k in mk)

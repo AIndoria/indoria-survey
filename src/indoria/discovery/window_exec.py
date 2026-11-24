@@ -59,6 +59,7 @@ def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZE
     sealed = Path(out) / "sealed"
     try:
         provenance = acquire_window(window["rows"], wdir / "products", fetch)
+        write_text(wdir / "acquired-products.json", canonical(provenance))
         prepared, diff_paths = [], {}
         for row in window["rows"]:
             prod = provenance[row["expid"]]
@@ -95,7 +96,7 @@ def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZE
         for track in res.link.tracklets:
             row = records.candidate_row(track, lookup)
             try:
-                summary = build_candidate_packet(prepared, res, row, wdir / "packets" / arm)
+                summary = build_candidate_packet(prepared, res, row, wdir / "packets" / arm, diff_paths=diff_paths)
                 packets[row["candidate_id"]] = sha256_text(canonical(summary["rows"]))
             except Exception as exc:  # packets are evidence only; the failure is recorded
                 packet_errors.append({"candidate_id": row["candidate_id"], "error": repr(exc)})

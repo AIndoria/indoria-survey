@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from discovery_synthetic import make_window, write_fits_products
 
-from indoria.discovery import execution, metadata
+from indoria.discovery import execution, metadata, review
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SelectionRule
 
@@ -55,10 +55,19 @@ RULE = SelectionRule(date_start_utc="2025-11-01", date_end_utc="2025-11-30", n_w
 NO_EXCLUSIONS = {"exposure_ids": [], "field_nights": [], "sha256": "e"}
 
 
+def _execute(tmp_path, body, products, *, freeze=None, auth=None, rule=RULE, offline=True, blind_review=True):
+    return execution.run_execute(
+        tmp_path / "out", freeze or _freeze(tmp_path), auth, metadata_transport=lambda u, p: (200, body),
+        exposure_exclusions=NO_EXCLUSIONS, offline_fixture_root=products if offline else None, rule=rule, blind_review=blind_review)
+
+
 def _run(tmp_path, body, products, exposures, *, freeze=None, auth=None, rule=RULE, offline=True):
-    return execution.run_benchmark(
-        tmp_path / "out", freeze or _freeze(tmp_path), auth, metadata_transport=lambda u, p: (200, body), skybot_transport=_skybot(exposures),
-        exposure_exclusions=NO_EXCLUSIONS, offline_fixture_root=products if offline else None, rule=rule)
+    """execute -> (explicit review waiver) -> finalize."""
+    receipt = _execute(tmp_path, body, products, freeze=freeze, auth=auth, rule=rule, offline=offline)
+    if receipt.get("state") == "TERMINAL_SHORTFALL":
+        return receipt
+    review.waive_review(tmp_path / "out", reviewer="test", reason="unit test")
+    return execution.finalize(tmp_path / "out", _skybot(exposures))
 
 
 @pytest.fixture(scope="module")
