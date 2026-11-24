@@ -83,3 +83,38 @@ def make_window(
             )
         )
     return exposures, stars
+
+
+def write_fits_products(directory, exposures, *, field=100, ccdid=7, qid=1):
+    """Write ZTF-like science/mask/difference FITS for synthetic exposures (offline execution fixtures)."""
+    from pathlib import Path
+
+    from astropy.io import fits
+    from astropy.time import Time
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for e in exposures:
+        t = Time(e.midpoint_tai_mjd - 15.0 / 86400.0, format="mjd", scale="tai").utc
+        base = {"FIELD": field, "CCDID": ccdid, "QID": qid, "FILTER": "ZTF_r", "FILTERID": 2, "EXPTIME": 30.0,
+                "OBSJD": float(t.jd), "OBSMJD": float(t.mjd), "SATURATE": 1e9}
+        hdr = e.wcs.to_header()
+        for k, v in base.items():
+            hdr[k] = v
+        frac = f"{t.datetime.strftime('%Y%m%d')}{int(round(((t.mjd % 1)) * 1e6)):06d}"[:14]
+        stem = f"ztf_{frac}_{field:06d}_zr_c{ccdid:02d}_o_q{qid}"
+        sci = fits.PrimaryHDU(e.image.astype(np.float32), header=hdr)
+        sci.add_checksum()
+        sci.writeto(directory / f"{stem}_sciimg.fits", overwrite=True)
+        mask = fits.PrimaryHDU(np.zeros(e.image.shape, np.uint16), header=hdr.copy())
+        mask.add_checksum()
+        mask.writeto(directory / f"{stem}_mskimg.fits", overwrite=True)
+        dh = e.wcs.to_header()
+        dh["STATUS"] = 1
+        dif = fits.PrimaryHDU((e.image - 200.0).astype(np.float32), header=dh)
+        dif.writeto(directory / f"{stem}_scimrefdiffimg.fits.fz", overwrite=True)
+        rows.append({"pid": str(100000 + len(rows)), "expid": e.exposure_id, "field": str(field), "ccdid": str(ccdid), "qid": str(qid),
+                     "filtercode": "zr", "imgtypecode": "o", "infobits": "0", "seeing": "2.6", "maglimit": "20.5",
+                     "obsjd": f"{t.jd:.7f}", "obsdate": t.iso[:19] + "+00", "ra": "150.0", "dec": "20.0", "filefracday": frac})
+    return rows

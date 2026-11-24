@@ -14,8 +14,9 @@ from dataclasses import dataclass
 import numpy as np
 from astropy import units as u
 from astropy.coordinates import SkyCoord
+from astropy.time import Time
 
-SELECTION_RULE_ID = "indoria-fresh-window-selection-v1"
+SELECTION_RULE_ID = "indoria-fresh-window-selection-v2"
 
 
 @dataclass(frozen=True)
@@ -33,9 +34,9 @@ class SelectionRule:
     gap_minutes_max: float = 40.0
     span_minutes_min: float = 20.0
     span_minutes_max: float = 120.0
-    n_windows: int = 10
+    n_windows: int = 12
     galactic_bins_deg: tuple = (10.0, 25.0)  # |b| < 10 crowded, 10-25 intermediate, >= 25 uncrowded
-    galactic_targets: tuple = (4, 3, 3)
+    galactic_targets: tuple = (4, 4, 4)
     seeing_split_arcsec: float = 2.4
     maglimit_split: float = 20.3
     cadence_split_min: float = 8.0
@@ -68,13 +69,14 @@ def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_expo
             continue
         if float(r["maglimit"]) < rule.maglimit_min:
             continue
-        date = r["obsdate"][:10]
+        date = r.get("obsdate", "")[:10] or Time(float(r["obsjd"]), format="jd", scale="utc").iso[:10]
         if not rule.date_start_utc <= date <= rule.date_end_utc:
             continue
-        groups.setdefault((r["field"], r["ccdid"], r["qid"], date), []).append(r)
+        night = str(math.floor(float(r["obsjd"])))  # observing night = JD integer (UTC noon, after Palomar's night)
+        groups.setdefault((r["field"], r["ccdid"], r["qid"], night), []).append(r)
     windows = []
-    for (field, ccd, qid, date), items in sorted(groups.items()):
-        if (field, date) in excluded_fields_nights:
+    for (field, ccd, qid, night), items in sorted(groups.items()):
+        if (field, night) in excluded_fields_nights:
             continue
         items.sort(key=lambda r: (float(r["obsjd"]), r["expid"]))
         for start in range(0, len(items) - rule.window_exposures + 1):
@@ -97,8 +99,8 @@ def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_expo
             cadence = float(np.median(gaps))
             bin_index = sum(abs(b) >= edge for edge in rule.galactic_bins_deg)
             windows.append({
-                "window_key": f"{field}:{ccd}:{qid}:{chunk[0]['expid']}", "field": field, "ccdid": ccd, "qid": qid,
-                "night": date, "exposure_ids": [c["expid"] for c in chunk], "filefracday": [c["filefracday"] for c in chunk],
+                "window_key": f"{field}:{ccd}:{qid}:{chunk[0]['expid']}", "field": field, "ccdid": ccd, "qid": qid, "rows": chunk,
+                "night": night, "exposure_ids": [c["expid"] for c in chunk], "filefracday": [c["filefracday"] for c in chunk],
                 "abs_galactic_latitude_deg": round(abs(b), 3), "ecliptic_latitude_deg": round(beta, 3),
                 "median_seeing_arcsec": round(seeing, 3), "median_maglimit": round(maglim, 3),
                 "median_gap_minutes": round(cadence, 3), "span_minutes": round(span, 3),
@@ -139,10 +141,15 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
             used_nights[pick["night"]] = used_nights.get(pick["night"], 0) + 1
             picked += 1
     shortfall = rule.n_windows - len(chosen)
+    # No silent backfill from another stratum: a shortfall stops the benchmark before any pixel is opened.
+    status = "SELECTED" if shortfall == 0 else "SELECTION_SHORTFALL_INCONCLUSIVE"
     return {
+        "status": status,
         "rule_id": SELECTION_RULE_ID, "rule": {k: (list(v) if isinstance(v, tuple) else v) for k, v in rule.__dict__.items()},
         "seed": seed, "candidate_windows": len(candidates), "shortfall": shortfall,
-        "windows": [{**w, "window_id": hashlib.sha256(("|".join(w["exposure_ids"]) + f"|{w['field']}|{w['ccdid']}|{w['qid']}").encode()).hexdigest()}
+        "stratum_counts_selected": {str(g): sum(1 for w in chosen if w["strata"]["galactic"] == g) for g in range(len(rule.galactic_targets))},
+        "stratum_counts_available": {str(g): sum(1 for w in candidates if w["strata"]["galactic"] == g) for g in range(len(rule.galactic_targets))},
+        "windows": [] if shortfall else [{**w, "window_id": hashlib.sha256(("|".join(w["exposure_ids"]) + f"|{w['field']}|{w['ccdid']}|{w['qid']}").encode()).hexdigest()}
                     for w in chosen],
         "uses_pixels": False, "uses_catalogs_or_truth": False,
     }

@@ -11,13 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from indoria.discovery import frontend_a, scoring
+from indoria.discovery import frontend_a, frontend_b, scoring
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.sealing import TruthGate, TruthSeparationError, seal_arm_output
 from indoria.discovery.truth import KnownObject, WindowTruth
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "indoria"
-DISCOVERY_SIDE = ["config", "extraction", "differencing", "frontend_a", "linker", "tiling", "windows", "records"]
+DISCOVERY_SIDE = ["config", "extraction", "differencing", "frontend_a", "frontend_b", "linker", "tiling", "windows", "records",
+                  "registration", "seal_io", "window_exec", "window_worker", "packet"]
 FORBIDDEN = {"httpx", "socket", "requests", "urllib", "indoria.discovery.truth", "indoria.discovery.scoring",
              "indoria.discovery.sealing", "indoria.benchmark", "indoria.phase05", "indoria.phase04"}
 
@@ -46,11 +47,22 @@ def test_discovery_entry_point_accepts_no_truth_like_parameter():
     assert names == {"prepared", "cfg", "link"}
 
 
+def test_arm_b_entry_point_accepts_only_products_not_truth():
+    assert set(inspect.signature(frontend_b.run_arm_b).parameters) == {"prepared", "diff_paths", "cfg", "link"}
+
+
+def test_acquisition_may_reach_only_the_irsa_archive_host():
+    from indoria.discovery import acquisition
+    assert acquisition.ALLOWED_HOST == "irsa.ipac.caltech.edu"
+    with pytest.raises(acquisition.AcquisitionError):
+        acquisition.http_fetch("https://ssp.imcce.fr/anything", Path("/tmp/x"))
+
+
 def test_importing_the_discovery_path_never_loads_truth_modules():
     code = (
-        "import sys, indoria.discovery.frontend_a, indoria.discovery.windows;"
+        "import sys, indoria.discovery.window_worker, indoria.discovery.frontend_a, indoria.discovery.frontend_b, indoria.discovery.windows;"
         "bad=[m for m in sys.modules if m.startswith(('indoria.discovery.truth','indoria.discovery.scoring',"
-        "'indoria.discovery.sealing','indoria.benchmark','indoria.phase05','httpx'))];"
+        "'indoria.discovery.sealing','indoria.discovery.execution','indoria.discovery.acceptance','indoria.discovery.truth_provider','indoria.benchmark','indoria.phase05'))];"
         "print(bad)"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout

@@ -12,7 +12,7 @@ ADJUDICATION_LABELS = (
 
 def operational_summary(payloads: list[dict]) -> dict:
     """Per-arm operating cost, from sealed payloads only (no truth)."""
-    rows = [p for p in payloads if "unavailable" not in p]
+    rows = [p for p in payloads if p.get("status", "EXECUTED") == "EXECUTED" and "unavailable" not in p]
     if not rows:
         return {"windows": 0}
     link = [p["link_counts"] for p in rows]
