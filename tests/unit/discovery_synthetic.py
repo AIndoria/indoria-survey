@@ -1,0 +1,82 @@
+"""Deterministic synthetic ZTF-like windows for the discovery benchmark tests (no real data)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from astropy.wcs import WCS
+
+SCALE_ARCSEC = 1.012
+
+
+@dataclass
+class FakeExposure:
+    exposure_id: str
+    image: np.ndarray
+    mask: np.ndarray
+    wcs: WCS
+    midpoint_tai_mjd: float
+    exposure_seconds: float
+    seeing_fwhm_px: float
+    quality: dict
+
+
+def make_wcs(shape, crval=(150.0, 20.0), offset_arcsec=(0.0, 0.0)) -> WCS:
+    ny, nx = shape
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crpix = [nx / 2 + 0.5, ny / 2 + 0.5]
+    w.wcs.cdelt = [-SCALE_ARCSEC / 3600.0, SCALE_ARCSEC / 3600.0]
+    w.wcs.crval = [crval[0] + offset_arcsec[0] / 3600.0, crval[1] + offset_arcsec[1] / 3600.0]
+    return w
+
+
+def render(shape, sources, rng, *, background=200.0, noise=8.0, sigma=1.1, transparency=1.0):
+    ny, nx = shape
+    img = background + rng.normal(0.0, noise, size=shape)
+    for x, y, flux in sources:
+        r = int(np.ceil(5 * sigma))
+        x0, x1 = max(0, int(x) - r), min(nx, int(x) + r + 2)
+        y0, y1 = max(0, int(y) - r), min(ny, int(y) + r + 2)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        img[y0:y1, x0:x1] += (
+            transparency * flux / (2 * np.pi * sigma**2)
+            * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma**2))
+        )
+    return img
+
+
+def make_window(
+    *, shape=(1600, 1792), n_stars=120, movers=(), seed=7, minutes=(0, 8, 16, 24, 32, 40),
+    flicker=False, extra_static=(),
+):
+    """Six exposures. ``movers``: iterable of (x0, y0, vx_px_per_min, vy_px_per_min, flux)."""
+    rng = np.random.default_rng(seed)
+    stars = [
+        (rng.uniform(20, shape[1] - 20), rng.uniform(20, shape[0] - 20), rng.uniform(3000, 30000))
+        for _ in range(n_stars)
+    ]
+    stars += list(extra_static)
+    exposures = []
+    for k, t in enumerate(minutes):
+        shift = (0.15 * k, -0.1 * k)  # sub-pixel registration offsets, in arcsec
+        wcs = make_wcs(shape, offset_arcsec=shift)
+        px_shift = (-shift[0] / SCALE_ARCSEC * -1.0, shift[1] / SCALE_ARCSEC)
+        sources = []
+        for x, y, f in stars:
+            ff = f * (1.0 + 0.15 * rng.uniform(-1, 1)) if flicker else f
+            sources.append((x + px_shift[0], y - px_shift[1], ff))
+        for x0, y0, vx, vy, flux in movers:
+            sources.append((x0 + vx * t + px_shift[0], y0 + vy * t - px_shift[1], flux))
+        transparency = [1.0, 1.02, 0.97, 1.01, 0.99, 1.03][k % 6]
+        image = render(shape, sources, rng, transparency=transparency)
+        exposures.append(
+            FakeExposure(
+                f"{1000 + k}", image, np.zeros(shape, bool), wcs, 61000.0 + t / 1440.0, 30.0, 2.6,
+                {"source_time_keyword": "TEST"},
+            )
+        )
+    return exposures, stars
