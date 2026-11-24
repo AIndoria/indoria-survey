@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+Date: Sat, 14 Nov 2026 10:27:27 GMT
+Server: Apache
+X-Frame-Options: SAMEORIGIN
+X-Content-Type-Options: nosniff
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Vary: Host
+Last-Modified: Thu, 12 Nov 2026 18:05:23 GMT
+Accept-Ranges: bytes
+Content-Length: 18425
+Cache-Control: no-cache
+Content-Security-Policy: frame-ancestors 'self';
+Content-Type: text/plain; charset=UTF-8
+

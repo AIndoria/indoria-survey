@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Date: Sat, 14 Nov 2026 10:27:26 GMT
+Server: Apache
+Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+X-Frame-Options: SAMEORIGIN
+Last-Modified: Wed, 14 Dec 2022 20:00:00 GMT
+Accept-Ranges: bytes
+Content-Length: 12406
+Content-Type: text/plain; charset=UTF-8
+

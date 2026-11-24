@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Date: Sat, 14 Nov 2026 10:27:25 GMT
+Server: Apache
+Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+X-Frame-Options: SAMEORIGIN
+Last-Modified: Mon, 21 Dec 2020 19:39:26 GMT
+Accept-Ranges: bytes
+Content-Length: 32726016
+Content-Type: model/vnd.valve.source.compiled-map
+
