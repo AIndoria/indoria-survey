@@ -93,11 +93,13 @@ def test_fully_masked_mesh_cells_are_masked_and_counted_not_fatal():
     img = render((384, 384), [(300.0, 300.0, 6000.0)], rng)
     bad = np.zeros(img.shape, bool)
     bad[0:128, 0:128] = True  # several whole 64-px mesh cells
+    img[128:256, 0:128] = 0.0  # an unmasked constant (zero-variance) patch: rms == 0 in those cells
     acct = ExtractionAccounting()
     dets = extract_difference_detections(
         np.where(bad, 0.0, img), bad, make_wcs(img.shape), exposure_id="e", time_tai_mjd=61000.0,
         seeing_fwhm_px=2.6, registration_scatter_arcsec=0.2, exposure_seconds=30.0, time_source="T",
         config_sha256="a" * 64, cfg=ExtractionConfig(), accounting=acct,
     )
+    assert acct.invalid_rms_masked_pixels > 0
     assert any(abs(d.x - 300) < 1.5 for d in dets)
     assert not any(d.x < 128 and d.y < 128 for d in dets)

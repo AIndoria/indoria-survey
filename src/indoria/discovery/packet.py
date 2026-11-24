@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 
 from indoria.discovery.config import FROZEN, FrozenBenchmarkConfig
 from indoria.discovery.differencing import background_subtract, leave_one_out, warp
+from indoria.discovery.frontend_a import window_scales
 
 HALF = 20  # 41 x 41 reference-grid pixels per cutout
 AP_R, ANN_IN, ANN_OUT = 3.0, 8.0, 14.0  # fixed aperture/annulus (px); declared, not tuned
@@ -57,6 +58,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
     ref = prepared[0]
     reg = cfg.registration
     sub = [background_subtract(e.image, e.mask.astype(bool), reg) for e in prepared]
+    scales = result.scales or window_scales(prepared, sub, reg)  # Arm B results carry no scales
     members = candidate["member_sky_icrs_deg"]
     rows, cut_raw, cut_diff, cut_bad = [], {}, {}, {}
     for r, (ra, dec) in enumerate(members):
@@ -79,7 +81,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
                 v, b = warp(sub[i], e.mask.astype(bool), xi, yi, reg)
                 aligned.append(v)
                 bads.append(b)
-        diffs = leave_one_out(aligned, bads, result.scales, reg)
+        diffs = leave_one_out(aligned, bads, scales, reg)
         cx, cy = x - x0, y - y0
         for k, e in enumerate(prepared):
             raw = _phot(aligned[k], bads[k], cx, cy)

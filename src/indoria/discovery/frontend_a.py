@@ -72,20 +72,10 @@ def align_window(prepared, sub_native, ref_wcs, ra, dec, origin, shape, cfg) -> 
     return aligned, bads
 
 
-def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = True) -> ArmAResult:
-    t_start = time.monotonic()
-    prepared = sorted(prepared, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))
-    if len(prepared) < 4:
-        raise ValueError("a window needs at least four exposures")
-    sha = cfg.sha256()
+def window_scales(prepared, sub_native, reg) -> list[float]:
+    """Photometric scales from a deterministic lattice over the whole reference grid (V4 rule)."""
     ref = prepared[0]
     ny, nx = ref.image.shape
-    reg = cfg.registration
-    sub_native = [background_subtract(e.image, e.mask.astype(bool), reg) for e in prepared]
-    timings = {"background_subtract": time.monotonic() - t_start}
-
-    # photometric scales from a deterministic lattice over the whole reference grid
-    t0 = time.monotonic()
     s = reg.scale_lattice_stride_px
     lx, ly = np.meshgrid(np.arange(0, nx, s), np.arange(0, ny, s))
     lra, ldec = ref.wcs.pixel_to_world_values(lx, ly)
@@ -100,8 +90,23 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
             v, b = warp(sub_native[i], exp.mask.astype(bool), xi, yi, reg)
             lat.append(v)
             latbad.append(b)
-    scales = estimate_scales(lat, latbad, reg)
-    del lat, latbad
+    return estimate_scales(lat, latbad, reg)
+
+
+def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = True) -> ArmAResult:
+    t_start = time.monotonic()
+    prepared = sorted(prepared, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))
+    if len(prepared) < 4:
+        raise ValueError("a window needs at least four exposures")
+    sha = cfg.sha256()
+    ref = prepared[0]
+    ny, nx = ref.image.shape
+    reg = cfg.registration
+    sub_native = [background_subtract(e.image, e.mask.astype(bool), reg) for e in prepared]
+    timings = {"background_subtract": time.monotonic() - t_start}
+
+    t0 = time.monotonic()
+    scales = window_scales(prepared, sub_native, reg)
     timings["scales"] = time.monotonic() - t0
 
     tiles = plan_tiles(ny, nx, cfg.tiling)
