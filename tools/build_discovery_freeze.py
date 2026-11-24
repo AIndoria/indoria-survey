@@ -36,6 +36,9 @@ def main() -> None:
     ap.add_argument("--regression-summary", required=True)
     ap.add_argument("--test-report", required=True)
     ap.add_argument("--acceptance", required=True)
+    ap.add_argument("--plandoc", required=True)
+    ap.add_argument("--resources", required=True)
+    ap.add_argument("--retrospective", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs")
@@ -57,6 +60,17 @@ def main() -> None:
         "development_regression": {"summary_file_sha256": sha(Path(args.regression_summary)),
                                    "note": "development data only; never prospective validation"},
         "test_report_sha256": sha(Path(args.test_report)),
+        "plandoc": {"path": "plans/PHASE-07-DISCOVERY-PIPELINE-REPAIR-BENCHMARK.md", "sha256": sha(Path(args.plandoc))},
+        "resource_estimate_sha256": sha(Path(args.resources)),
+        "retrospective_comparison_sha256": sha(Path(args.retrospective)),
+        "arm_semantics": {
+            "arm_a": "indoria.discovery.frontend_a.run_arm_a + differencing.py + extraction.py (V4 values in config)",
+            "arm_b": "indoria.discovery.frontend_b.run_arm_b: scimrefdiffimg.fits.fz, STATUS==1, same grid/WCS, NaN bad pixels, no cross-arm substitution",
+            "tiling": "indoria.discovery.tiling: cores partition grid exactly once, 128 px halo, half-open ownership, quadrant-level linking",
+            "linker": "indoria.discovery.linker (DEFECT_FIXES list), gates identical to configs/phase02/detect-link.toml",
+            "candidate_reporting": "indoria.discovery.packet (reporting only, no veto)",
+            "truth_separation": "indoria.discovery.sealing.TruthGate + indoria.discovery.truth/scoring (post-seal only)",
+        },
         "execution_authorised": False,
     }
     text = json.dumps(package, sort_keys=True, indent=1)
