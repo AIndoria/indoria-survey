@@ -13,9 +13,10 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from discovery_synthetic import seal_empty_adjudication
 from test_discovery_execution import NO_EXCLUSIONS, RULE, _execute, _fixture, _freeze, _skybot
 
-from indoria.discovery import execution, finalization, governance, review
+from indoria.discovery import adjudication, execution, finalization, governance, review
 from indoria.discovery.config import FROZEN
 from indoria.discovery.governance import (
     Audit,
@@ -155,7 +156,10 @@ def world(tmp_path_factory):
     freeze = write_freeze(tmp / "freeze.json", package_for(repo))
     out, report = execute_in_fresh_interpreter(tmp, "main", blind_review=True, repo=repo, freeze=freeze, products=products, body=body)
     other, _ = execute_in_fresh_interpreter(tmp, "other", blind_review=False, repo=repo, freeze=freeze, products=products, body=body)
-    return {"tmp": tmp, "exposures": exposures, "products": products, "body": body, "repo": repo, "freeze": freeze, "out": out, "other": other, "report": report}
+    pre_adjudication = clone(out, tmp / "main-pre-adjudication")  # execute done, nothing sealed after it yet
+    for run in (out, other):  # the production flow: execute -> (review) -> adjudicate seal (explicit empty) -> finalize
+        seal_empty_adjudication(run, freeze, repo_root=repo)
+    return {"tmp": tmp, "exposures": exposures, "products": products, "body": body, "repo": repo, "freeze": freeze, "out": out, "other": other, "report": report, "pre": pre_adjudication}
 
 
 def fin(world, out, *, freeze=None, repo=None, counter=None, **kw):
@@ -224,7 +228,7 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
 def test_execution_module_ast_has_no_truth_side_imports():
     import ast
 
-    for name in ("execution.py", "governance.py"):
+    for name in ("execution.py", "governance.py", "adjudication.py"):
         tree = ast.parse((REAL / "src" / "indoria" / "discovery" / name).read_text())
         imported = {n.module.rsplit(".", 1)[-1] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module} | {
             a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
@@ -550,7 +554,8 @@ def test_deleted_pre_truth_audit_event_refuses(world, tmp_path):
 
 
 def test_truncated_audit_tail_refuses(world, tmp_path):
-    _audit_refusal(world, tmp_path, lambda lines: lines[:-1], exc=HandoffIntegrityError)  # chain still valid, but the execute stop event is gone
+    _audit_refusal(world, tmp_path, lambda lines: lines[:-2], exc=HandoffIntegrityError)  # chain still valid, but the execute stop event is gone
+    _audit_refusal(world, tmp_path / "b", lambda lines: lines[:-1], exc=execution.ReviewGateError)  # the adjudication-seal event is gone
 
 
 def test_reordered_pre_truth_audit_events_refuse(world, tmp_path):
@@ -695,3 +700,308 @@ def test_identity_enforced_execute_receipt_is_bound_into_the_audit_chain(world):
     assert receipt["audit_prefix"] == {"events": stop["seq"] - 1, "chain_head": events[stop["seq"] - 2]["chain"]}
     record = json.loads((out / "visual" / "VISUAL-STAGE-RECORD.json").read_text())
     assert record["record_sha256"] == execution.visual_record_digest(record) == receipt["visual_stage_record_sha256"]
+
+
+# ===================================================== 6. window execution seals (geometry, resources) ====
+def _wdir(out: Path) -> Path:
+    wid = json.loads((out / "EXECUTE-RECEIPT.json").read_text())["window_ids"][0]
+    return out / "windows" / wid
+
+
+def _edit_json(path: Path, fn):
+    data = json.loads(path.read_text())
+    fn(data)
+    rewrite(path, json.dumps(data, sort_keys=True))
+
+
+def _geometry_edit(fn):
+    return lambda out: _edit_json(_wdir(out) / "geometry.json", fn)
+
+
+def _resource_edit(key):
+    def mutate(out):
+        def fn(d):
+            assert key in d["resources"]
+            d["resources"][key] = d["resources"][key] * 3 + 1
+        _edit_json(_wdir(out) / "worker-result.json", fn)
+    return mutate
+
+
+def _wcs_edit(d):
+    original = d["exposures"][0]["wcs_header"]
+    d["exposures"][0]["wcs_header"] = original.replace("CTYPE1", "CTYPX1", 1)
+    assert d["exposures"][0]["wcs_header"] != original
+
+
+def _move_center(d):
+    d["center"][0] += 0.5
+
+
+def _grow_radius(d):
+    d["radius_deg"] += 0.5
+
+
+def _shift_midpoint(d):
+    d["exposures"][0]["midpoint_tai_mjd"] += 0.01
+
+
+@pytest.mark.parametrize("name, mutate", [
+    ("center", _geometry_edit(_move_center)),
+    ("radius", _geometry_edit(_grow_radius)),
+    ("midpoint", _geometry_edit(_shift_midpoint)),
+    ("wcs", _geometry_edit(_wcs_edit)),
+    ("wall_seconds", _resource_edit("wall_seconds")),
+    ("peak_rss", _resource_edit("peak_rss_gib")),
+    ("scratch", _resource_edit("scratch_gib")),
+    ("geometry_deleted", lambda out: (_wdir(out) / "geometry.json").unlink()),
+    ("worker_result_deleted", lambda out: (_wdir(out) / "worker-result.json").unlink()),
+    ("acquired_products_edited", lambda out: _edit_json(_wdir(out) / "acquired-products.json", lambda d: d.update(tampered=True))),
+])
+def test_window_input_tamper_after_execute_refuses_with_zero_truth(world, tmp_path, name, mutate):
+    out = refused(world, tmp_path, mutate)
+    reasons = " ".join(json.loads(x).get("reason", "") for x in (out / "audit.jsonl").read_text().splitlines())
+    assert "execution seal" in reasons, name
+
+
+def test_window_seal_edited_transplanted_or_removed_refuses(world, tmp_path):
+    def edit_unhashed(out):
+        _edit_json(_wdir(out) / "WINDOW-EXECUTION-SEAL.json", lambda d: d["files"].update({"worker-result.json": "0" * 64}))
+    refused(world, tmp_path / "a", edit_unhashed)
+
+    def edit_and_rehash(out):  # a self-consistent forgery still disagrees with the files and with the receipt aggregate
+        def fn(d):
+            d["files"]["geometry.json"] = "1" * 64
+            d["seal_sha256"] = execution.window_seal_digest(d)
+        _edit_json(_wdir(out) / "WINDOW-EXECUTION-SEAL.json", fn)
+    refused(world, tmp_path / "b", edit_and_rehash)
+
+    def transplant(out):  # the other execution's seal for the same window
+        src = _wdir(world["other"]) / "WINDOW-EXECUTION-SEAL.json"
+        rewrite(_wdir(out) / "WINDOW-EXECUTION-SEAL.json", src.read_text())
+    refused(world, tmp_path / "c", transplant)
+    refused(world, tmp_path / "d", lambda out: (_wdir(out) / "WINDOW-EXECUTION-SEAL.json").unlink())
+
+
+def test_window_seal_aggregate_is_bound_by_the_receipt_and_the_audit_chain(world, tmp_path):
+    receipt = json.loads((world["out"] / "EXECUTE-RECEIPT.json").read_text())
+    selection = json.loads((world["out"] / "selection" / "selection-manifest.json").read_text())
+    hashes, inputs = execution.verify_window_seals(world["out"], selection, receipt["selection_sha256"], execution.verify_all_seals(world["out"], selection))
+    assert execution.sha256_text(execution.canonical(hashes)) == receipt["window_seals_sha256"]
+    assert any(e["kind"] == "window_seals_complete" and e["window_seals_sha256"] == receipt["window_seals_sha256"] for e in map(json.loads, _audit_lines(world["out"])))
+    w = _wdir(world["out"])
+    seal = json.loads((w / "WINDOW-EXECUTION-SEAL.json").read_text())
+    assert seal["schema"] == "indoria-window-execution-seal-v1" and seal["window_id"] == w.name and seal["config_sha256"] == FROZEN.sha256()
+    assert seal["selection_sha256"] == receipt["selection_sha256"] and set(seal["arm_seals"]) == {"A", "B"}
+    assert all(seal["files"][n] for n in ("geometry.json", "worker-result.json", "acquired-products.json"))
+    for name in ("geometry.json", "worker-result.json", "acquired-products.json", "WINDOW-EXECUTION-SEAL.json"):
+        assert not (w / name).stat().st_mode & 0o222, name
+    assert inputs[w.name]["geometry"] is not None and "resources" in inputs[w.name]["worker_result"]
+
+
+def test_receipt_without_matching_window_aggregate_refuses(world, tmp_path):
+    def mutate(out):
+        receipt = json.loads((out / "EXECUTE-RECEIPT.json").read_text())
+        receipt["window_seals_sha256"] = "0" * 64
+        rewrite(out / "EXECUTE-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True))
+    refused(world, tmp_path, mutate)
+
+
+def test_window_seals_are_rechecked_immediately_before_truth(world, tmp_path, monkeypatch):
+    out = clone(world["out"], tmp_path / "run")
+    review.waive_review(out, reviewer="t", reason="governance test")
+    counter, real, calls = Counting(world["exposures"]), finalization.verify_window_seals, []
+
+    def second_call_sees_a_tampered_file(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:  # the pre-truth re-check, after the gate has already passed
+            _edit_json(_wdir(out) / "geometry.json", _move_center)
+        return real(*a, **k)
+    monkeypatch.setattr(finalization, "verify_window_seals", second_call_sees_a_tampered_file)
+    with pytest.raises(HandoffIntegrityError):
+        finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+    assert len(calls) == 2
+    assert_no_truth(out, counter)
+
+
+def test_finalize_parses_truth_context_from_the_sealed_bytes_only(world, tmp_path):
+    out = clone(world["out"], tmp_path / "run")
+    review.waive_review(out, reviewer="t", reason="governance test")
+    final, counter = fin(world, out)
+    assert final["state"] == "FINALIZED" and counter.calls >= 1
+    receipt = json.loads((world["out"] / "EXECUTE-RECEIPT.json").read_text())
+    assert final["window_seals_sha256"] == receipt["window_seals_sha256"]
+
+
+# ================================================= 7. sealed pre-truth adjudication (P2 labels) ====
+def _candidate_pairs(out):
+    selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
+    return [(arm, c) for arm, ids in adjudication.candidate_ids(out, selection).items() for c in ids]
+
+
+def _seal(world, out, labels, **kw):
+    return adjudication.seal_adjudication(out, labels, freeze_path=world["freeze"], repo_root=world["repo"], **kw)
+
+
+def _pre(world, tmp_path, name="pre"):
+    out = clone(world["pre"], tmp_path / name)
+    review.waive_review(out, reviewer="t", reason="governance test")
+    return out
+
+
+def test_finalize_has_no_adjudications_argument_and_requires_a_sealed_record(world, tmp_path):
+    import inspect
+
+    assert "adjudications" not in inspect.signature(finalization.finalize).parameters
+    out = _pre(world, tmp_path)
+    counter = Counting(world["exposures"])
+    with pytest.raises(adjudication.AdjudicationError, match="no sealed adjudication record"):
+        finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+    assert_no_truth(out, counter)
+
+
+def test_explicit_empty_record_is_sealed_read_only_and_audited_before_truth(world, tmp_path):
+    out = _pre(world, tmp_path)
+    record = _seal(world, out, {})
+    assert record["explicit_empty"] is True and record["label_count"] == 0 and not (out / adjudication.RECORD_PATH).stat().st_mode & 0o222
+    final, _ = fin(world, out)
+    k = kinds(out)
+    assert k.index("execute_stopped_before_truth") < k.index("adjudication_sealed") < k.index("finalize_start") < k.index("review_gate") < k.index("truth_gate_opening")
+    assert final["adjudication_record_sha256"] == record["record_sha256"]
+    event = next(json.loads(x) for x in _audit_lines(out) if json.loads(x)["kind"] == "adjudication_sealed")
+    assert event["record_file_sha256"] == hashlib.sha256((out / adjudication.RECORD_PATH).read_bytes()).hexdigest()
+
+
+def test_sealed_labels_give_the_same_result_as_passing_the_dict_directly(world, tmp_path):
+    pairs = _candidate_pairs(world["pre"])
+    assert pairs, "the synthetic fixture must produce at least one candidate to adjudicate"
+    labels = {}
+    for arm, cid in pairs:
+        labels.setdefault(arm, {})[cid] = "stationary_chain"
+    sealed_out = _pre(world, tmp_path, "sealed")
+    _seal(world, sealed_out, labels)
+    sealed_final, _ = fin(world, sealed_out)
+    direct_out = _pre(world, tmp_path, "direct")  # the pre-revision-5 path: evaluate_outputs with an in-memory dict
+    selection = json.loads((direct_out / "selection" / "selection-manifest.json").read_text())
+    direct = finalization.evaluate_outputs(direct_out, selection, Counting(world["exposures"]), adjudications=labels)
+    sealed_result = json.loads((sealed_out / "acceptance-result.json").read_text())
+    for key in ("verdicts", "scoring_summary", "adjudication_report", "per_window_scores", "arm_comparison"):
+        assert json.loads(json.dumps(direct[key], default=float)) == sealed_result[key], key
+    assert sealed_final["verdicts"] == {a: direct["verdicts"][a]["verdict"] for a in ("A", "B")}
+
+
+def test_label_tamper_after_sealing_refuses_before_truth(world, tmp_path):
+    pairs = _candidate_pairs(world["pre"])
+    arm, cid = pairs[0]
+
+    def sealed_run(name):
+        out = _pre(world, tmp_path, name)
+        _seal(world, out, {arm: {cid: "undecided"}})
+        return out
+
+    def run_refused(out, mutate, exc=adjudication.AdjudicationError):
+        mutate(out)
+        counter = Counting(world["exposures"])
+        with pytest.raises(exc):
+            finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+        assert_no_truth(out, counter)
+
+    p = lambda out: out / adjudication.RECORD_PATH  # noqa: E731
+    run_refused(sealed_run("change"), lambda out: _edit_json(p(out), lambda d: d["labels"][arm].update({cid: "artifact_or_residual"})))
+    run_refused(sealed_run("remove"), lambda out: _edit_json(p(out), lambda d: d["labels"][arm].pop(cid)))
+    def forge(d):  # self-consistent forgery: labels changed and the self-hash recomputed
+        d["labels"][arm][cid] = "artifact_or_residual"
+        d["record_sha256"] = adjudication.record_digest(d)
+    run_refused(sealed_run("rehash"), lambda out: _edit_json(p(out), forge))
+    run_refused(sealed_run("delete"), lambda out: p(out).unlink())
+    if len(pairs) > 1:
+        other_arm, other_cid = next(x for x in pairs if x != (arm, cid))
+        run_refused(sealed_run("add"), lambda out: _edit_json(p(out), lambda d: d["labels"][other_arm].update({other_cid: "stationary_chain"})))
+    empty = _pre(world, tmp_path, "empty")
+    _seal(world, empty, {})
+    run_refused(empty, lambda out: _edit_json(p(out), lambda d: d["labels"][arm].update({cid: "stationary_chain"})))
+
+
+def test_adjudication_record_from_another_execution_refuses(world, tmp_path):
+    out = _pre(world, tmp_path)
+    _seal(world, out, {})
+    foreign = world["other"] / adjudication.RECORD_PATH  # sealed against the other execution's receipt
+    rewrite(out / adjudication.RECORD_PATH, foreign.read_text())
+    counter = Counting(world["exposures"])
+    with pytest.raises(adjudication.AdjudicationError):
+        finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+    assert_no_truth(out, counter)
+
+
+def test_a_record_not_bound_to_the_receipt_is_refused_even_if_the_audit_agrees(world, tmp_path):
+    """Forge a record with a different binding AND a matching self-hash; only the audit-recorded file hash would catch a swap, so the binding must too."""
+    out = _pre(world, tmp_path)
+    _seal(world, out, {})
+    record = json.loads((out / adjudication.RECORD_PATH).read_text())
+    record["binding"]["execute_receipt_sha256"] = "f" * 64
+    record["record_sha256"] = adjudication.record_digest(record)
+    rewrite(out / adjudication.RECORD_PATH, json.dumps(record, indent=1, sort_keys=True))
+    counter = Counting(world["exposures"])
+    with pytest.raises(adjudication.AdjudicationError):
+        finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+    assert_no_truth(out, counter)
+
+
+def test_labels_for_nonexistent_candidates_or_outside_the_vocabulary_are_rejected_at_sealing(world, tmp_path):
+    out = _pre(world, tmp_path)
+    before = (out / "audit.jsonl").read_bytes()
+    pairs = _candidate_pairs(out)
+    with pytest.raises(adjudication.AdjudicationError, match="no sealed arm-A payload contains"):
+        _seal(world, out, {"A": {"not-a-candidate": "stationary_chain"}})
+    with pytest.raises(adjudication.AdjudicationError, match="frozen vocabulary"):
+        _seal(world, out, {pairs[0][0]: {pairs[0][1]: "definitely_a_planet"}})
+    with pytest.raises(adjudication.AdjudicationError, match="keyed by arm"):
+        _seal(world, out, {"C": {}})
+    assert not (out / adjudication.RECORD_PATH).exists() and (out / "audit.jsonl").read_bytes() == before
+
+
+def test_adjudication_can_be_sealed_only_once_and_not_after_finalize(world, tmp_path):
+    out = _pre(world, tmp_path)
+    _seal(world, out, {})
+    with pytest.raises(adjudication.AdjudicationError, match="already sealed"):
+        _seal(world, out, {})
+    fin(world, out)
+    with pytest.raises(TerminalStateError):
+        _seal(world, out, {})
+
+
+def test_adjudication_vocabulary_is_the_frozen_metrics_vocabulary():
+    from indoria.discovery import metrics
+
+    assert metrics.ADJUDICATION_LABELS is adjudication.ADJUDICATION_LABELS and "undecided" in adjudication.ADJUDICATION_LABELS
+
+
+# ============================================ 8. post-truth serendipity is non-gating and typed ====
+def test_serendipity_failure_does_not_strand_terminalization_or_change_p1_p5(world, tmp_path, monkeypatch):
+    base = clone(world["out"], tmp_path / "base")
+    review.waive_review(base, reviewer="t", reason="governance test")
+    good, _ = fin(world, base)
+    assert good["serendipity_disposition_status"] == "COMPLETE" and good["serendipity_error"] is None
+
+    out = clone(world["out"], tmp_path / "boom")
+    review.waive_review(out, reviewer="t", reason="governance test")
+
+    def boom(*a, **k):
+        raise RuntimeError("exploratory failure")
+    monkeypatch.setattr(finalization.serendipity, "disposition", boom)
+    final, counter = fin(world, out)
+    assert final["state"] == "FINALIZED" and final["serendipity_disposition_status"] == "FAILED"
+    assert final["serendipity_error"]["error_type"] == "RuntimeError" and "exploratory failure" in final["serendipity_error"]["error_message"]
+    for key in ("verdicts", "scoring_summary", "per_window_scores", "adjudication_report", "operational", "arm_comparison"):
+        assert json.loads((out / "acceptance-result.json").read_text())[key] == json.loads((base / "acceptance-result.json").read_text())[key], key
+    assert final["verdicts"] == good["verdicts"]
+    failed = json.loads((out / "serendipity-disposition.json").read_text())
+    assert failed["status"] == "SERENDIPITY_DISPOSITION_FAILED" and failed["gating"] is False
+    k = kinds(out)
+    assert k.index("truth_gate_opening") < k.index("serendipity_disposition") < k.index("finalize_complete") and k[-1] == "finalize_complete"
+    assert next(json.loads(x) for x in _audit_lines(out) if json.loads(x)["kind"] == "serendipity_disposition")["status"] == "FAILED"
+    queried = counter.calls
+    with pytest.raises(TerminalStateError):
+        fin(world, out, counter=counter)
+    assert counter.calls == queried
+    for name in ("EXECUTION-RECEIPT.json", "acceptance-result.json", "serendipity-disposition.json", "FILE-HASHES.json", "audit.jsonl"):
+        assert not (out / name).stat().st_mode & 0o222, name

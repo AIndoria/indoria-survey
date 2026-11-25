@@ -118,3 +118,12 @@ def write_fits_products(directory, exposures, *, field=100, ccdid=7, qid=1):
                      "filtercode": "zr", "imgtypecode": "o", "infobits": "0", "seeing": "2.6", "maglimit": "20.5",
                      "obsjd": f"{t.jd:.7f}", "obsdate": t.iso[:19] + "+00", "ra": "150.0", "dec": "20.0", "filefracday": frac})
     return rows
+
+
+def seal_empty_adjudication(out, freeze_path, **kw):
+    """Seal an explicit empty pre-truth adjudication record (finalize reads P2 labels only from a sealed record)."""
+    from indoria.discovery import adjudication
+
+    if (out / adjudication.RECORD_PATH).exists():
+        return None
+    return adjudication.seal_adjudication(out, {}, freeze_path=freeze_path, **kw)

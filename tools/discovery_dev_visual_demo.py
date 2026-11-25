@@ -18,7 +18,7 @@ from pathlib import Path
 
 import hashlib
 
-from indoria.discovery import finalization, review
+from indoria.discovery import adjudication, finalization, review
 from indoria.discovery.config import FROZEN
 from indoria.discovery.execution import Audit, execute_selected_windows, write_text
 from indoria.discovery.records import canonical, sha256_text
@@ -56,6 +56,8 @@ def main():
     else:
         if not (review.is_sealed(out) or review.is_waived(out)):
             review.waive_review(out, reviewer="dev-demo", reason="development demonstration without human review")
+        if not (out / adjudication.RECORD_PATH).exists():
+            adjudication.seal_adjudication(out, {}, freeze_path=out / "dev-freeze-stub.json")  # explicit empty record
         print(json.dumps(finalization.finalize(out, default_transport(), freeze_path=out / "dev-freeze-stub.json"), indent=1))
 
 

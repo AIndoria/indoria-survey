@@ -11,6 +11,8 @@ intact, is itself recorded as ``finalize_refused``):
    authorisation record are verified against that freeze;
 4. the human-review record (seal or waiver) is verified and bound to this exact execute identity;
 5. immediately before the truth gate opens, identity and every arm seal are verified once more.
+   The sealed adjudication record (verified against the audit chain and the execute identity) is the only source of P2 labels, and
+   the window execution seals bind the geometry (truth-query context) and worker resources (P4) that finalize reads.
 Afterwards the full chain is verified again before the terminal receipt is written; terminal outputs are read-only.
 """
 
@@ -23,7 +25,7 @@ from pathlib import Path
 from astropy.io import fits
 from astropy.wcs import WCS
 
-from indoria.discovery import acceptance, metrics, scoring
+from indoria.discovery import acceptance, adjudication, metrics, scoring
 from indoria.discovery import review as review_mod
 from indoria.discovery import serendipity
 from indoria.discovery.config import FROZEN
@@ -42,6 +44,7 @@ from indoria.discovery.execution import (
     verify_audit_file,
     verify_execute_handoff,
     verify_runtime_identity,
+    verify_window_seals,
 )
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, verify_seal
@@ -56,10 +59,11 @@ def _wcs(header_string: str) -> WCS:
     return WCS(fits.Header.fromstring(header_string))
 
 
-def truth_windows_from_geometry(out: Path, window_ids: list[str]) -> dict:
+def truth_windows_from_geometry(out: Path, window_ids: list[str], geometry_by_window: dict | None = None) -> dict:
+    """``geometry_by_window`` carries geometry parsed from window-seal-verified bytes (production); without it the file is read (dev tools)."""
     windows = {}
     for wid in window_ids:
-        g = json.loads((Path(out) / "windows" / wid / "geometry.json").read_text())
+        g = geometry_by_window[wid] if geometry_by_window is not None else json.loads((Path(out) / "windows" / wid / "geometry.json").read_text())
         exps = []
         for e in g["exposures"]:
             w, (ny, nx) = _wcs(e["wcs_header"]), e["shape"]
@@ -95,7 +99,7 @@ class _Partial:
 
 def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, adjudications: dict | None = None,
                      artificial: ArtificialObjectProvider | None = None, extra_audit: dict | None = None, on_truth=None,
-                     before_truth=None, terminal_readonly: bool = False) -> dict:
+                     before_truth=None, terminal_readonly: bool = False, window_inputs: dict | None = None) -> dict:
     out = Path(out)
     audit = Audit(out / "audit.jsonl")
     sealed = out / "sealed"
@@ -115,7 +119,11 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
             payloads[(w["window_id"], arm)] = json.loads((sealed / seal.path).read_text())
     last_seal_seq = audit.n
     gate = TruthGate(sealed, selection_manifest)
-    geometry = truth_windows_from_geometry(out, [w["window_id"] for w in windows if (out / "windows" / w["window_id"] / "geometry.json").exists()])
+    if window_inputs is not None:  # production: only window-seal-verified, already-parsed inputs
+        has_geometry = [w["window_id"] for w in windows if window_inputs[w["window_id"]]["geometry"] is not None]
+        geometry = truth_windows_from_geometry(out, has_geometry, {k: window_inputs[k]["geometry"] for k in has_geometry})
+    else:
+        geometry = truth_windows_from_geometry(out, [w["window_id"] for w in windows if (out / "windows" / w["window_id"] / "geometry.json").exists()])
     provider = SkybotTruthProvider(geometry, skybot_transport, out / "truth" / "raw")
     if before_truth is not None:
         before_truth()  # last fail-closed check (runtime identity); raising here means no truth was opened
@@ -135,7 +143,10 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
     adjudications = adjudications or {}
     for w in windows:
         wid = w["window_id"]
-        wr = json.loads((out / "windows" / wid / "worker-result.json").read_text()) if (out / "windows" / wid / "worker-result.json").exists() else {}
+        if window_inputs is not None:
+            wr = window_inputs[wid]["worker_result"] or {}
+        else:
+            wr = json.loads((out / "windows" / wid / "worker-result.json").read_text()) if (out / "windows" / wid / "worker-result.json").exists() else {}
         res = wr.get("resources", {})
         for arm in ARMS:
             payload = payloads[(wid, arm)]
@@ -180,10 +191,12 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
 _REFUSALS = (AuthorisationError, ReviewGateError, TruthSeparationError, FileNotFoundError, review_mod.ReviewError)
 
 
-def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_path: Path | None = None, adjudications: dict | None = None,
+def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_path: Path | None = None,
              artificial: ArtificialObjectProvider | None = None, expected_execute_receipt_sha256: str | None = None,
              repo_root: Path | None = None, require_production: bool = False) -> dict:
-    """The only place truth may be opened. See the module docstring for the gate order."""
+    """The only place truth may be opened. See the module docstring for the gate order.
+
+    P2 adjudication labels are never an argument: they are read from the sealed ``adjudication/ADJUDICATION-RECORD.json``."""
     out = Path(out)
     audit = Audit(out / "audit.jsonl")  # recomputes the whole chain; AuditIntegrityError -> nothing is appended, no truth
     if audit.n == 0:
@@ -209,28 +222,48 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
                 raise ReviewGateError("blind visual review was requested: seal the human-review record (or waive it explicitly) before finalize")
         else:
             gate = {"state": "NOT_REQUESTED"}
+        selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
+        labels, adjudication_sha = adjudication.load_sealed_adjudication(out, receipt, audit.events(), selection)
+        arm_hashes = verify_all_seals(out, selection)
+        _, window_inputs = verify_window_seals(out, selection, receipt["selection_sha256"], arm_hashes)
     except _REFUSALS as exc:
         audit.event("finalize_refused", reason=f"{type(exc).__name__}: {exc}")
         raise
-    selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
     gate_seq = audit.event("review_gate", **{k: v for k, v in gate.items() if k != "window_status"})
     marks = review_mod.read_marks(out) if gate["state"] == "SEALED" else []
     window_status = gate.get("window_status") or {w["window_id"]: "NOT_REVIEWED" for w in selection["windows"]}
 
+    serendipity_status = {"status": "COMPLETE"}
+
     def post_truth(truth_by_window, payloads):
-        d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window)
-        write_text(out / "serendipity-disposition.json", json.dumps(d, indent=1, sort_keys=True, default=float), readonly=True)
+        """Exploratory and non-gating: P1-P5 and the verdict are already written; a failure here is recorded, never fatal."""
+        try:
+            d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window)
+            write_text(out / "serendipity-disposition.json", json.dumps(d, indent=1, sort_keys=True, default=float), readonly=True)
+        except Exception as exc:
+            serendipity_status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
+            try:
+                failed = {"status": "SERENDIPITY_DISPOSITION_FAILED", "error_type": type(exc).__name__, "error_message": str(exc)[:500],
+                          "gating": False, "p1_p5_unaffected": True}
+                write_text(out / "serendipity-disposition.json", json.dumps(failed, indent=1, sort_keys=True), readonly=True)
+            except Exception:  # the audit event below still records the failure
+                pass
 
     def before_truth():
         if enforce:
             verify_runtime_identity(package, repo_root=repo_root)
-        verify_all_seals(out, selection)
-        verify_audit_file(out / "audit.jsonl")
+        hashes = verify_all_seals(out, selection)
+        verify_window_seals(out, selection, receipt["selection_sha256"], hashes)
+        events = verify_audit_file(out / "audit.jsonl")[2]
+        recheck, _sha = adjudication.load_sealed_adjudication(out, receipt, events, selection)
+        if recheck != labels:
+            raise ReviewGateError("sealed adjudication labels changed between the gate and the truth opening")
 
-    result = evaluate_outputs(out, selection, skybot_transport, adjudications=adjudications, artificial=artificial,
-                              extra_audit={"review_gate": gate["state"], "review_gate_seq": gate_seq}, on_truth=post_truth,
-                              before_truth=before_truth, terminal_readonly=True)
+    result = evaluate_outputs(out, selection, skybot_transport, adjudications=labels, artificial=artificial,
+                              extra_audit={"review_gate": gate["state"], "review_gate_seq": gate_seq, "adjudication_record_sha256": adjudication_sha},
+                              on_truth=post_truth, before_truth=before_truth, terminal_readonly=True, window_inputs=window_inputs)
     audit = Audit(out / "audit.jsonl")
+    audit.event("serendipity_disposition", **serendipity_status)
     audit.event("finalize_complete", acceptance_result_sha256=hashlib.sha256((out / "acceptance-result.json").read_bytes()).hexdigest())
     audit.verify()  # completed chain verified again before the terminal receipt exists
     final = {"status": "EXECUTED", "state": "FINALIZED", "mode": receipt["mode"], "freeze_sha256": receipt["freeze_sha256"], "code_commit": receipt["code_commit"],
@@ -238,6 +271,8 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
              "execute_receipt_sha256": hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), "audit_events": audit.n, "audit_chain_head": audit.prev,
              "verdicts": {a: result["verdicts"][a]["verdict"] for a in ARMS}, "truth_audit": result["truth_audit"], "review_gate": gate["state"],
              "acceptance_result_sha256": hashlib.sha256((out / "acceptance-result.json").read_bytes()).hexdigest(),
+             "window_seals_sha256": receipt["window_seals_sha256"], "adjudication_record_sha256": adjudication_sha,
+             "serendipity_disposition_status": serendipity_status["status"], "serendipity_error": {k: v for k, v in serendipity_status.items() if k != "status"} or None,
              "serendipity_disposition_sha256": hashlib.sha256((out / "serendipity-disposition.json").read_bytes()).hexdigest() if (out / "serendipity-disposition.json").exists() else None}
     write_text(out / "EXECUTION-RECEIPT.json", json.dumps(final, indent=1, sort_keys=True), readonly=True)
     hashes = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.rglob("*"))

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
-from discovery_synthetic import make_window, write_fits_products
+from discovery_synthetic import make_window, seal_empty_adjudication, write_fits_products
 
 from indoria.discovery import execution, finalization, metadata, review
 from indoria.discovery.config import FROZEN
@@ -67,6 +67,7 @@ def _run(tmp_path, body, products, exposures, *, freeze=None, auth=None, rule=RU
     if receipt.get("state") == "TERMINAL_SHORTFALL":
         return receipt
     review.waive_review(tmp_path / "out", reviewer="test", reason="unit test")
+    seal_empty_adjudication(tmp_path / "out", freeze or _freeze(tmp_path))
     return finalization.finalize(tmp_path / "out", _skybot(exposures), freeze_path=freeze or _freeze(tmp_path))
 
 

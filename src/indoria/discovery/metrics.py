@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import statistics
 
-ADJUDICATION_LABELS = (
-    "stationary_chain", "known_object_unlisted_in_truth", "artifact_or_residual",
-    "plausible_unidentified_mover", "undecided",
-)
+from indoria.discovery.adjudication import ADJUDICATION_LABELS  # noqa: E402  (single frozen vocabulary, defined pre-truth)
 
 
 def operational_summary(payloads: list[dict]) -> dict:

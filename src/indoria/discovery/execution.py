@@ -16,6 +16,11 @@ Execute -> review -> finalize handoff (verified by ``verify_execute_handoff`` at
 * ``EXECUTE-RECEIPT.json`` is written read-only. It carries freeze SHA, code commit, selection SHA, aggregate arm-seal hash,
   visual-record hash, visual spec SHA, window set, ``blind_review_requested`` and an ``audit_prefix`` anchor
   (event count and chain head immediately before the stop event).
+* every window gets a read-only ``windows/<id>/WINDOW-EXECUTION-SEAL.json`` written after its worker finished: it binds the
+  window id, selection SHA, configuration SHA, the SHA-256 (or recorded absence) of ``geometry.json``, ``worker-result.json``
+  and ``acquired-products.json``, both arm payload hashes and arm seal-file hashes, and carries a self-hash. The receipt holds
+  ``window_seals_sha256``, the hash of the map window -> seal self-hash; finalize re-verifies all of it (and parses the
+  truth-query context and P4 resources from the very bytes it hashed) at the handoff and again immediately before truth.
 * the audit event ``execute_stopped_before_truth`` carries the receipt file SHA-256, so the receipt is part of the hash chain.
 """
 
@@ -51,7 +56,12 @@ from indoria.discovery.selection import SelectionRule, select_windows
 from indoria.discovery.visual_spec import VISUAL
 from indoria.discovery.window_exec import ARMS, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
 
-FINALIZE_STAGE_KINDS = ("finalize_start", "finalize_refused", "review_gate")
+FINALIZE_STAGE_KINDS = ("adjudication_sealed", "finalize_start", "finalize_refused", "review_gate")
+WINDOW_SEAL_NAME = "WINDOW-EXECUTION-SEAL.json"
+WINDOW_SEAL_SCHEMA = "indoria-window-execution-seal-v1"
+# every non-arm window file that finalize consumes (truth-query context from geometry; P4 resources from worker-result)
+# or that the exploratory/visual stages read; a null hash records legitimate absence (e.g. no geometry for a failed window)
+WINDOW_BOUND_FILES = ("geometry.json", "worker-result.json", "acquired-products.json")
 
 
 def _receipt_path(out: Path) -> Path:
@@ -133,11 +143,14 @@ def execute_selected_windows(out: Path, selection: dict, sel_sha: str, audit: Au
                     seal_arm_output(out / "sealed", arm, w["window_id"], _failed_payload(arm, w["window_id"], FROZEN.sha256(), exc, True), sel_sha)
     sealed_hashes = verify_all_seals(out, selection, audit)
     audit.event("algorithmic_sealing_complete", seals=len(sealed_hashes))
+    window_seal_hashes = seal_windows(out, selection, sel_sha, sealed_hashes)
+    audit.event("window_seals_complete", windows=len(window_seal_hashes), window_seals_sha256=sha256_text(canonical(window_seal_hashes)))
     window_ids = sorted(w["window_id"] for w in selection["windows"])
     identity = {"freeze_sha256": receipt_fields["freeze_sha256"], "code_commit": receipt_fields["code_commit"], "selection_sha256": sel_sha, "window_ids": window_ids}
     visual_record = run_visual_stage(out, selection, audit, python=python, identity=identity)
     receipt = {"schema": "indoria-execute-receipt-v1", "status": "AWAITING_REVIEW_THEN_FINALIZE", "state": "VISUAL_PRODUCTS_READY", **receipt_fields,
                "blind_review_requested": blind_review, "window_ids": window_ids, "algorithmic_seals_sha256": sha256_text(canonical(sealed_hashes)),
+               "window_seals_sha256": sha256_text(canonical(window_seal_hashes)),
                "visual_stage_record_sha256": visual_record["record_sha256"], "visual_spec_sha256": VISUAL.sha256(),
                "audit_prefix": {"events": audit.n, "chain_head": audit.prev}, "truth_queried": False}
     write_text(_receipt_path(out), json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
@@ -156,6 +169,69 @@ def verify_all_seals(out: Path, selection: dict, audit: Audit | None = None) -> 
             if audit is not None:
                 audit.event("seal_checked_pre_truth", window_id=w["window_id"], arm=arm, payload_sha256=seal.payload_sha256)
     return hashes
+
+
+def window_seal_digest(seal: dict) -> str:
+    body = {k: v for k, v in seal.items() if k != "seal_sha256"}
+    return sha256_text(json.dumps(body, indent=1, sort_keys=True))
+
+
+def _file_sha(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _window_seal_body(out: Path, window_id: str, sel_sha: str, arm_hashes: dict, files: dict) -> dict:
+    sealed = Path(out) / "sealed"
+    return {"schema": WINDOW_SEAL_SCHEMA, "window_id": window_id, "selection_sha256": sel_sha, "config_sha256": FROZEN.sha256(), "files": files,
+            "arm_seals": {arm: {"payload_sha256": arm_hashes[f"{window_id}.{arm}"],
+                                "seal_file_sha256": hashlib.sha256((sealed / f"{window_id}.{arm}.seal.json").read_bytes()).hexdigest()} for arm in ARMS}}
+
+
+def seal_windows(out: Path, selection: dict, sel_sha: str, arm_hashes: dict) -> dict:
+    """Write the read-only window execution seal of every window (after its worker finished) and make the bound files read-only."""
+    result = {}
+    for w in selection["windows"]:
+        wid = w["window_id"]
+        wdir = Path(out) / "windows" / wid
+        for name in WINDOW_BOUND_FILES:
+            if (wdir / name).exists():
+                (wdir / name).chmod(0o444)
+        seal = _window_seal_body(out, wid, sel_sha, arm_hashes, {n: _file_sha(wdir / n) for n in WINDOW_BOUND_FILES})
+        seal["seal_sha256"] = window_seal_digest(seal)
+        wdir.mkdir(parents=True, exist_ok=True)
+        write_text(wdir / WINDOW_SEAL_NAME, json.dumps(seal, indent=1, sort_keys=True), readonly=True)
+        result[wid] = seal["seal_sha256"]
+    return result
+
+
+def verify_window_seals(out: Path, selection: dict, sel_sha: str, arm_hashes: dict) -> tuple[dict, dict]:
+    """Verify every window seal and every file it binds. Returns (window -> seal self-hash, window -> parsed inputs).
+    The inputs (geometry, worker-result) are parsed from the bytes that were hashed, so a later edit cannot slip in."""
+    out = Path(out)
+    hashes, inputs = {}, {}
+    for w in selection["windows"]:
+        wid = w["window_id"]
+        wdir = out / "windows" / wid
+        sp = wdir / WINDOW_SEAL_NAME
+        if not sp.exists():
+            raise HandoffIntegrityError(f"window {wid} has no execution seal")
+        try:
+            seal = json.loads(sp.read_text())
+        except json.JSONDecodeError:
+            raise HandoffIntegrityError(f"window {wid} execution seal is not valid JSON") from None
+        if not isinstance(seal, dict) or seal.get("schema") != WINDOW_SEAL_SCHEMA or window_seal_digest(seal) != seal.get("seal_sha256"):
+            raise HandoffIntegrityError(f"window {wid} execution seal fails its self-hash")
+        raw = {n: (wdir / n).read_bytes() if (wdir / n).exists() else None for n in WINDOW_BOUND_FILES}
+        files = {n: (hashlib.sha256(b).hexdigest() if b is not None else None) for n, b in raw.items()}
+        expected = _window_seal_body(out, wid, sel_sha, arm_hashes, files)
+        expected["seal_sha256"] = seal["seal_sha256"]
+        if seal != expected:
+            changed = sorted(k for k in set(seal) | set(expected) if seal.get(k) != expected.get(k))
+            raise HandoffIntegrityError(f"window {wid} execution seal does not match the window files, arm seals or selection ({changed})")
+        hashes[wid] = seal["seal_sha256"]
+        inputs[wid] = {"geometry": json.loads(raw["geometry.json"]) if raw["geometry.json"] is not None else None,
+                       "worker_result": json.loads(raw["worker-result.json"]) if raw["worker-result.json"] is not None else None}
+    return hashes, inputs
 
 
 def run_visual_stage(out: Path, selection: dict, audit: Audit, *, python: str = sys.executable, identity: dict | None = None) -> dict:
@@ -250,6 +326,9 @@ def verify_execute_handoff(out: Path, package: dict, freeze_sha: str, events: li
     seals_sha = sha256_text(canonical(seals))
     if seals_sha != receipt.get("algorithmic_seals_sha256"):
         fail("aggregate algorithmic-seal hash differs from the execute receipt")
+    window_hashes, _ = verify_window_seals(out, selection, receipt["selection_sha256"], seals)
+    if sha256_text(canonical(window_hashes)) != receipt.get("window_seals_sha256"):
+        fail("aggregate window-execution-seal hash differs from the execute receipt")
     # ---- the visual-stage record itself (not merely its existence)
     vp = out / "visual" / "VISUAL-STAGE-RECORD.json"
     if not vp.exists():

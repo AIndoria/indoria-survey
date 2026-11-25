@@ -4,14 +4,16 @@
 It accepts only file paths and the exact freeze SHA-256; every scientific value is frozen in code and in
 the freeze package. Refuses to run without an authorisation record naming this exact freeze package.
 
-State machine (a real fresh run): execute -> [review add ... ; review seal | review waive] -> finalize
+State machine (a real fresh run): execute -> [review add ... ; review seal | review waive] -> adjudicate seal -> finalize
 
     run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR [--no-blind-review]
         metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth)
     run_discovery_benchmark.py review add  --out DIR --window W --tile r1c1 --products P... --frames N... --category C --reviewer R [--text T] [--xy X Y]
     run_discovery_benchmark.py review seal --out DIR --reviewer R [--reviewed W ...|--reviewed-all]   (unlisted windows -> NOT_REVIEWED)
     run_discovery_benchmark.py review waive --out DIR --reviewer R --reason T
-    run_discovery_benchmark.py finalize --freeze F --authorisation A --out DIR --adjudications J [--execute-receipt-sha256 H]
+    run_discovery_benchmark.py adjudicate seal --freeze F --authorisation A --out DIR (--labels J | --none) [--execute-receipt-sha256 H]
+        seals the pre-truth P2 adjudication record (explicit empty with --none); finalize reads labels only from that sealed record
+    run_discovery_benchmark.py finalize --freeze F --authorisation A --out DIR [--execute-receipt-sha256 H]
         the only command that may open truth. It takes the exact freeze package again, re-verifies runtime identity (git HEAD,
         configuration, this runner, every pinned module, no tracked modification), the execute handoff, the audit hash chain and the
         review seal/waiver, and refuses (zero truth queries) on any mismatch. One-shot: a finalized run is never finalized again.
@@ -30,8 +32,6 @@ from indoria.discovery import exclusions, governance
 from indoria.discovery import review as review_mod
 from indoria.discovery.execution import AuthorisationError, run_execute
 from indoria.discovery.visual_spec import PRODUCTS
-
-ARMS = ("A", "B")  # no truth/scoring import on the execute path; finalize imports its truth-side modules lazily
 
 
 def tap_transport(url, params):
@@ -68,14 +68,22 @@ def main(argv=None) -> int:
     rw = rsub.add_parser("waive")
     for flag in ("--out", "--reviewer", "--reason"):
         rw.add_argument(flag, required=True)
+    adj = sub.add_parser("adjudicate")
+    asub = adj.add_subparsers(dest="action", required=True)
+    aseal = asub.add_parser("seal")
+    for flag in ("--freeze", "--authorisation", "--out"):
+        aseal.add_argument(flag, required=True)
+    group = aseal.add_mutually_exclusive_group(required=True)
+    group.add_argument("--labels", help='JSON {"A": {candidate_id: label}, "B": {...}}')
+    group.add_argument("--none", action="store_true", help="seal an explicit empty adjudication record")
+    aseal.add_argument("--execute-receipt-sha256", default=None)
     fin = sub.add_parser("finalize")
     fin.add_argument("--freeze", required=True)
     fin.add_argument("--authorisation", required=True)
     fin.add_argument("--out", required=True)
-    fin.add_argument("--adjudications", required=True)
     fin.add_argument("--execute-receipt-sha256", default=None, help="receipt SHA-256 printed by execute (optional external anchor)")
     args = ap.parse_args(argv)
-    if args.command in ("execute", "finalize"):
+    if args.command in ("execute", "finalize", "adjudicate"):
         governance.assert_imported_from_repo()
     if args.command == "execute":
         manifest = json.loads(Path(args.exclusions).read_text())
@@ -96,14 +104,19 @@ def main(argv=None) -> int:
             receipt = review_mod.seal_review(out, reviewer=args.reviewer, reviewed_windows=windows if args.reviewed_all else args.reviewed, all_windows=windows)
         else:
             receipt = review_mod.waive_review(out, reviewer=args.reviewer, reason=args.reason)
+    elif args.command == "adjudicate":
+        from indoria.discovery import adjudication
+
+        labels = {} if args.none else json.loads(Path(args.labels).read_text())
+        record = adjudication.seal_adjudication(Path(args.out), labels, freeze_path=Path(args.freeze), authorisation_path=Path(args.authorisation),
+                                                expected_execute_receipt_sha256=args.execute_receipt_sha256)
+        receipt = {"adjudication_record_sha256": record["record_sha256"], "label_count": record["label_count"], "explicit_empty": record["explicit_empty"]}
     else:
         out = Path(args.out)
-        labels = json.loads(Path(args.adjudications).read_text())
-        assert set(labels) <= set(ARMS)
         from indoria.discovery.finalization import finalize  # truth-side modules are loaded only here
         from indoria.discovery.truth_provider import default_transport
 
-        receipt = finalize(out, default_transport(), freeze_path=Path(args.freeze), authorisation_path=Path(args.authorisation), adjudications=labels,
+        receipt = finalize(out, default_transport(), freeze_path=Path(args.freeze), authorisation_path=Path(args.authorisation),
                            expected_execute_receipt_sha256=args.execute_receipt_sha256, require_production=True)
         receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"], "audit_chain_head": receipt["audit_chain_head"]}
     print(json.dumps(receipt, indent=1, sort_keys=True))

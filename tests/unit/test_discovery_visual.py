@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from discovery_synthetic import make_window, write_fits_products
+from discovery_synthetic import make_window, seal_empty_adjudication, write_fits_products
 from PIL import Image
 from test_discovery_execution import MOVER, NO_EXCLUSIONS, RULE, _execute, _fixture, _freeze, _skybot
 
@@ -201,6 +201,7 @@ def test_execute_ends_before_truth_and_records_the_stop(executed):
 
 
 def _fin(executed, out, exposures, **kw):
+    seal_empty_adjudication(out, executed[0] / "freeze.json")
     return finalization.finalize(out, _skybot(exposures), freeze_path=executed[0] / "freeze.json", **kw)
 
 
@@ -247,6 +248,7 @@ def test_no_blind_review_flag_lets_finalize_run_without_a_review_record(tmp_path
     exposures, products, body = _fixture(tmp_path)
     receipt = _execute(tmp_path, body, products, blind_review=False)
     assert receipt["blind_review_requested"] is False
+    seal_empty_adjudication(tmp_path / "out", tmp_path / "freeze.json")
     final = finalization.finalize(tmp_path / "out", _skybot(exposures), freeze_path=tmp_path / "freeze.json")
     assert final["review_gate"] == "NOT_REQUESTED"
 

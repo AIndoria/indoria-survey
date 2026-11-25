@@ -54,7 +54,7 @@ def main() -> None:
     base = git("merge-base", "HEAD", "main")
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v4",
+        "schema": "indoria-discovery-preexecution-freeze-v5",
         "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
@@ -119,6 +119,22 @@ def main() -> None:
             "one_shot": {"execute": "refuses an output directory that holds any governed run state", "finalize": "refuses once EXECUTION-RECEIPT.json, acceptance-result.json or a truth event exists; terminal outputs are read-only", "replay": "not part of this freeze (would need a separately specified deterministic replay mode)"},
             "import_boundary": "the production execute command path loads no indoria.discovery truth, truth_provider, scoring, acceptance, sealing, metrics, serendipity or finalization module (fresh-interpreter tested)",
             "modules": ["governance.py", "execution.py", "finalization.py"],
+        },
+        "governance_v5": {
+            "window_execution_seal": {"file": "windows/<window_id>/WINDOW-EXECUTION-SEAL.json (read-only, self-hashed; written by execute after the window worker finished)",
+                                      "schema": "indoria-window-execution-seal-v1",
+                                      "binds": ["window_id", "selection_sha256", "config_sha256", "sha256 or recorded absence of geometry.json, worker-result.json, acquired-products.json",
+                                                "per-arm payload_sha256 and seal_file_sha256", "seal_sha256 = SHA-256(json.dumps(seal without seal_sha256, indent=1, sort_keys=True))"],
+                                      "receipt_field": "window_seals_sha256 = SHA-256(canonical({window_id: seal_sha256})); audit event window_seals_complete carries the same value",
+                                      "verified": ["verify_execute_handoff at finalize", "immediately before the truth gate opens"],
+                                      "finalize_inputs": "truth-query context (cone centre, radius, midpoints, WCS) and P4 resources are parsed from the bytes that were hashed against the seal; bound files are chmod 0444"},
+            "adjudication": {"record": "adjudication/ADJUDICATION-RECORD.json (read-only, self-hashed)", "command": "run_discovery_benchmark.py adjudicate seal (--labels J | --none)",
+                             "binds": ["execute receipt file SHA-256", "freeze", "selection", "window_ids", "algorithmic_seals_sha256", "window_seals_sha256", "candidate-id set"],
+                             "vocabulary": "metrics.ADJUDICATION_LABELS (single definition in adjudication.py); absent candidate == undecided; labels for candidates absent from the sealed payloads are rejected",
+                             "audit": "adjudication_sealed{record_file_sha256, record_sha256} is appended after execute_stopped_before_truth and before finalize_start; finalize requires exactly one and re-verifies it before truth",
+                             "finalize_has_no_adjudication_argument": True, "no_adjudication_means": "an explicit empty sealed record (--none), never a silent {}"},
+            "post_truth_serendipity": {"gating": False, "failure": "caught after acceptance-result.json is written; serendipity-disposition.json becomes a typed SERENDIPITY_DISPOSITION_FAILED record, the audit gets serendipity_disposition{status}, finalize_complete and the terminal receipt still complete and record serendipity_disposition_status COMPLETE|FAILED"},
+            "modules": ["adjudication.py"],
         },
         "execution_authorised": False,
     }
