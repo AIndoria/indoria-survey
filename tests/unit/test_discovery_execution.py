@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from discovery_synthetic import make_window, write_fits_products
 
-from indoria.discovery import execution, metadata, review
+from indoria.discovery import execution, finalization, metadata, review
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SelectionRule
 
@@ -67,7 +67,7 @@ def _run(tmp_path, body, products, exposures, *, freeze=None, auth=None, rule=RU
     if receipt.get("state") == "TERMINAL_SHORTFALL":
         return receipt
     review.waive_review(tmp_path / "out", reviewer="test", reason="unit test")
-    return execution.finalize(tmp_path / "out", _skybot(exposures))
+    return finalization.finalize(tmp_path / "out", _skybot(exposures), freeze_path=freeze or _freeze(tmp_path))
 
 
 @pytest.fixture(scope="module")
@@ -127,7 +127,7 @@ def test_missing_difference_products_give_a_sealed_arm_b_unavailable_record_and_
     b = json.loads(next((out / "sealed").glob("*.B.sealed.json")).read_text())
     a = json.loads(next((out / "sealed").glob("*.A.sealed.json")).read_text())
     assert b["status"] == "ARM_B_UNAVAILABLE" and a["status"] == "EXECUTED" and a["candidates"]
-    assert (out / "sealed").glob("*.B.seal.json")
+    assert len(list((out / "sealed").glob("*.B.seal.json"))) == 1
     result = json.loads((out / "acceptance-result.json").read_text())
     assert result["verdicts"]["B"]["gates"][2]["detail"]["archive_unavailable_windows"]
     assert not any(k.endswith(".B") for k in result["per_window_scores"])  # no cross-arm substitution

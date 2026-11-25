@@ -11,22 +11,27 @@ State machine (a real fresh run): execute -> [review add ... ; review seal | rev
     run_discovery_benchmark.py review add  --out DIR --window W --tile r1c1 --products P... --frames N... --category C --reviewer R [--text T] [--xy X Y]
     run_discovery_benchmark.py review seal --out DIR --reviewer R [--reviewed W ...|--reviewed-all]   (unlisted windows -> NOT_REVIEWED)
     run_discovery_benchmark.py review waive --out DIR --reviewer R --reason T
-    run_discovery_benchmark.py finalize --out DIR --adjudications J
-        the only command that may open truth; refuses until sealing, the visual stage and (if requested) the review seal/waiver are complete
+    run_discovery_benchmark.py finalize --freeze F --authorisation A --out DIR --adjudications J [--execute-receipt-sha256 H]
+        the only command that may open truth. It takes the exact freeze package again, re-verifies runtime identity (git HEAD,
+        configuration, this runner, every pinned module, no tracked modification), the execute handoff, the audit hash chain and the
+        review seal/waiver, and refuses (zero truth queries) on any mismatch. One-shot: a finalized run is never finalized again.
+        `execute` also refuses an output directory that already holds governed run state.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
 
-from indoria.discovery import exclusions
+from indoria.discovery import exclusions, governance
 from indoria.discovery import review as review_mod
-from indoria.discovery.execution import ARMS, AuthorisationError, finalize, run_execute
+from indoria.discovery.execution import AuthorisationError, run_execute
 from indoria.discovery.visual_spec import PRODUCTS
-from indoria.discovery.truth_provider import default_transport
+
+ARMS = ("A", "B")  # no truth/scoring import on the execute path; finalize imports its truth-side modules lazily
 
 
 def tap_transport(url, params):
@@ -64,9 +69,14 @@ def main(argv=None) -> int:
     for flag in ("--out", "--reviewer", "--reason"):
         rw.add_argument(flag, required=True)
     fin = sub.add_parser("finalize")
+    fin.add_argument("--freeze", required=True)
+    fin.add_argument("--authorisation", required=True)
     fin.add_argument("--out", required=True)
     fin.add_argument("--adjudications", required=True)
+    fin.add_argument("--execute-receipt-sha256", default=None, help="receipt SHA-256 printed by execute (optional external anchor)")
     args = ap.parse_args(argv)
+    if args.command in ("execute", "finalize"):
+        governance.assert_imported_from_repo()
     if args.command == "execute":
         manifest = json.loads(Path(args.exclusions).read_text())
         package = json.loads(Path(args.freeze).read_text())
@@ -74,6 +84,8 @@ def main(argv=None) -> int:
             raise AuthorisationError("exclusion manifest does not match the frozen digest")
         receipt = run_execute(Path(args.out), Path(args.freeze), Path(args.authorisation), metadata_transport=tap_transport,
                               exposure_exclusions=manifest, blind_review=not args.no_blind_review)
+        execute_receipt = Path(args.out) / "EXECUTE-RECEIPT.json"
+        receipt = {**receipt, "execute_receipt_sha256": hashlib.sha256(execute_receipt.read_bytes()).hexdigest() if execute_receipt.exists() else None}
     elif args.command == "review":
         out = Path(args.out)
         windows = [w["window_id"] for w in json.loads((out / "selection" / "selection-manifest.json").read_text())["windows"]]
@@ -88,8 +100,12 @@ def main(argv=None) -> int:
         out = Path(args.out)
         labels = json.loads(Path(args.adjudications).read_text())
         assert set(labels) <= set(ARMS)
-        receipt = finalize(out, default_transport(), adjudications=labels)
-        receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"]}
+        from indoria.discovery.finalization import finalize  # truth-side modules are loaded only here
+        from indoria.discovery.truth_provider import default_transport
+
+        receipt = finalize(out, default_transport(), freeze_path=Path(args.freeze), authorisation_path=Path(args.authorisation), adjudications=labels,
+                           expected_execute_receipt_sha256=args.execute_receipt_sha256, require_production=True)
+        receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"], "audit_chain_head": receipt["audit_chain_head"]}
     print(json.dumps(receipt, indent=1, sort_keys=True))
     return 0
 

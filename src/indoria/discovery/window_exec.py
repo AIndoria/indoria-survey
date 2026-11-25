@@ -23,9 +23,15 @@ TYPED_FAILURES = (RegistrationError, AcquisitionError)
 ARMS = ("A", "B")
 
 
+class ImmutableOutputError(RuntimeError):
+    pass
+
+
 def write_text(path: Path, text: str, *, readonly: bool = False) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
+        if not path.stat().st_mode & 0o222:  # governed outputs are written read-only and are never silently replaced
+            raise ImmutableOutputError(f"{path} is a read-only governed output and cannot be overwritten")
         path.chmod(0o644)
     path.write_text(text)
     if readonly:

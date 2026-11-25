@@ -16,7 +16,10 @@ import json
 import sys
 from pathlib import Path
 
-from indoria.discovery import execution, review
+import hashlib
+
+from indoria.discovery import finalization, review
+from indoria.discovery.config import FROZEN
 from indoria.discovery.execution import Audit, execute_selected_windows, write_text
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.truth_provider import default_transport
@@ -41,16 +44,19 @@ def main():
         assert len(selection["windows"]) == len(args.labels)
         selection["kind"] = "development-visual-demo"
         sel_sha = write_text(out / "selection" / "selection-manifest.json", canonical(selection), readonly=True)
+        stub = json.dumps({"configuration": {"sha256": FROZEN.sha256()}, "code": {"commit": "dev"}, "note": "development stub, not a freeze package"}, sort_keys=True)
+        write_text(out / "dev-freeze-stub.json", stub, readonly=True)
+        freeze_sha = hashlib.sha256(stub.encode()).hexdigest()
         audit = Audit(out / "audit.jsonl")
-        audit.event("start", mode="development_visual_demo")
+        audit.event("start", mode="development_visual_demo", freeze_sha256=freeze_sha, blind_review_requested=True, identity_enforced=False, code_commit="dev")
         receipt = execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=SOURCE / "fixture-root", python=sys.executable,
-                                           blind_review=True, receipt_fields={"mode": "development_visual_demo", "freeze_sha256": "dev", "code_commit": "dev",
-                                                                              "metadata_pool_sha256": "dev", "selection_sha256": sel_sha})
+                                           blind_review=True, receipt_fields={"mode": "development_visual_demo", "freeze_sha256": freeze_sha, "code_commit": "dev",
+                                                                              "metadata_pool_sha256": "dev", "selection_sha256": sel_sha, "identity_enforced": False})
         print(json.dumps(receipt, indent=1))
     else:
         if not (review.is_sealed(out) or review.is_waived(out)):
             review.waive_review(out, reviewer="dev-demo", reason="development demonstration without human review")
-        print(json.dumps(execution.finalize(out, default_transport()), indent=1))
+        print(json.dumps(finalization.finalize(out, default_transport(), freeze_path=out / "dev-freeze-stub.json"), indent=1))
 
 
 if __name__ == "__main__":

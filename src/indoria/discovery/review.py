@@ -130,7 +130,8 @@ def seal_review(out: Path, *, reviewer: str, reviewed_windows: list[str], all_wi
     assert set(status.values()) <= set(WINDOW_REVIEW_STATUS)
     body = {"reviewer": reviewer, "sealed_utc": clock(), "window_status": status, "marks": len(marks),
             "marks_sha256": _sha(canonical(marks)), "marks_chain_head": marks[-1]["chain"] if marks else None,
-            "visual_stage_record_sha256": hashlib.sha256((out / "visual" / "VISUAL-STAGE-RECORD.json").read_bytes()).hexdigest()}
+            "visual_stage_record_sha256": hashlib.sha256((out / "visual" / "VISUAL-STAGE-RECORD.json").read_bytes()).hexdigest(),
+            "execute_binding": execute_binding(out)}
     path = _dir(out) / "REVIEW-SEAL.json"
     _dir(out).mkdir(parents=True, exist_ok=True)
     path.write_text(canonical(body))
@@ -147,12 +148,23 @@ def waive_review(out: Path, *, reviewer: str, reason: str, clock=_now) -> dict:
         raise ReviewError("the review record is already sealed or waived")
     if read_marks(out):
         raise ReviewError("marks already exist; seal them instead of waiving")
-    body = {"reviewer": reviewer, "reason": reason, "waived_utc": clock(), "windows": "ALL_NOT_REVIEWED"}
+    body = {"reviewer": reviewer, "reason": reason, "waived_utc": clock(), "windows": "ALL_NOT_REVIEWED", "execute_binding": execute_binding(out),
+            "visual_stage_record_sha256": hashlib.sha256((out / "visual" / "VISUAL-STAGE-RECORD.json").read_bytes()).hexdigest()}
     _dir(out).mkdir(parents=True, exist_ok=True)
     p = _dir(out) / "REVIEW-WAIVER.json"
     p.write_text(canonical(body))
     p.chmod(0o444)
     return body
+
+
+def _verify_binding(out: Path, record: dict) -> None:
+    """A seal or waiver is valid only for the exact execute receipt and visual-stage record it was made against."""
+    current = execute_binding(out)
+    if record.get("execute_binding") != current:
+        raise ReviewError("the review record is not bound to this execute stage (transplanted, premature or stale)")
+    vsha = hashlib.sha256((out / "visual" / "VISUAL-STAGE-RECORD.json").read_bytes()).hexdigest()
+    if record.get("visual_stage_record_sha256") != vsha:
+        raise ReviewError("the visual-stage record changed after the review was sealed or waived")
 
 
 def verify_review(out: Path) -> dict:
@@ -163,10 +175,24 @@ def verify_review(out: Path) -> dict:
         marks = read_marks(out)
         if _sha(canonical(marks)) != seal["marks_sha256"] or len(marks) != seal["marks"]:
             raise ReviewError("review marks changed after sealing")
+        _verify_binding(out, seal)
         return {"state": "SEALED", "seal_sha256": hashlib.sha256((_dir(out) / "REVIEW-SEAL.json").read_bytes()).hexdigest(), "window_status": seal["window_status"]}
     if is_waived(out):
+        _verify_binding(out, json.loads((_dir(out) / "REVIEW-WAIVER.json").read_text()))
         return {"state": "WAIVED", "waiver_sha256": hashlib.sha256((_dir(out) / "REVIEW-WAIVER.json").read_bytes()).hexdigest()}
     return {"state": "OPEN"}
+
+
+def execute_binding(out: Path) -> dict:
+    """Identity of the exact execute stage this review record belongs to (recomputed from the files on disk)."""
+    out = Path(out)
+    rp, vp = out / "EXECUTE-RECEIPT.json", out / "visual" / "VISUAL-STAGE-RECORD.json"
+    if not rp.exists() or not vp.exists():
+        raise ReviewError("the execute receipt and the visual-stage record must exist before a review is recorded")
+    receipt = json.loads(rp.read_text())
+    return {"execute_receipt_sha256": hashlib.sha256(rp.read_bytes()).hexdigest(), "visual_stage_record_file_sha256": hashlib.sha256(vp.read_bytes()).hexdigest(),
+            "visual_stage_record_sha256": receipt.get("visual_stage_record_sha256"), "freeze_sha256": receipt.get("freeze_sha256"),
+            "selection_sha256": receipt.get("selection_sha256"), "window_ids": receipt.get("window_ids")}
 
 
 def blank_status(all_windows: list[str]) -> dict:

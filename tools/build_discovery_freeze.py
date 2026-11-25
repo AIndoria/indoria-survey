@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 3) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 4) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
-from indoria.discovery import linker, metadata
+from indoria.discovery import governance, linker, metadata
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SELECTION_RULE_ID, SelectionRule
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
@@ -54,7 +54,7 @@ def main() -> None:
     base = git("merge-base", "HEAD", "main")
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v3",
+        "schema": "indoria-discovery-preexecution-freeze-v4",
         "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
@@ -94,19 +94,35 @@ def main() -> None:
             "tiling": "indoria.discovery.tiling: cores partition grid exactly once, 128 px halo, half-open ownership, quadrant-level linking",
             "linker": "indoria.discovery.linker (DEFECT_FIXES list), gates identical to configs/phase02/detect-link.toml",
             "candidate_reporting": "indoria.discovery.packet (reporting only, no veto)",
-            "truth_separation": "indoria.discovery.sealing.TruthGate + indoria.discovery.truth/scoring (post-seal only)",
+            "truth_separation": "indoria.discovery.sealing.TruthGate + indoria.discovery.truth/scoring (post-seal only), imported only by indoria.discovery.finalization",
         },
         "visual_serendipity_lane": {
             "spec": asdict(VISUAL), "spec_sha256": VISUAL.sha256(), "products": list(PRODUCTS), "review_categories": list(CATEGORIES),
             "modules": ["visual_spec.py", "visual.py", "visual_worker.py", "review.py", "serendipity.py"],
-            "state_machine": ["execute: metadata, selection, selection seal, acquisition, Arm A/B, packets, arm seals, seal verification, blind visual products, STOP (no truth)",
-                              "review add* then review seal | review waive (optional; windows not declared reviewed are NOT_REVIEWED)",
-                              "finalize: verifies seals, visual stage record and (if requested) review seal/waiver; only then truth, scoring, P1-P5, then exploratory disposition"],
+            "state_machine": ["execute: runtime identity, one-shot output check, metadata, selection, selection seal, acquisition, Arm A/B, packets, arm seals, seal verification, blind visual products, immutable receipt, STOP (no truth)",
+                              "review add* then review seal | review waive (optional; windows not declared reviewed are NOT_REVIEWED); seal/waiver bound to the execute receipt and visual-stage record",
+                              "finalize: audit chain, freeze, execute handoff, runtime identity, review binding, pre-truth identity re-check; only then truth, scoring, P1-P5, then exploratory disposition; one-shot"],
             "is_detector_gate_or_p1_p5_input": False, "human_findings_alter_candidates_or_reprocess": False,
             "cost_accounting": "reported separately from P4", "demo_summary_sha256": sha(Path(args.visual_demo_summary)), "cost_estimate_sha256": sha(Path(args.visual_cost)),
         },
+        "governance_v4": {
+            "runtime_identity": {"verifier": "indoria.discovery.governance.verify_runtime_identity", "run_at": ["execute (before any metadata or network work)", "finalize gate", "finalize immediately before the truth gate opens"],
+                                 "checks": ["git HEAD == code.commit", "FROZEN.sha256() == configuration.sha256", "tools/run_discovery_benchmark.py SHA-256 == production_runner.entry_point_sha256",
+                                            "every production_runner.modules file hashes to its frozen SHA-256 and is tracked by git", "no unlisted *.py in src/indoria/discovery",
+                                            "no tracked modification (staged or unstaged) under src, tools, configs"],
+                                 "finalize_inputs": "the exact freeze package and the authorisation record are supplied again; identity is never derived from the execute receipt alone"},
+            "execute_handoff": {"receipt": "EXECUTE-RECEIPT.json (read-only; SHA-256 recorded in the audit event execute_stopped_before_truth)",
+                                "receipt_binds": ["freeze_sha256", "code_commit", "selection_sha256", "algorithmic_seals_sha256", "visual_stage_record_sha256", "visual_spec_sha256", "window_ids", "blind_review_requested", "audit_prefix{events, chain_head}"],
+                                "visual_stage_record": "VISUAL-STAGE-RECORD.json (read-only); record_sha256 = SHA-256 of json.dumps(record without record_sha256, indent=1, sort_keys=True); carries seals_sha256, selection_sha256, freeze_sha256, code_commit, spec_sha256, window_ids",
+                                "review_binding": "REVIEW-SEAL.json / REVIEW-WAIVER.json carry execute_binding (receipt file SHA, visual-record file SHA and self-hash, freeze, selection, window set) and are re-verified at finalize"},
+            "audit_chain": "c_0 = 64 zeros; c_k = SHA-256(c_{k-1} + canonical_json(event_k without chain)); contiguous seq from 1; recomputed on every open; verified before truth, after finalization and before the terminal receipt",
+            "one_shot": {"execute": "refuses an output directory that holds any governed run state", "finalize": "refuses once EXECUTION-RECEIPT.json, acceptance-result.json or a truth event exists; terminal outputs are read-only", "replay": "not part of this freeze (would need a separately specified deterministic replay mode)"},
+            "import_boundary": "the production execute command path loads no indoria.discovery truth, truth_provider, scoring, acceptance, sealing, metrics, serendipity or finalization module (fresh-interpreter tested)",
+            "modules": ["governance.py", "execution.py", "finalization.py"],
+        },
         "execution_authorised": False,
     }
+    governance.verify_runtime_identity(package)  # a freeze built from a clean tree must pass the runtime verifier it pins
     text = json.dumps(package, sort_keys=True, indent=1)
     Path(args.out).write_text(text)
     print(hashlib.sha256(text.encode()).hexdigest())

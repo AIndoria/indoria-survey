@@ -17,7 +17,8 @@ from pathlib import Path
 
 import numpy as np
 
-from indoria.discovery.execution import ARMS, Audit, evaluate_outputs, write_text
+from indoria.discovery.execution import ARMS, Audit, write_text
+from indoria.discovery.finalization import evaluate_outputs
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.scoring import sep_arcsec
 from indoria.discovery.truth_provider import default_transport
@@ -79,7 +80,7 @@ def main():
     validation = {}
     for w in windows:
         wid = w["window_id"]
-        from indoria.discovery.execution import truth_windows_from_geometry
+        from indoria.discovery.finalization import truth_windows_from_geometry
         from indoria.discovery.truth_provider import SkybotTruthProvider
         provider = SkybotTruthProvider(truth_windows_from_geometry(out, [wid]), transport, out / "truth" / "raw")
         truth = provider.query(wid)

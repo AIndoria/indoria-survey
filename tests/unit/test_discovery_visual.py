@@ -16,7 +16,7 @@ from discovery_synthetic import make_window, write_fits_products
 from PIL import Image
 from test_discovery_execution import MOVER, NO_EXCLUSIONS, RULE, _execute, _fixture, _freeze, _skybot
 
-from indoria.discovery import execution, review, serendipity, visual
+from indoria.discovery import execution, finalization, review, serendipity, visual
 from indoria.discovery.visual_spec import PRODUCTS, VISUAL, contact_layout, plan_visual_tiles, tile_coverage
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "indoria" / "discovery"
@@ -69,7 +69,9 @@ def test_stretch_and_grey_quantisation_are_deterministic_and_shared_by_all_frame
     assert lo == pytest.approx(med - 2 * s) and hi == pytest.approx(med + 8 * s)
     g = visual.to_grey(frames[0], lo, hi)
     assert len(np.unique(g)) <= VISUAL.grey_levels and np.array_equal(g, visual.to_grey(frames[0], lo, hi))
-    assert np.array_equal(visual.to_grey(frames[0][::-1], lo, hi)[::-1], visual.to_grey(frames[0], lo, hi)[::-1][::-1][::1]) or True
+    flipped = visual.to_grey(frames[0][::-1], lo, hi)  # +y up: array row 0 is drawn at the bottom, so grey rows are the flipped array rows
+    assert np.array_equal(flipped, visual.to_grey(frames[0], lo, hi)[::-1])
+    assert np.array_equal(visual.to_grey(frames[0], lo, hi)[0], visual.to_grey(frames[0][-1:], lo, hi)[0]) and not np.array_equal(visual.to_grey(frames[0], lo, hi), visual.to_grey(frames[0], lo, hi)[::-1])
     flat = visual.stretch_bounds([np.full((4, 4), 5.0)])
     assert flat[1] > flat[0]  # zero-spread fallback
     assert visual.to_grey(np.array([[np.nan]]), lo, hi)[0, 0] == 0
@@ -105,7 +107,7 @@ def test_all_nine_tiles_cover_the_quadrant_and_chronology_is_deterministic(execu
     order = [i["exposure_id"] for i in m["chronological_exposures"]]
     assert order == [e.exposure_id for e in sorted(exposures, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))]
     assert [i["frame"] for i in m["chronological_exposures"]] == list(range(1, 7))
-    assert all(len(i["filefracday"]) == 14 or i["filefracday"] for i in m["chronological_exposures"])
+    assert len(m["chronological_exposures"]) == 6 and all(len(i["filefracday"]) == 14 and i["filefracday"].isdigit() for i in m["chronological_exposures"])
 
 
 def test_registered_and_native_detector_products_are_distinct(executed):
@@ -168,7 +170,7 @@ def test_arm_b_unavailable_is_an_explicit_record_not_a_substitution(tmp_path):
     out = tmp_path / "out"
     wid = json.loads((out / "selection" / "selection-manifest.json").read_text())["windows"][0]["window_id"]
     m = json.loads((out / "visual" / wid / "visual-manifest.json").read_text())
-    assert all(t["products"]["arm-b-difference"]["status"] == "ARM_B_UNAVAILABLE" for t in m["tiles"])
+    assert len(m["tiles"]) == 9 and all(t["products"]["arm-b-difference"]["status"] == "ARM_B_UNAVAILABLE" for t in m["tiles"])
     rec = json.loads((out / "visual" / wid / "tiles" / "r1c1" / "arm-b-difference.UNAVAILABLE.json").read_text())
     assert rec["status"] == "ARM_B_UNAVAILABLE"
     assert not (out / "visual" / wid / "tiles" / "r1c1" / "arm-b-difference.gif").exists()
@@ -198,6 +200,10 @@ def test_execute_ends_before_truth_and_records_the_stop(executed):
     assert not (out / "truth").exists() and not (out / "acceptance-result.json").exists()
 
 
+def _fin(executed, out, exposures, **kw):
+    return finalization.finalize(out, _skybot(exposures), freeze_path=executed[0] / "freeze.json", **kw)
+
+
 def _clone(executed, tmp_path):
     import shutil
 
@@ -210,11 +216,11 @@ def _clone(executed, tmp_path):
 def test_finalize_refuses_until_review_is_sealed_or_waived_and_makes_no_truth_query(executed, tmp_path):
     out, exposures = _clone(executed, tmp_path)
     with pytest.raises(execution.ReviewGateError):
-        execution.finalize(out, _skybot(exposures))
+        _fin(executed, out, exposures)
     kinds = [json.loads(x)["kind"] for x in (out / "audit.jsonl").read_text().splitlines()]
     assert "finalize_refused" in kinds and "truth_query" not in kinds and not (out / "truth").exists()
     review.waive_review(out, reviewer="abe", reason="not inspecting")
-    final = execution.finalize(out, _skybot(exposures))
+    final = _fin(executed, out, exposures)
     assert final["review_gate"] == "WAIVED" and final["truth_audit"]["opened_after_all_seals"]
     events = [json.loads(x) for x in (out / "audit.jsonl").read_text().splitlines()]
     k = [e["kind"] for e in events]
@@ -227,13 +233,13 @@ def test_finalize_refuses_without_visual_stage_or_with_a_broken_seal(executed, t
     (out / "visual" / "VISUAL-STAGE-RECORD.json").chmod(0o644)
     (out / "visual" / "VISUAL-STAGE-RECORD.json").unlink()
     with pytest.raises(execution.ReviewGateError):
-        execution.finalize(out, _skybot(exposures))
+        _fin(executed, out, exposures)
     (out / "visual" / "VISUAL-STAGE-RECORD.json").write_text("{}")
     victim = next((out / "sealed").glob("*.A.sealed.json"))
     victim.chmod(0o644)
     victim.write_text(victim.read_text() + " ")
     with pytest.raises(execution.TruthSeparationError):
-        execution.finalize(out, _skybot(exposures))
+        _fin(executed, out, exposures)
     assert not (out / "truth").exists()
 
 
@@ -241,7 +247,7 @@ def test_no_blind_review_flag_lets_finalize_run_without_a_review_record(tmp_path
     exposures, products, body = _fixture(tmp_path)
     receipt = _execute(tmp_path, body, products, blind_review=False)
     assert receipt["blind_review_requested"] is False
-    final = execution.finalize(tmp_path / "out", _skybot(exposures))
+    final = finalization.finalize(tmp_path / "out", _skybot(exposures), freeze_path=tmp_path / "freeze.json")
     assert final["review_gate"] == "NOT_REQUESTED"
 
 
@@ -308,8 +314,8 @@ def test_post_truth_disposition_classifies_marks_and_cannot_change_p1_p5(execute
     review.add_mark(out_a, window_id=wid, tile=tile["tile"], products=["science-native"], frames=[1], category="DETECTOR_LIKE", text="", reviewer="abe", tile_xy=(300.0, 300.0))
     review.seal_review(out_a, reviewer="abe", reviewed_windows=[wid], all_windows=[wid])
     review.waive_review(out_b, reviewer="abe", reason="none")
-    fa = execution.finalize(out_a, _skybot(exposures))
-    fb = execution.finalize(out_b, _skybot(exposures))
+    fa = _fin(executed, out_a, exposures)
+    fb = _fin(executed, out_b, exposures)
     # P1-P5 results are byte-identical with or without human marks
     ra = json.loads((out_a / "acceptance-result.json").read_text())
     rb = json.loads((out_b / "acceptance-result.json").read_text())
