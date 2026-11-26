@@ -48,14 +48,14 @@ def test_discovery_entry_point_accepts_no_truth_like_parameter():
 
 
 def test_arm_b_entry_point_accepts_only_products_not_truth():
-    assert set(inspect.signature(frontend_b.run_arm_b).parameters) == {"prepared", "diff_paths", "cfg", "link"}
+    assert set(inspect.signature(frontend_b.run_arm_b).parameters) == {"prepared", "diff_paths", "cfg", "link", "diff_reasons"}
 
 
 def test_acquisition_may_reach_only_the_irsa_archive_host():
     from indoria.discovery import acquisition
     assert acquisition.ALLOWED_HOST == "irsa.ipac.caltech.edu"
-    with pytest.raises(acquisition.AcquisitionError):
-        acquisition.http_fetch("https://ssp.imcce.fr/anything", Path("/tmp/x"))
+    rec = acquisition.http_fetcher()("https://ssp.imcce.fr/anything", Path("/tmp/x"), "science")
+    assert rec["outcome"] == "INVALID" and rec["reason"] == "host_not_allowed" and rec["attempts"] == []
 
 
 def test_importing_the_discovery_path_never_loads_truth_modules():

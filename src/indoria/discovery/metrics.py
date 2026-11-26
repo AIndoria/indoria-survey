@@ -34,12 +34,13 @@ def operational_summary(payloads: list[dict]) -> dict:
     }
 
 
-def adjudication_report(window_scores: list[dict], adjudications: dict[str, str]) -> dict:
+def adjudication_report(window_scores: list[dict], adjudications: dict[str, str], objective: dict | None = None) -> dict:
     """Human/pixel adjudication of the unresolved candidates. REPORTED ONLY: it never removes a
     candidate from the quantitative unresolved-candidate burden used by acceptance gate P2.
 
     ``adjudications`` maps candidate_id -> label from ADJUDICATION_LABELS. Undecided stays in the
-    denominator and is reported separately; nothing is dropped.
+    denominator and is reported separately; nothing is dropped. ``objective`` (window_id -> {candidate_id:
+    True/False/None}) is the sealed objective stationary-chain evidence; it is reported beside the labels.
     """
     unmatched = [c for w in window_scores for c in w["unresolved_candidate_ids"]]
     bad = [a for a in adjudications.values() if a not in ADJUDICATION_LABELS]
@@ -50,12 +51,91 @@ def adjudication_report(window_scores: list[dict], adjudications: dict[str, str]
     false_labels = ("stationary_chain", "artifact_or_residual")
     n_false = sum(counts[k] for k in false_labels)
     total_candidates = sum(w["candidates_total"] for w in window_scores)
+    obj = {}
+    for w in window_scores:
+        obj.update((objective or {}).get(w.get("window_id"), {}))
+    flagged_unresolved = sorted(c for c in unmatched if obj.get(c) is True)
+    matched = {o["recovered_by_candidate"] for w in window_scores for o in w.get("objects", []) if o.get("recovered_by_candidate")}
     return {
         "candidates_total": total_candidates, "unresolved_candidates": len(unmatched), "label_counts": counts,
         "false_tracklets": n_false, "false_tracklets_per_window": n_false / max(1, len(window_scores)),
         "false_fraction_of_all_candidates": n_false / total_candidates if total_candidates else None,
         "undecided": counts["undecided"],
+        "objective_stationary_unresolved": flagged_unresolved,
+        "objective_stationary_on_known_object_matched_candidates": sorted(c for c in matched if obj.get(c) is True),
+        "objective_not_evaluable_unresolved": sorted(c for c in unmatched if c in obj and obj[c] is None),
     }
+
+
+def _interval(k: int, n: int) -> dict:
+    from indoria.discovery.acceptance import wilson_lower
+
+    if n == 0:
+        return {"recovered": k, "eligible": n, "fraction": None, "wilson95_lower": None, "wilson95_upper": None}
+    upper = 1.0 - wilson_lower(n - k, n)
+    return {"recovered": k, "eligible": n, "fraction": k / n, "wilson95_lower": wilson_lower(k, n), "wilson95_upper": upper}
+
+
+STRATUM_NAMES = {0: "|b|<10", 1: "10<=|b|<25", 2: "|b|>=25"}
+RATE_BINS = ((0.3, 1.0), (1.0, 3.0), (3.0, 10.0), (10.0, 20.0), (20.0, 30.0))
+
+
+def stratified_report(selection: dict, window_scores: list[dict]) -> dict:
+    """Per-Galactic-latitude-stratum bright recovery (Wilson 95%) and unresolved burden (Garwood 95% upper / window).
+    Reporting only; the aggregate P1/P2 remain the gates."""
+    from indoria.discovery.acceptance import garwood_upper
+
+    stratum = {w["window_id"]: w["strata"]["galactic"] for w in selection["windows"] if "strata" in w}
+    out = {}
+    for g, name in STRATUM_NAMES.items():
+        ws = [s for s in window_scores if stratum.get(s["window_id"]) == g]
+        rows = [o for s in ws for o in s["objects"] if o["tier"] == "bright" and o["eligible"]]
+        k_unres = sum(len(s["unresolved_candidate_ids"]) for s in ws)
+        out[name] = {"scored_windows": len(ws), "selected_windows": sum(1 for v in stratum.values() if v == g),
+                     "bright": _interval(sum(1 for o in rows if o["recovered_by_candidate"]), len(rows)),
+                     "unresolved_candidates": k_unres,
+                     "unresolved_garwood95_upper_per_window": (garwood_upper(k_unres) / len(ws)) if ws else None}
+    return out
+
+
+def rate_bin_report(window_scores: list[dict]) -> dict:
+    """Bright eligible recovery by sky-motion rate bin (arcsec/min, half-open [lo, hi), last bin closed). Reporting only."""
+    out = {}
+    rows = [o for s in window_scores for o in s["objects"] if o["tier"] == "bright" and o["eligible"]]
+    for i, (lo, hi) in enumerate(RATE_BINS):
+        last = i == len(RATE_BINS) - 1
+        sel = [o for o in rows if o.get("rate_arcsec_min") is not None and lo <= o["rate_arcsec_min"] and (o["rate_arcsec_min"] <= hi if last else o["rate_arcsec_min"] < hi)]
+        out[f"{lo}-{hi}"] = _interval(sum(1 for o in sel if o["recovered_by_candidate"]), len(sel))
+    return out
+
+
+def static_veto_report(selection: dict, payloads: dict) -> dict:
+    """Per exposure: static/reference-proxy (``diff_static_dipole``) veto counts for Arm A and Arm B beside the exposure's
+    science seeing. The archive difference product carries no reference-image seeing, so the reference PSF is reported
+    as unavailable. Pre-truth sealed data only; reporting only."""
+    seeing = {r["expid"]: float(r["seeing"]) for w in selection["windows"] for r in w.get("rows", []) if r.get("seeing") not in (None, "")}
+    rows = []
+    for (wid, arm), p in sorted(payloads.items()):
+        if p.get("status", "EXECUTED") != "EXECUTED":
+            continue
+        for eid, acct in (p.get("accounting") or {}).items():
+            rows.append({"window_id": wid, "arm": arm, "exposure_id": eid, "science_seeing_arcsec": seeing.get(eid),
+                         "static_veto_count": (acct.get("reasons") or {}).get("diff_static_dipole", 0), "detections": acct.get("detections"),
+                         "eligible": acct.get("eligible")})
+    return {"rows": rows, "reference_seeing": "unavailable in the archive difference product (no reference-image PSF keyword)",
+            "note": "Arm B uses the background-subtracted science image as the reference-brightness proxy; compare its veto counts with Arm A per exposure and seeing"}
+
+
+def availability_report(payloads: dict) -> dict:
+    """Window/arm availability and failure classes, and Arm-B per-exposure product reasons (pre-truth sealed data)."""
+    status = {f"{wid}.{arm}": {"status": p.get("status", "EXECUTED"), "failure_class": (p.get("failure") or {}).get("class")}
+              for (wid, arm), p in sorted(payloads.items())}
+    reasons: dict[str, int] = {}
+    for (wid, arm), p in payloads.items():
+        if arm == "B" and p.get("status") == "ARM_B_UNAVAILABLE":
+            for r in (p.get("unavailable") or {}).get("products", {}).values():
+                reasons[r] = reasons.get(r, 0) + 1
+    return {"arm_windows": status, "arm_b_unavailable_product_reasons": reasons}
 
 
 def compare_arms(scores_a: list[dict], scores_b: list[dict]) -> dict:

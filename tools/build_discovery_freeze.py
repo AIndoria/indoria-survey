@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 4) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 6) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -14,9 +14,10 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
-from indoria.discovery import governance, linker, metadata
+from indoria.discovery import adjudication, governance, linker, metadata, stationary
 from indoria.discovery.config import FROZEN
-from indoria.discovery.selection import SELECTION_RULE_ID, SelectionRule
+from indoria.discovery.operations import FAILURE_CLASSES, OPS, PRODUCT_OUTCOMES
+from indoria.discovery.selection import PALOMAR_EAST_LONGITUDE_DEG, SELECTION_RULE_ID, SelectionRule
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,20 +47,27 @@ def main() -> None:
     ap.add_argument("--exclusions", required=True)
     ap.add_argument("--provider-validation", required=True)
     ap.add_argument("--supersedes", required=True)
+    ap.add_argument("--stationary-validation", required=True)
+    ap.add_argument("--power", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs")
+    dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs", "uv.lock")
     if dirty:
         raise SystemExit(f"working tree has uncommitted code changes:\n{dirty}")
     base = git("merge-base", "HEAD", "main")
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v5",
+        "schema": "indoria-discovery-preexecution-freeze-v6",
         "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
                  "historical_code_modified": bool(historical_diff), "historical_diff_stat": historical_diff},
         "configuration": {"sha256": FROZEN.sha256(), "values": asdict(FROZEN)},
+        "operations_policy": {"sha256": OPS.sha256(), "values": asdict(OPS),
+                              "schedules_seconds": {"irsa_products": OPS.irsa_products.schedule(), "irsa_tap_metadata": OPS.irsa_tap_metadata.schedule(),
+                                                    "skybot_truth": OPS.skybot_truth.schedule()},
+                              "product_outcomes": list(PRODUCT_OUTCOMES), "failure_classes": FAILURE_CLASSES},
+        "runtime_environment": governance.current_runtime_environment(ROOT),
         "linker_defect_fixes": list(linker.DEFECT_FIXES),
         "selection": {"rule_id": SELECTION_RULE_ID, "rule": asdict(SelectionRule()),
                       "seed": "SHA-256 of the approved freeze package file (the seed is derived by the runner, never supplied)",
@@ -71,7 +79,10 @@ def main() -> None:
                                    "canonicalisation": "numeric columns fixed-decimal, rows sorted by (obsjd, field, ccdid, qid, pid), "
                                                        "malformed rows rejected with reasons, duplicates resolved to the smallest pid"},
                       "exclusion_manifest_sha256": json.loads(Path(args.exclusions).read_text())["sha256"],
-                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill"},
+                      "observing_night_key": {"rule": "floor(JD_utc + east_longitude/360) rendered as the UTC date of that JD integer (Palomar local mean noon boundary)",
+                                              "palomar_east_longitude_deg": PALOMAR_EAST_LONGITUDE_DEG, "replaces": "floor(JD) (12:00 UTC boundary inside winter nights)"},
+                      "power_rationale_sha256": sha(Path(args.power)),
+                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill; one window per field and per Palomar night retained"},
         "production_runner": {"entry_point": "tools/run_discovery_benchmark.py", "entry_point_sha256": sha(ROOT / "tools/run_discovery_benchmark.py"),
                               "modules": {p.name: sha(p) for p in sorted((ROOT / "src/indoria/discovery").glob("*.py"))},
                               "authorisation": "requires an authorisation record naming this exact package SHA-256 and the frozen code commit",
@@ -101,7 +112,7 @@ def main() -> None:
             "modules": ["visual_spec.py", "visual.py", "visual_worker.py", "review.py", "serendipity.py"],
             "state_machine": ["execute: runtime identity, one-shot output check, metadata, selection, selection seal, acquisition, Arm A/B, packets, arm seals, seal verification, blind visual products, immutable receipt, STOP (no truth)",
                               "review add* then review seal | review waive (optional; windows not declared reviewed are NOT_REVIEWED); seal/waiver bound to the execute receipt and visual-stage record",
-                              "finalize: audit chain, freeze, execute handoff, runtime identity, review binding, pre-truth identity re-check; only then truth, scoring, P1-P5, then exploratory disposition; one-shot"],
+                              "finalize: audit chain, freeze, execute handoff, runtime identity, review binding, adjudication, cached-truth integrity, pre-truth identity re-check; only then (resumable) truth collection, scoring once, P1-P5, then exploratory disposition; terminal once complete or explicitly terminalized"],
             "is_detector_gate_or_p1_p5_input": False, "human_findings_alter_candidates_or_reprocess": False,
             "cost_accounting": "reported separately from P4", "demo_summary_sha256": sha(Path(args.visual_demo_summary)), "cost_estimate_sha256": sha(Path(args.visual_cost)),
         },
@@ -116,7 +127,7 @@ def main() -> None:
                                 "visual_stage_record": "VISUAL-STAGE-RECORD.json (read-only); record_sha256 = SHA-256 of json.dumps(record without record_sha256, indent=1, sort_keys=True); carries seals_sha256, selection_sha256, freeze_sha256, code_commit, spec_sha256, window_ids",
                                 "review_binding": "REVIEW-SEAL.json / REVIEW-WAIVER.json carry execute_binding (receipt file SHA, visual-record file SHA and self-hash, freeze, selection, window set) and are re-verified at finalize"},
             "audit_chain": "c_0 = 64 zeros; c_k = SHA-256(c_{k-1} + canonical_json(event_k without chain)); contiguous seq from 1; recomputed on every open; verified before truth, after finalization and before the terminal receipt",
-            "one_shot": {"execute": "refuses an output directory that holds any governed run state", "finalize": "refuses once EXECUTION-RECEIPT.json, acceptance-result.json or a truth event exists; terminal outputs are read-only", "replay": "not part of this freeze (would need a separately specified deterministic replay mode)"},
+            "one_shot": {"execute": "refuses an output directory that holds any governed run state", "finalize": "revision 6: refuses once EXECUTION-RECEIPT.json exists (terminal); truth collection after truth_gate_opening is resumable and recovery after acceptance_committed is terminalization-only (governance_v6); terminal outputs are read-only", "replay": "not part of this freeze (would need a separately specified deterministic replay mode)"},
             "import_boundary": "the production execute command path loads no indoria.discovery truth, truth_provider, scoring, acceptance, sealing, metrics, serendipity or finalization module (fresh-interpreter tested)",
             "modules": ["governance.py", "execution.py", "finalization.py"],
         },
@@ -135,6 +146,42 @@ def main() -> None:
                              "finalize_has_no_adjudication_argument": True, "no_adjudication_means": "an explicit empty sealed record (--none), never a silent {}"},
             "post_truth_serendipity": {"gating": False, "failure": "caught after acceptance-result.json is written; serendipity-disposition.json becomes a typed SERENDIPITY_DISPOSITION_FAILED record, the audit gets serendipity_disposition{status}, finalize_complete and the terminal receipt still complete and record serendipity_disposition_status COMPLETE|FAILED"},
             "modules": ["adjudication.py"],
+        },
+        "governance_v6": {
+            "network_policy": {"irsa_products": "operations.OPS.irsa_products", "irsa_tap_metadata": "operations.OPS.irsa_tap_metadata",
+                               "skybot_truth": "operations.OPS.skybot_truth", "jitter": "none (deterministic schedule)",
+                               "retryable": "HTTP 408/425/429/500/502/503/504 and transport errors", "absent": "HTTP 403/404/410", "invalid": "any other non-200 status, oversize body, disallowed host",
+                               "attempt_provenance": "every attempt (status or transport error, sleep that followed) is recorded in acquired-products.json, metadata/log.json and the audit chain (truth_query)"},
+            "availability": {"window_outcomes": {"ACQUIRED": "all science and mask products OK", "ACQUISITION_UNAVAILABLE": "first non-OK science/mask product ARCHIVE_UNAVAILABLE (sealed, both arms; P3 INCONCLUSIVE)",
+                                                 "FAILED/PRODUCT_ABSENT": "first non-OK science/mask product ABSENT", "FAILED/INVALID_PRODUCT": "INVALID product or preparation failure on acquired products"},
+                             "difference_products": "affect only that Arm-B exposure (missing | archive_unavailable | invalid_product); <4 usable -> ARM_B_UNAVAILABLE; never Arm A",
+                             "acquisition_budget_seconds": OPS.window_acquisition_budget_seconds, "p4_wall": "processing wall after acquisition; acquisition wall recorded separately",
+                             "worker_timeout_seconds": OPS.window_worker_timeout_seconds, "visual_worker_timeout_seconds": OPS.visual_worker_timeout_seconds},
+            "attempt_identity": {"authorisation_fields": ["freeze_sha256", "execution_authorised", "execution_attempt_id", "attempt_ledger (absolute, outside the run directory)",
+                                                          "acknowledges_consumed_attempts (optional; explicit new governance decision)"],
+                                 "ledger": "governance.AttemptLedger: append-only, hash-chained, fsync per event",
+                                 "states": list(governance.ATTEMPT_STATES), "pixels_opened": "true from the durable ledger event attempt_pixels_opened, appended after the selection seal and before the first window worker (no product request precedes it)",
+                                 "rules": ["NEW or PRE_PIXEL may execute (fresh output directory each try)", "SPENT (pixels opened, no receipt; or aborted), EXECUTED, SHORTFALL never execute again",
+                                           "any other attempt under the same freeze that opened pixels must be acknowledged by the new authorisation"]},
+            "run_states": ["PRE_TRUTH", "TRUTH_COLLECTION (resumable)", "ACCEPTANCE_COMMITTED (terminalization-only)", "TERMINAL"],
+            "truth_collection": {"identity": "truth_provider.query_key(window_id, exposure_id, exact request parameters)", "certification": "truth_provider.certify_response (pure)",
+                                 "store": "truth/raw/<sha256>.json read-only + audit truth_query / truth_exposure_certified / truth_exposure_uncertified",
+                                 "resume": "certified exposures are never re-queried; only missing/uncertified exposures are queried; every cached response re-hashed and re-certified first (TruthStoreIntegrityError)",
+                                 "incomplete": "TRUTH_INCOMPLETE_RESUMABLE (not terminal) or explicit terminalize_incomplete_truth=<reason>: no further query, unscored incomplete windows, P5 INCONCLUSIVE",
+                                 "acceptance_commit": "acceptance-result.json.pending -> audit acceptance_committed{sha256} -> rename read-only"},
+            "objective_stationary_chain": {"rule_id": stationary.RULE_ID, "rule": asdict(stationary.RULE), "rule_sha256": stationary.RULE.sha256(),
+                                           "inputs": "packet summary rows (fixed-position raw aperture persistence and scale-normalised other/own flux), sealed in the arm payload pre-truth",
+                                           "p2": "objective OR human stationary_chain among unresolved candidates hard-fails P2; a human label can never weaken an objective finding",
+                                           "validation_sha256": sha(Path(args.stationary_validation))},
+            "adjudication_protocol": {"vocabulary": list(adjudication.ADJUDICATION_LABELS), "removed": list(adjudication.REMOVED_LABELS),
+                                      "protocol_sha256": adjudication.PROTOCOL_SHA256, "protocol": adjudication.PROTOCOL, "attestation": adjudication.ATTESTATION,
+                                      "entry_fields": list(adjudication.ENTRY_FIELDS), "record_schema": adjudication.SCHEMA},
+            "p5_wording": "P5 proves the governed pipeline made no recorded truth query before the frozen boundary and that all governed verdict inputs were sealed before pipeline truth opened; it does not prove the absence of out-of-band lookups",
+            "external_checkpoint": "run_discovery_benchmark.py checkpoint after execute and before review/adjudication: commit execute-receipt SHA-256, audit head, freeze SHA, selection SHA (no truth) to the planning repo; production finalize requires --execute-receipt-sha256",
+            "reporting": ["stratified_report (per Galactic stratum: bright Wilson interval, unresolved Garwood upper/window)", "rate_bin_report (bright recovery by rate bin)",
+                          "arm_b_static_veto_report (diff_static_dipole counts per exposure beside science seeing; reference seeing unavailable in the archive product)",
+                          "availability_report", "truth_collection"],
+            "modules": ["operations.py", "stationary.py"],
         },
         "execution_authorised": False,
     }

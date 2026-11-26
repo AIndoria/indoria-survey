@@ -105,16 +105,63 @@ def sha256_json(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def fetch_metadata(rule, transport, raw_store) -> tuple[ParseResult, list[dict]]:
-    """``transport(url, params) -> (status, bytes)``; ``raw_store(sha256, body)`` persists raw bytes."""
+class MetadataUnavailable(RuntimeError):
+    """A TAP chunk stayed unavailable (or unparsable) after the frozen retry policy. Raised before any pixel is opened,
+    so the attempt is a retryable pre-pixel infrastructure attempt. ``log`` carries every chunk attempt."""
+
+    def __init__(self, message: str, log: list[dict]):
+        super().__init__(message)
+        self.log = log
+
+
+def fetch_metadata(rule, transport, raw_store, *, policy=None, sleep=None) -> tuple[ParseResult, list[dict]]:
+    """``transport(url, params) -> (status, bytes)``; ``raw_store(sha256, body)`` persists raw bytes.
+
+    Every chunk runs under ``operations.OPS.irsa_tap_metadata`` (deterministic exponential backoff, no jitter). A 200
+    whose CSV lacks the required columns (e.g. a TAP error document) is treated as a retryable failed attempt. A
+    transport exception is a retryable attempt. Exhaustion raises ``MetadataUnavailable`` (never a partial pool)."""
+    import time
+
+    from indoria.discovery import operations as ops
+
+    policy = policy or ops.OPS.irsa_tap_metadata
+    sleep = sleep or time.sleep
     result, seen, log = ParseResult(), {}, []
     for jd0, jd1 in jd_chunks(rule):
         adql = build_adql(rule, jd0, jd1)
-        status, body = transport(TAP_URL, query_params(adql))
-        digest = hashlib.sha256(body or b"").hexdigest()
-        log.append({"jd_start": jd0, "jd_end": jd1, "status": status, "sha256": digest, "bytes": len(body or b""), "adql": adql})
-        if status != 200:
-            raise RuntimeError(f"metadata query failed: HTTP {status} for chunk {jd0}")
-        raw_store(digest, body)
-        parse_metadata(body, into=result, seen=seen)
+        attempts, parsed = [], False
+        for k in range(1, policy.max_attempts + 1):
+            rec = {"attempt": k}
+            try:
+                status, body = transport(TAP_URL, query_params(adql))
+            except Exception as err:  # transport failure: retryable
+                status, body = None, b""
+                rec["error"] = repr(err)[:300]
+            digest = hashlib.sha256(body or b"").hexdigest()
+            rec.update(status=status, sha256=digest, bytes=len(body or b""))
+            if status == 200:
+                try:
+                    trial = ParseResult()
+                    parse_metadata(body, into=trial, seen={})  # header/shape check only; the real parse follows
+                    raw_store(digest, body)
+                    parse_metadata(body, into=result, seen=seen)
+                    attempts.append(rec)
+                    parsed = True
+                    break
+                except ValueError as err:
+                    rec["error"] = f"unparsable_metadata_response: {err}"[:300]
+            elif status is not None and status not in policy.retryable_statuses:
+                rec["error"] = f"non_retryable_http_{status}"
+                attempts.append(rec)
+                break
+            if k < policy.max_attempts:
+                rec["sleep_after_seconds"] = policy.delay_after(k)
+                attempts.append(rec)
+                sleep(policy.delay_after(k))
+            else:
+                attempts.append(rec)
+        log.append({"jd_start": jd0, "jd_end": jd1, "adql": adql, "attempts": attempts,
+                    "status": attempts[-1]["status"], "sha256": attempts[-1]["sha256"], "bytes": attempts[-1]["bytes"]})
+        if not parsed:
+            raise MetadataUnavailable(f"metadata chunk {jd0} unavailable after {len(attempts)} attempts (last status {attempts[-1]['status']})", log)
     return result, log

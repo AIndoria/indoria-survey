@@ -89,8 +89,11 @@ def load_difference(path: Path, expected_shape: tuple[int, int], science_wcs=Non
     return data, "ok", meta
 
 
-def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = True):
-    """``prepared``: the same prepared science/mask exposures used by Arm A (grid, WCS, mask, times)."""
+def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = True,
+              diff_reasons: dict[str, str] | None = None):
+    """``prepared``: the same prepared science/mask exposures used by Arm A (grid, WCS, mask, times).
+    ``diff_reasons``: acquisition reason for every exposure without a difference product (``missing``,
+    ``archive_unavailable``, ``invalid_product``); absent entries default to ``missing``."""
     t_start = time.monotonic()
     prepared = sorted(prepared, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))
     sha = cfg.sha256()
@@ -98,7 +101,7 @@ def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig 
     for e in prepared:
         path = diff_paths.get(e.exposure_id)
         if path is None or not Path(path).exists():
-            products[e.exposure_id] = DiffProduct(e.exposure_id, None, False, "missing")
+            products[e.exposure_id] = DiffProduct(e.exposure_id, None, False, (diff_reasons or {}).get(e.exposure_id, "missing"))
             continue
         data, reason, meta = load_difference(Path(path), e.image.shape, e.wcs, cfg.arm_b)
         products[e.exposure_id] = DiffProduct(e.exposure_id, Path(path), data is not None, reason)

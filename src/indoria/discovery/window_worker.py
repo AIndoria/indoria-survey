@@ -1,4 +1,7 @@
-"""One-process-per-window worker (invoked by the orchestrator; takes no scientific parameters)."""
+"""One-process-per-window worker (invoked by the orchestrator; takes no scientific parameters).
+
+Production fetches go through ``acquisition.http_fetcher`` (frozen IRSA retry/backoff policy). Offline fixture mode
+copies local files; ``--offline-fault-plan`` (offline only) injects archive statuses for availability tests."""
 
 from __future__ import annotations
 
@@ -7,9 +10,9 @@ import json
 import sys
 from pathlib import Path
 
-from indoria.discovery.acquisition import fixture_fetch, http_fetch
-from indoria.discovery.window_exec import execute_window
+from indoria.discovery.acquisition import fixture_fetcher, http_fetcher, load_fault_plan
 from indoria.discovery.records import canonical, sha256_text
+from indoria.discovery.window_exec import execute_window
 
 
 def main(argv=None) -> int:
@@ -17,11 +20,22 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--window-id", required=True)
     ap.add_argument("--offline-fixture-root")
+    ap.add_argument("--offline-fault-plan")
+    ap.add_argument("--offline-hang-seconds", type=float, default=0.0)
     args = ap.parse_args(argv)
+    if (args.offline_fault_plan or args.offline_hang_seconds) and not args.offline_fixture_root:
+        raise SystemExit("fault injection is only available in offline fixture mode")
     out = Path(args.out)
     selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
     window = next(w for w in selection["windows"] if w["window_id"] == args.window_id)
-    fetch = fixture_fetch(Path(args.offline_fixture_root)) if args.offline_fixture_root else http_fetch
+    if args.offline_hang_seconds:  # offline test hook for the parent-side worker timeout
+        import time
+
+        time.sleep(args.offline_hang_seconds)
+    if args.offline_fixture_root:
+        fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=load_fault_plan(args.offline_fault_plan))
+    else:
+        fetch = http_fetcher()
     execute_window(window, sha256_text(canonical(selection)), out, fetch)
     return 0
 

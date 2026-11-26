@@ -22,6 +22,21 @@ Execute -> review -> finalize handoff (verified by ``verify_execute_handoff`` at
   ``window_seals_sha256``, the hash of the map window -> seal self-hash; finalize re-verifies all of it (and parses the
   truth-query context and P4 resources from the very bytes it hashed) at the handoff and again immediately before truth.
 * the audit event ``execute_stopped_before_truth`` carries the receipt file SHA-256, so the receipt is part of the hash chain.
+
+Revision-6 lifecycle and crash semantics of ``execute`` (the attempt ledger is named by the authorisation record):
+
+* identity, authorisation and ledger checks, fresh output directory          -> nothing recorded if refused;
+* ``attempt_try_started`` (ledger) / ``start`` (audit) -> metadata (frozen TAP retry policy) -> selection seal:
+  ``MetadataUnavailable`` -> ``PRE-PIXEL-ATTEMPT.json`` state ``PRE_PIXEL_METADATA_UNAVAILABLE`` and ledger
+  ``attempt_pre_pixel_ended``; a crash here leaves the attempt PRE_PIXEL. Either way the SAME attempt ID may execute
+  again (fresh output directory, same frozen code and rules) because no benchmark pixel was requested;
+* selection shortfall -> terminal ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
+* ``pixels_opened``: the ledger event ``attempt_pixels_opened`` is durably appended (fsync), then the audit event
+  ``pixels_opening``, BEFORE the first window worker starts. From then on the attempt is SPENT: a crash before the
+  execute receipt exists aborts it (``abort_attempt`` records ``attempt_aborted_spent``); the attempt ID refuses every
+  later execute and any new attempt under the same freeze must acknowledge it in its authorisation;
+* workers run under the frozen parent timeout; a hung worker is killed and sealed ``WORKER_TIMEOUT``;
+* execute receipt -> ledger ``attempt_execute_completed``.
 """
 
 from __future__ import annotations
@@ -36,6 +51,8 @@ from indoria.discovery import metadata
 from indoria.discovery.config import FROZEN
 from indoria.discovery.governance import (  # noqa: F401
     TRUTH_EVENT_KINDS,
+    AttemptLedger,
+    AttemptLedgerError,
     Audit,
     AuditIntegrityError,
     AuthorisationError,
@@ -44,12 +61,18 @@ from indoria.discovery.governance import (  # noqa: F401
     ReviewGateError,
     RuntimeIdentityError,
     TerminalStateError,
+    TruthStartedError,
     assert_fresh_output_dir,
     assert_not_terminal,
+    assert_pre_truth,
+    current_runtime_environment,
+    ledger_for_execute,
     load_freeze,
+    truth_started,
     verify_audit_file,
     verify_runtime_identity,
 )
+from indoria.discovery.operations import OPS
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, TruthSeparationError, seal_arm_output, verify_seal
 from indoria.discovery.selection import SelectionRule, select_windows
@@ -57,6 +80,10 @@ from indoria.discovery.visual_spec import VISUAL
 from indoria.discovery.window_exec import ARMS, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
 
 FINALIZE_STAGE_KINDS = ("adjudication_sealed", "finalize_start", "finalize_refused", "review_gate")
+# events finalize itself appends during truth collection / evaluation / terminalization (revision 6: truth is resumable)
+TRUTH_STAGE_KINDS = (*TRUTH_EVENT_KINDS, "arm_seal_verified", "arm_seal_FAILED", "serendipity_disposition", "finalize_complete",
+                     "terminalization_recovery")
+POST_EXECUTE_KINDS = (*FINALIZE_STAGE_KINDS, *TRUTH_STAGE_KINDS)
 WINDOW_SEAL_NAME = "WINDOW-EXECUTION-SEAL.json"
 WINDOW_SEAL_SCHEMA = "indoria-window-execution-seal-v1"
 # every non-arm window file that finalize consumes (truth-query context from geometry; P4 resources from worker-result)
@@ -74,35 +101,64 @@ def visual_record_digest(record: dict) -> str:
     return sha256_text(json.dumps(body, indent=1, sort_keys=True))
 
 
+def _pre_pixel_result(out: Path, audit: Audit, ledger, attempt_id, state: str, detail: dict) -> dict:
+    result = {"schema": "indoria-pre-pixel-attempt-v1", "state": state, "status": "PRE_PIXEL_RETRYABLE", "pixels_opened": False, "retryable": True,
+              "execution_attempt_id": attempt_id, **detail}
+    write_text(out / "PRE-PIXEL-ATTEMPT.json", json.dumps(result, indent=1, sort_keys=True), readonly=True)
+    audit.event("pre_pixel_attempt_ended", state=state, retryable=True)
+    if ledger is not None:
+        ledger.append("attempt_pre_pixel_ended", attempt_id, state=state, out=str(Path(out).resolve()))
+    return result
+
+
 def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *, metadata_transport,
                 exposure_exclusions: dict, offline_fixture_root: Path | None = None, rule: SelectionRule | None = None,
                 python: str = sys.executable, blind_review: bool = True, repo_root: Path | None = None,
-                enforce_identity: bool | None = None) -> dict:
-    """Steps 1-5 of the governed sequence; ends BEFORE any truth query.
+                enforce_identity: bool | None = None, attempt: dict | None = None, metadata_sleep=None,
+                offline_fault_plan: Path | None = None, worker_timeout_seconds: float | None = None,
+                offline_worker_hang_seconds: float = 0.0) -> dict:
+    """Steps 1-5 of the governed sequence; ends BEFORE any truth query (see the module docstring for crash semantics).
 
-    Runtime identity (git HEAD, configuration, runner, every pinned module, no tracked modification) is verified
-    first; a production run is one-shot (the output directory must hold no governed state). Both refusals happen before
-    any metadata or network work.
-    """
+    Runtime identity (git HEAD, configuration, runner, every pinned module, operational policy, runtime environment, no
+    tracked modification) is verified first; a production run is one-shot per output directory and per attempt ID. All
+    refusals happen before any metadata or network work. ``attempt`` (offline only) supplies ``execution_attempt_id`` and
+    ``attempt_ledger`` for tests; production reads both from the authorisation record."""
     offline = offline_fixture_root is not None
     package, freeze_sha = load_freeze(freeze_path, authorisation_path, offline_fixture=offline, repo_root=repo_root, enforce_identity=enforce_identity)
     identity_enforced = (not offline) if enforce_identity is None else enforce_identity
     if rule is not None and not offline:
         raise AuthorisationError("selection rule overrides are only permitted in offline fixture mode")
+    if (attempt is not None or offline_fault_plan is not None or offline_worker_hang_seconds) and not offline:
+        raise AuthorisationError("attempt overrides and fault injection are only permitted in offline fixture mode")
+    auth = json.loads(Path(authorisation_path).read_text()) if (authorisation_path is not None and not offline) else None
     rule = rule or SelectionRule()
     out = Path(out)
+    ledger, attempt_id, acknowledged = ledger_for_execute(auth, attempt, out)
+    if not offline and ledger is None:
+        raise AuthorisationError("a production execute requires an attempt ledger")
+    prior_state = ledger.check_execute_allowed(attempt_id, freeze_sha, acknowledged) if ledger is not None else None
     assert_fresh_output_dir(out)
     out.mkdir(parents=True, exist_ok=True)
+    try_number = (ledger.tries(attempt_id) + 1) if ledger is not None else 1
+    if ledger is not None:
+        ledger.append("attempt_try_started", attempt_id, freeze_sha256=freeze_sha, out=str(out.resolve()), try_number=try_number,
+                      prior_state=prior_state, code_commit=package["code"]["commit"], mode="offline_fixture" if offline else "production")
     audit = Audit(out / "audit.jsonl")
     audit.event("start", freeze_sha256=freeze_sha, mode="offline_fixture" if offline else "production", blind_review_requested=blind_review,
-                identity_enforced=identity_enforced, code_commit=package["code"]["commit"])
+                identity_enforced=identity_enforced, code_commit=package["code"]["commit"], execution_attempt_id=attempt_id, try_number=try_number,
+                operations_policy_sha256=OPS.sha256())
     raw_dir = out / "metadata" / "raw"
 
     def store(digest, body):
         raw_dir.mkdir(parents=True, exist_ok=True)
         (raw_dir / f"{digest}.csv").write_bytes(body)
 
-    parsed, log = metadata.fetch_metadata(rule, metadata_transport, store)
+    try:
+        parsed, log = metadata.fetch_metadata(rule, metadata_transport, store, sleep=metadata_sleep)
+    except metadata.MetadataUnavailable as exc:
+        write_text(out / "metadata" / "log.json", canonical({"chunks": exc.log, "unavailable": str(exc)}))
+        audit.event("metadata_unavailable", reason=str(exc)[:300], chunks_attempted=len(exc.log))
+        return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_METADATA_UNAVAILABLE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
     pool = metadata.canonical_pool(parsed.rows)
     pool_sha = metadata.sha256_json(pool)
     write_text(out / "metadata" / "pool.json", canonical(pool))
@@ -117,30 +173,110 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     if selection["status"] != "SELECTED":
         receipt = {"status": "SELECTION_SHORTFALL_INCONCLUSIVE", "state": "TERMINAL_SHORTFALL", "freeze_sha256": freeze_sha, "selection_sha256": sel_sha,
                    "stratum_counts_selected": selection["stratum_counts_selected"], "stratum_counts_available": selection["stratum_counts_available"],
-                   "pixels_opened": False}
+                   "pixels_opened": False, "execution_attempt_id": attempt_id}
         write_text(out / "EXECUTION-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
+        if ledger is not None:
+            ledger.append("attempt_selection_shortfall", attempt_id, freeze_sha256=freeze_sha, selection_sha256=sel_sha)
         return receipt
-    return execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=offline_fixture_root, python=python,
-                                    blind_review=blind_review, receipt_fields={"mode": "offline_fixture" if offline else "production", "freeze_sha256": freeze_sha,
-                                    "code_commit": package["code"]["commit"], "metadata_pool_sha256": pool_sha, "selection_sha256": sel_sha,
-                                    "identity_enforced": identity_enforced})
+    # ---- pixels_opened: durable ledger record first, then the audit event, then (only then) the first product request
+    if ledger is not None:
+        ledger.append("attempt_pixels_opened", attempt_id, freeze_sha256=freeze_sha, selection_sha256=sel_sha, out=str(out.resolve()))
+    audit.event("pixels_opening", selection_sha256=sel_sha, execution_attempt_id=attempt_id)
+    receipt = execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=offline_fixture_root, python=python,
+                                       blind_review=blind_review, offline_fault_plan=offline_fault_plan, worker_timeout_seconds=worker_timeout_seconds,
+                                       offline_worker_hang_seconds=offline_worker_hang_seconds,
+                                       receipt_fields={"mode": "offline_fixture" if offline else "production", "freeze_sha256": freeze_sha,
+                                                       "code_commit": package["code"]["commit"], "metadata_pool_sha256": pool_sha, "selection_sha256": sel_sha,
+                                                       "identity_enforced": identity_enforced, "execution_attempt_id": attempt_id, "try_number": try_number,
+                                                       "operations_policy_sha256": OPS.sha256(), "runtime_environment": current_runtime_environment(repo_root),
+                                                       "attempt_ledger_head_at_pixels_opened": ledger.head() if ledger is not None else None})
+    if ledger is not None:
+        ledger.append("attempt_execute_completed", attempt_id, freeze_sha256=freeze_sha, out=str(out.resolve()),
+                      execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest())
+    return receipt
+
+
+def abort_attempt(ledger_path: Path, attempt_id: str, *, reason: str, out: Path | None = None) -> dict:
+    """Record that a SPENT attempt (pixels opened, no execute receipt) is aborted. It never makes the attempt re-runnable."""
+    ledger = AttemptLedger(Path(ledger_path))
+    state = ledger.state(attempt_id)
+    if state != "SPENT":
+        raise AttemptLedgerError(f"only a SPENT attempt (pixels opened, no execute receipt) can be aborted; {attempt_id} is {state}")
+    if not reason.strip():
+        raise AttemptLedgerError("an abort reason is required")
+    ledger.append("attempt_aborted_spent", attempt_id, reason=reason, out=str(Path(out).resolve()) if out else None)
+    record = {"schema": "indoria-attempt-aborted-v1", "state": "ABORTED_SPENT", "execution_attempt_id": attempt_id, "reason": reason,
+              "pixels_opened": True, "rerunnable": False, "ledger_head": ledger.head()}
+    if out is not None and Path(out).exists() and not (Path(out) / "ATTEMPT-ABORTED.json").exists():
+        write_text(Path(out) / "ATTEMPT-ABORTED.json", json.dumps(record, indent=1, sort_keys=True), readonly=True)
+        if (Path(out) / "audit.jsonl").exists():
+            Audit(Path(out) / "audit.jsonl").event("attempt_aborted_spent", reason=reason[:300])
+    return record
+
+
+def attempt_status(ledger_path: Path, attempt_id: str | None = None) -> dict:
+    ledger = AttemptLedger(Path(ledger_path))
+    ids = sorted({e["attempt_id"] for e in ledger.events()}) if attempt_id is None else [attempt_id]
+    return {"ledger_head": ledger.head(), "attempts": {a: {"state": ledger.state(a), "tries": ledger.tries(a)} for a in ids}}
+
+
+def external_checkpoint(out: Path) -> dict:
+    """Truth-free provenance checkpoint to be committed to the planning repository after execute and before review /
+    adjudication: execute-receipt SHA-256, audit-chain head, freeze SHA-256, selection-manifest SHA-256."""
+    out = Path(out)
+    events = verify_audit_file(out / "audit.jsonl")[2]
+    if truth_started(events):
+        raise TruthStartedError("the external checkpoint must be recorded before pipeline truth begins")
+    stops = [e for e in events if e["kind"] == "execute_stopped_before_truth"]
+    if len(stops) != 1 or not _receipt_path(out).exists():
+        raise HandoffIntegrityError("execute has not completed (no execute receipt / stop event)")
+    receipt = json.loads(_receipt_path(out).read_text())
+    return {"schema": "indoria-execute-external-checkpoint-v1", "execute_receipt_sha256": hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(),
+            "audit_chain_head_at_stop": stops[0]["chain"], "audit_events_at_stop": stops[0]["seq"], "freeze_sha256": receipt["freeze_sha256"],
+            "selection_sha256": receipt["selection_sha256"], "execution_attempt_id": receipt.get("execution_attempt_id"), "contains_truth": False}
+
+
+def _seal_missing_arms(out: Path, wid: str, sel_sha: str, exc: Exception, failure_class: str) -> None:
+    """A worker that died or was killed still yields typed sealed failures so the truth gate stays complete. A payload that
+    was written without its seal file (killed between the two writes) is moved aside as an orphan, never trusted."""
+    sealed = out / "sealed"
+    for arm in ARMS:
+        if (sealed / f"{wid}.{arm}.seal.json").exists():
+            continue
+        orphan = sealed / f"{wid}.{arm}.sealed.json"
+        if orphan.exists():
+            orphan.rename(sealed / f"{wid}.{arm}.sealed.json.orphan")
+        seal_arm_output(sealed, arm, wid, _failed_payload(arm, wid, FROZEN.sha256(), exc, failure_class == "WORKER_CRASH", failure_class), sel_sha)
 
 
 def execute_selected_windows(out: Path, selection: dict, sel_sha: str, audit: Audit, *, offline_fixture_root: Path | None, python: str,
-                             blind_review: bool, receipt_fields: dict) -> dict:
-    """Workers (one process per window) -> arm seals -> seal verification -> blind visual stage -> immutable receipt -> stop before truth."""
+                             blind_review: bool, receipt_fields: dict, offline_fault_plan: Path | None = None,
+                             worker_timeout_seconds: float | None = None, offline_worker_hang_seconds: float = 0.0) -> dict:
+    """Workers (one process per window, frozen parent timeout) -> arm seals -> seal verification -> blind visual stage ->
+    immutable receipt -> stop before truth."""
     offline = offline_fixture_root is not None
+    timeout = OPS.window_worker_timeout_seconds if worker_timeout_seconds is None else worker_timeout_seconds
+    if worker_timeout_seconds is not None and not offline:
+        raise AuthorisationError("the worker timeout is frozen in production")
     for w in selection["windows"]:
         cmd = [python, "-m", "indoria.discovery.window_worker", "--out", str(out), "--window-id", w["window_id"]]
         if offline:
             cmd += ["--offline-fixture-root", str(offline_fixture_root)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        audit.event("window_worker", window_id=w["window_id"], returncode=proc.returncode)
-        if proc.returncode != 0:  # a crashed worker still gets typed failed seals so the gate stays complete
-            exc = RuntimeError(f"worker exit {proc.returncode}: {proc.stderr[-300:]}")
-            for arm in ARMS:
-                if not (out / "sealed" / f"{w['window_id']}.{arm}.seal.json").exists():
-                    seal_arm_output(out / "sealed", arm, w["window_id"], _failed_payload(arm, w["window_id"], FROZEN.sha256(), exc, True), sel_sha)
+            if offline_fault_plan is not None:
+                cmd += ["--offline-fault-plan", str(offline_fault_plan)]
+            if offline_worker_hang_seconds:
+                cmd += ["--offline-hang-seconds", str(offline_worker_hang_seconds)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            returncode, stderr, timed_out = proc.returncode, proc.stderr, False
+        except subprocess.TimeoutExpired as exc:  # subprocess.run kills the child before raising
+            returncode, timed_out = None, True
+            stderr = (exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        audit.event("window_worker", window_id=w["window_id"], returncode=returncode, timed_out=timed_out, timeout_seconds=timeout)
+        if timed_out:
+            _seal_missing_arms(out, w["window_id"], sel_sha, TimeoutError(f"worker exceeded the frozen parent timeout of {timeout} s"), "WORKER_TIMEOUT")
+        elif returncode != 0:
+            _seal_missing_arms(out, w["window_id"], sel_sha, RuntimeError(f"worker exit {returncode}: {stderr[-300:]}"), "WORKER_CRASH")
     sealed_hashes = verify_all_seals(out, selection, audit)
     audit.event("algorithmic_sealing_complete", seals=len(sealed_hashes))
     window_seal_hashes = seal_windows(out, selection, sel_sha, sealed_hashes)
@@ -152,7 +288,7 @@ def execute_selected_windows(out: Path, selection: dict, sel_sha: str, audit: Au
                "blind_review_requested": blind_review, "window_ids": window_ids, "algorithmic_seals_sha256": sha256_text(canonical(sealed_hashes)),
                "window_seals_sha256": sha256_text(canonical(window_seal_hashes)),
                "visual_stage_record_sha256": visual_record["record_sha256"], "visual_spec_sha256": VISUAL.sha256(),
-               "audit_prefix": {"events": audit.n, "chain_head": audit.prev}, "truth_queried": False}
+               "audit_prefix": {"events": audit.n, "chain_head": audit.prev}, "truth_queried": False, "pixels_opened": True}
     write_text(_receipt_path(out), json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
     audit.event("execute_stopped_before_truth", receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest())
     return receipt
@@ -246,15 +382,20 @@ def run_visual_stage(out: Path, selection: dict, audit: Audit, *, python: str = 
     windows = {}
     for w in selection["windows"]:
         tw = time.monotonic()
-        proc = subprocess.run([python, "-m", "indoria.discovery.visual_worker", "--out", str(out), "--window-id", w["window_id"]], capture_output=True, text=True)
+        try:
+            proc = subprocess.run([python, "-m", "indoria.discovery.visual_worker", "--out", str(out), "--window-id", w["window_id"]], capture_output=True,
+                                  text=True, timeout=OPS.visual_worker_timeout_seconds)
+            rc, stderr_tail = proc.returncode, proc.stderr[-400:]
+        except subprocess.TimeoutExpired:
+            rc, stderr_tail = None, f"visual worker exceeded the frozen timeout of {OPS.visual_worker_timeout_seconds} s"
         mpath = out / "visual" / w["window_id"] / "visual-manifest.json"
-        entry = {"returncode": proc.returncode, "wall_seconds": round(time.monotonic() - tw, 2)}
+        entry = {"returncode": rc, "wall_seconds": round(time.monotonic() - tw, 2)}
         if mpath.exists():
             m = json.loads(mpath.read_text())
             entry.update(status=m["status"], manifest_sha256=hashlib.sha256(mpath.read_bytes()).hexdigest(), generation_failures=len(m.get("generation_failures", [])),
                          disk_bytes=sum(f.stat().st_size for f in (out / "visual" / w["window_id"]).rglob("*") if f.is_file()))
         else:  # typed visual-stage failure; it never touches sealed records or the benchmark
-            entry.update(status="VISUAL_GENERATION_FAILED", stderr_tail=proc.stderr[-400:])
+            entry.update(status="VISUAL_GENERATION_FAILED", stderr_tail=stderr_tail)
         windows[w["window_id"]] = entry
         audit.event("visual_window", window_id=w["window_id"], status=entry["status"])
     after = verify_all_seals(out, selection)
@@ -306,8 +447,21 @@ def verify_execute_handoff(out: Path, package: dict, freeze_sha: str, events: li
         fail("execute receipt's audit-prefix anchor does not match the audit chain")
     if any(e["kind"] in TRUTH_EVENT_KINDS for e in events[: stop["seq"] - 1]):
         fail("truth activity appears in the pre-truth audit prefix")
-    if any(e["kind"] not in FINALIZE_STAGE_KINDS for e in events[stop["seq"]:]):
-        fail("unexpected audit events between execute and finalize")
+    post = events[stop["seq"]:]
+    if any(e["kind"] not in POST_EXECUTE_KINDS for e in post):
+        fail("unexpected audit events after the execute stop")
+    first_truth = next((i for i, e in enumerate(post) if e["kind"] in TRUTH_EVENT_KINDS), None)
+    if first_truth is not None:
+        before = [e["kind"] for e in post[:first_truth]]
+        if post[first_truth]["kind"] != "truth_gate_opening":
+            fail("pipeline truth events appear before the truth gate opened")
+        if not {"adjudication_sealed", "finalize_start", "review_gate"} <= set(before):
+            fail("the truth gate opened without a preceding adjudication seal, finalize start and review gate (planted or out of order)")
+        if any(e["kind"] == "adjudication_sealed" for e in post[first_truth:]):
+            fail("an adjudication record was sealed after pipeline truth began")
+    committed = any(e["kind"] == "acceptance_committed" for e in post)
+    if not committed and ((out / "acceptance-result.json").exists()):
+        fail("acceptance-result.json exists without an acceptance_committed audit event (planted or uncommitted)")
     if starts[0]["freeze_sha256"] != freeze_sha or receipt.get("freeze_sha256") != freeze_sha:
         fail("the supplied freeze package is not the one this run was executed under")
     if receipt.get("code_commit") != package["code"]["commit"]:

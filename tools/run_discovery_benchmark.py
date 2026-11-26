@@ -4,20 +4,30 @@
 It accepts only file paths and the exact freeze SHA-256; every scientific value is frozen in code and in
 the freeze package. Refuses to run without an authorisation record naming this exact freeze package.
 
-State machine (a real fresh run): execute -> [review add ... ; review seal | review waive] -> adjudicate seal -> finalize
+State machine (a real fresh run):
+    execute -> checkpoint (commit to the planning repo) -> [review add ... ; review seal | review waive] -> adjudicate seal
+    -> finalize [-> finalize (truth resume) ...] [-> finalize --terminalize-incomplete-truth REASON]
 
     run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR [--no-blind-review]
-        metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth)
+        metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth).
+        The authorisation names execution_attempt_id and attempt_ledger. A pre-pixel metadata outage ends PRE_PIXEL_RETRYABLE
+        (re-run the same attempt into a fresh --out); after pixels are opened the attempt is spent and never re-runnable.
+    run_discovery_benchmark.py attempt status --ledger L [--attempt-id ID]
+    run_discovery_benchmark.py attempt abort  --ledger L --attempt-id ID --reason T [--out DIR]   (records a SPENT attempt as aborted)
+    run_discovery_benchmark.py checkpoint --out DIR
+        prints the truth-free external checkpoint (execute-receipt SHA-256, audit head, freeze SHA, selection SHA) to commit
     run_discovery_benchmark.py review add  --out DIR --window W --tile r1c1 --products P... --frames N... --category C --reviewer R [--text T] [--xy X Y]
     run_discovery_benchmark.py review seal --out DIR --reviewer R [--reviewed W ...|--reviewed-all]   (unlisted windows -> NOT_REVIEWED)
     run_discovery_benchmark.py review waive --out DIR --reviewer R --reason T
     run_discovery_benchmark.py adjudicate seal --freeze F --authorisation A --out DIR (--labels J | --none) [--execute-receipt-sha256 H]
         seals the pre-truth P2 adjudication record (explicit empty with --none); finalize reads labels only from that sealed record
-    run_discovery_benchmark.py finalize --freeze F --authorisation A --out DIR [--execute-receipt-sha256 H]
+    run_discovery_benchmark.py finalize --freeze F --authorisation A --out DIR --execute-receipt-sha256 H [--terminalize-incomplete-truth T]
         the only command that may open truth. It takes the exact freeze package again, re-verifies runtime identity (git HEAD,
-        configuration, this runner, every pinned module, no tracked modification), the execute handoff, the audit hash chain and the
-        review seal/waiver, and refuses (zero truth queries) on any mismatch. One-shot: a finalized run is never finalized again.
-        `execute` also refuses an output directory that already holds governed run state.
+        configuration, operational policy, runtime environment, this runner, every pinned module, no tracked modification), the
+        execute handoff, the audit hash chain, the review seal/waiver, the sealed adjudication record and every cached certified
+        truth response, and refuses (zero truth queries) on any mismatch. Truth collection is resumable: run finalize again to query
+        only missing/uncertified exposures; --terminalize-incomplete-truth REASON ends an incomplete collection INCONCLUSIVE with no
+        further query. A finalized run is terminal. `execute` also refuses an output directory that already holds governed run state.
 """
 
 from __future__ import annotations
@@ -30,7 +40,7 @@ from pathlib import Path
 
 from indoria.discovery import exclusions, governance
 from indoria.discovery import review as review_mod
-from indoria.discovery.execution import AuthorisationError, run_execute
+from indoria.discovery.execution import AuthorisationError, abort_attempt, attempt_status, external_checkpoint, run_execute
 from indoria.discovery.visual_spec import PRODUCTS
 
 
@@ -74,14 +84,27 @@ def main(argv=None) -> int:
     for flag in ("--freeze", "--authorisation", "--out"):
         aseal.add_argument(flag, required=True)
     group = aseal.add_mutually_exclusive_group(required=True)
-    group.add_argument("--labels", help='JSON {"A": {candidate_id: label}, "B": {...}}')
+    group.add_argument("--labels", help='JSON {"A": {candidate_id: entry}, "B": {...}}; entry per adjudication.PROTOCOL')
     group.add_argument("--none", action="store_true", help="seal an explicit empty adjudication record")
     aseal.add_argument("--execute-receipt-sha256", default=None)
     fin = sub.add_parser("finalize")
     fin.add_argument("--freeze", required=True)
     fin.add_argument("--authorisation", required=True)
     fin.add_argument("--out", required=True)
-    fin.add_argument("--execute-receipt-sha256", default=None, help="receipt SHA-256 printed by execute (optional external anchor)")
+    fin.add_argument("--execute-receipt-sha256", required=True, help="receipt SHA-256 recorded in the external checkpoint")
+    fin.add_argument("--terminalize-incomplete-truth", default=None, metavar="REASON",
+                     help="stop retrying: terminalize an incomplete truth collection INCONCLUSIVE (no further truth query)")
+    att = sub.add_parser("attempt")
+    atsub = att.add_subparsers(dest="action", required=True)
+    ast = atsub.add_parser("status")
+    ast.add_argument("--ledger", required=True)
+    ast.add_argument("--attempt-id", default=None)
+    aab = atsub.add_parser("abort")
+    for flag in ("--ledger", "--attempt-id", "--reason"):
+        aab.add_argument(flag, required=True)
+    aab.add_argument("--out", default=None)
+    chk = sub.add_parser("checkpoint")
+    chk.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     if args.command in ("execute", "finalize", "adjudicate"):
         governance.assert_imported_from_repo()
@@ -94,6 +117,13 @@ def main(argv=None) -> int:
                               exposure_exclusions=manifest, blind_review=not args.no_blind_review)
         execute_receipt = Path(args.out) / "EXECUTE-RECEIPT.json"
         receipt = {**receipt, "execute_receipt_sha256": hashlib.sha256(execute_receipt.read_bytes()).hexdigest() if execute_receipt.exists() else None}
+    elif args.command == "attempt":
+        if args.action == "status":
+            receipt = attempt_status(Path(args.ledger), args.attempt_id)
+        else:
+            receipt = abort_attempt(Path(args.ledger), args.attempt_id, reason=args.reason, out=Path(args.out) if args.out else None)
+    elif args.command == "checkpoint":
+        receipt = external_checkpoint(Path(args.out))
     elif args.command == "review":
         out = Path(args.out)
         windows = [w["window_id"] for w in json.loads((out / "selection" / "selection-manifest.json").read_text())["windows"]]
@@ -117,8 +147,12 @@ def main(argv=None) -> int:
         from indoria.discovery.truth_provider import default_transport
 
         receipt = finalize(out, default_transport(), freeze_path=Path(args.freeze), authorisation_path=Path(args.authorisation),
-                           expected_execute_receipt_sha256=args.execute_receipt_sha256, require_production=True)
-        receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"], "audit_chain_head": receipt["audit_chain_head"]}
+                           expected_execute_receipt_sha256=args.execute_receipt_sha256, require_production=True,
+                           terminalize_incomplete_truth=args.terminalize_incomplete_truth)
+        if receipt.get("state") == "TRUTH_INCOMPLETE_RESUMABLE":
+            receipt = {"state": receipt["state"], "missing_exposures": len(receipt["missing"]), "resumable": True}
+        else:
+            receipt = {"verdicts": receipt["verdicts"], "review_gate": receipt["review_gate"], "audit_chain_head": receipt["audit_chain_head"]}
     print(json.dumps(receipt, indent=1, sort_keys=True))
     return 0
 

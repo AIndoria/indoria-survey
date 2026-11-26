@@ -65,10 +65,10 @@ def test_p2_burden_gate_and_stationary_chain_hard_gate():
     r = acc.evaluate_arm(_ev(wins))
     assert r["gates"][1]["outcome"] == "FAIL" and r["gates"][1]["detail"]["stationary_chains"] == 1 and r["verdict"] == "FAIL"
     many = [_win(f"w{i}", [_obj(True)] * 3, unresolved=[f"c{i}-{j}" for j in range(2)],
-                 adj={f"c{i}-{j}": "plausible_unidentified_mover" for j in range(2)}) for i in range(12)]  # 24 unresolved
+                 adj={f"c{i}-{j}": "plausible_real_mover" for j in range(2)}) for i in range(12)]  # 24 unresolved
     r2 = acc.evaluate_arm(_ev(many))
     assert r2["gates"][1]["detail"]["unresolved_candidates"] == 24 and r2["gates"][1]["outcome"] == "FAIL"
-    ok = [_win(f"w{i}", [_obj(True)] * 3, unresolved=["u"] if i == 0 else [], adj={"u": "plausible_unidentified_mover"}) for i in range(12)]
+    ok = [_win(f"w{i}", [_obj(True)] * 3, unresolved=["u"] if i == 0 else [], adj={"u": "plausible_real_mover"}) for i in range(12)]
     assert acc.evaluate_arm(_ev(ok))["gates"][1]["outcome"] == "PASS"
     undecided = [_win(f"w{i}", [_obj(True)] * 3, unresolved=["u"] if i == 0 else []) for i in range(12)]
     assert acc.evaluate_arm(_ev(undecided))["gates"][1]["outcome"] == "INCONCLUSIVE"

@@ -48,6 +48,7 @@ class EligibleObject:
     exposures: tuple[str, ...]
     span_minutes: float
     reason_ineligible: str | None
+    rate_arcsec_min: float | None = None  # revision 6: reported (rate-bin recovery), same value the eligibility rule uses
 
 
 def object_eligibility(obj: KnownObject, truth: WindowTruth, usable_exposures: set[str] | None = None) -> EligibleObject:
@@ -75,7 +76,7 @@ def object_eligibility(obj: KnownObject, truth: WindowTruth, usable_exposures: s
         reason = "span_below_20_min"
     elif rate is None or not SPEED_RANGE[0] <= rate <= SPEED_RANGE[1]:
         reason = "rate_outside_0.3_30_arcsec_min"
-    return EligibleObject(obj, tuple(usable), span, reason)
+    return EligibleObject(obj, tuple(usable), span, reason, rate)
 
 
 def _per_exposure_match(detections: list[dict], objects: list[KnownObject], exposure_id: str, radius: float):
@@ -160,6 +161,7 @@ def score_window(payload: dict, truth: WindowTruth, *, radius: float = ASSOCIATI
             "key": o.key, "kind": o.kind, "designation": o.designation, "tier": tier(o), "v_mag": o.v_mag,
             "eligible": e.reason_ineligible is None, "ineligible_reason": e.reason_ineligible,
             "footprint_appearances": len(e.exposures), "span_minutes": round(e.span_minutes, 3),
+            "rate_arcsec_min": round(e.rate_arcsec_min, 4) if e.rate_arcsec_min is not None else None,
             "raw_extraction_appearances": len([x for x in raw_match[o.key] if x in e.exposures]),
             "eligible_unsuppressed_detection_appearances": len([x for x in eligible_match[o.key] if x in e.exposures]),
             "recovered_by_candidate": assign.get(o.key),

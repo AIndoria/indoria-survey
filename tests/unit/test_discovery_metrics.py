@@ -17,10 +17,12 @@ def test_operational_summary_and_unavailable_arm_is_skipped():
 
 def test_false_rate_keeps_undecided_and_rejects_unknown_labels():
     scores = [{"candidates_total": 4, "unresolved_candidate_ids": ["a", "b", "c"]}, {"candidates_total": 2, "unresolved_candidate_ids": []}]
-    r = metrics.adjudication_report(scores, {"a": "stationary_chain", "b": "plausible_unidentified_mover"})
+    r = metrics.adjudication_report(scores, {"a": "stationary_chain", "b": "plausible_real_mover"})
     assert r["false_tracklets"] == 1 and r["undecided"] == 1 and r["false_fraction_of_all_candidates"] == pytest.approx(1 / 6)
     with pytest.raises(ValueError):
         metrics.adjudication_report(scores, {"a": "nonsense"})
+    with pytest.raises(ValueError):  # removed truth-dependent label
+        metrics.adjudication_report(scores, {"a": "known_object_unlisted_in_truth"})
 
 
 def _score(wid, rec):

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from pathlib import Path
 
 from astropy.time import Time
+
+from indoria.discovery.selection import palomar_night_key
 
 
 def collect_exposed(root: Path) -> dict:
@@ -24,7 +25,7 @@ def collect_exposed(root: Path) -> dict:
                 ids.add(eid)
             if row.get("field") and (row.get("obsjd") or row.get("obsdate")):
                 jd = float(row["obsjd"]) if row.get("obsjd") else Time(row["obsdate"].replace(" ", "T")[:19], scale="utc").jd
-                field_nights.add((str(int(row["field"])), str(math.floor(jd))))  # same night key as selection
+                field_nights.add((str(int(row["field"])), palomar_night_key(jd)))  # same night key as selection (v3)
         sources.append(str(path.relative_to(root)))
     manifest = {"exposure_ids": sorted(ids), "field_nights": sorted([list(x) for x in field_nights]), "source_files": len(sources)}
     manifest["sha256"] = digest(manifest)

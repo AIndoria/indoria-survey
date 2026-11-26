@@ -28,7 +28,7 @@ def _sep_arcsec(ra, dec, ra2, dec2) -> float:
 def _mask_flags(out: Path, window_id: str, ra: float, dec: float, exposure_ids: list[str], radius: int) -> list[dict]:
     wdir = Path(out) / "windows" / window_id
     geometry = {g["exposure_id"]: g for g in json.loads((wdir / "geometry.json").read_text())["exposures"]}
-    prov = json.loads((wdir / "acquired-products.json").read_text())
+    prov = json.loads((wdir / "acquired-products.json").read_text())["products"]  # revision 6 layout
     flags = []
     for eid in exposure_ids:
         g = geometry.get(eid)

@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from indoria.discovery import exclusions, metadata
+from indoria.discovery import exclusions, metadata, operations
 from indoria.discovery.selection import SelectionRule
 
 HEADER = ",".join(metadata.COLUMNS)
@@ -54,9 +54,49 @@ def test_fetch_retains_every_raw_response_and_hashes_the_canonical_pool():
     assert metadata.sha256_json(pool) == metadata.sha256_json(metadata.canonical_pool(list(reversed(result.rows))))
 
 
-def test_http_failure_stops_before_selection():
-    with pytest.raises(RuntimeError):
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: (503, b""), lambda d, b: None)
+def test_http_failure_stops_before_selection_after_the_frozen_backoff_schedule():
+    sleeps, calls = [], []
+
+    def transport(u, p):
+        calls.append(1)
+        return 503, b""
+
+    with pytest.raises(metadata.MetadataUnavailable) as err:
+        metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=sleeps.append)
+    policy = operations.OPS.irsa_tap_metadata
+    assert len(calls) == policy.max_attempts and sleeps == policy.schedule() == [10.0, 20.0, 40.0, 80.0, 160.0]
+    chunk = err.value.log[0]
+    assert [a["attempt"] for a in chunk["attempts"]] == list(range(1, policy.max_attempts + 1)) and all(a["status"] == 503 for a in chunk["attempts"])
+
+
+def test_metadata_retries_transient_failures_deterministically_and_records_every_attempt():
+    plan = {0: [503, "transport", 429]}  # first chunk: three transient failures then success
+    seen, sleeps = {"n": 0}, []
+
+    def transport(url, params):
+        i = seen["n"]
+        seen["n"] += 1
+        if i < 3:
+            if plan[0][i] == "transport":
+                raise OSError("connection reset")
+            return plan[0][i], b""
+        return 200, (HEADER + "\n" + csv_row(i, obsjd=2459800.5 + i)).encode()
+
+    result, log = metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=sleeps.append)
+    first = log[0]["attempts"]
+    assert [a["status"] for a in first] == [503, None, 429, 200] and "error" in first[1]
+    assert sleeps[:3] == [10.0, 20.0, 40.0] and all(len(c["attempts"]) == 1 for c in log[1:])
+
+
+def test_a_200_tap_error_document_is_a_retryable_failed_attempt_and_non_retryable_status_stops():
+    sleeps = []
+    with pytest.raises(metadata.MetadataUnavailable):
+        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, b"<VOTABLE>ERROR</VOTABLE>"), lambda d, b: None, sleep=sleeps.append)
+    assert len(sleeps) == operations.OPS.irsa_tap_metadata.max_attempts - 1
+    calls = []
+    with pytest.raises(metadata.MetadataUnavailable):
+        metadata.fetch_metadata(SelectionRule(), lambda u, p: calls.append(1) or (400, b""), lambda d, b: None, sleep=lambda s: None)
+    assert len(calls) == 1
 
 
 def test_exposure_exclusion_manifest_digest_is_stable(tmp_path):
@@ -66,5 +106,5 @@ def test_exposure_exclusion_manifest_digest_is_stable(tmp_path):
                          {"exposure_id": "3", "row": {"field": "10", "obsjd": "2458311.9"}}]}
     (d / "observation-set.json").write_text(json.dumps(obs))
     m = exclusions.collect_exposed(tmp_path)
-    assert m["exposure_ids"] == ["3", "5"] and ["10", "2458311"] in m["field_nights"]
+    assert m["exposure_ids"] == ["3", "5"] and ["10", "2018-07-11"] in m["field_nights"]  # Palomar local-evening key (v3)
     assert m["sha256"] == exclusions.digest(m) == exclusions.collect_exposed(tmp_path)["sha256"]

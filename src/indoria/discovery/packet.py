@@ -1,6 +1,7 @@
 """Compact local sanity packet for every linked candidate.
 
-Reporting/evidence only: nothing here vetoes a candidate. The packet makes obvious stationary chains
+Reporting/evidence only: nothing here vetoes a candidate (revision 6: the summary rows also feed the objective
+stationary-chain predicate in ``stationary.py``, which can only fail acceptance gate P2, never remove a candidate). The packet makes obvious stationary chains
 cheap to falsify: fixed-sky cutouts of every member position in every exposure, a moving-frame
 blink, leave-one-out difference cutouts, fixed-aperture persistence measurements, mask context and
 basic morphology/dipole diagnostics. Images are private and are never committed.
@@ -206,6 +207,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
             rows.append({
                 "row": r + 1, "row_member_exposure": candidate["member_exposure_ids"][r],
                 "exposure": e.exposure_id, "is_member_exposure": e.exposure_id in candidate["member_exposure_ids"],
+                "photometric_scale": float(scales[k]),
                 "is_this_rows_own_member": e.exposure_id == candidate["member_exposure_ids"][r],
                 "raw_flux": raw["flux"], "raw_snr": raw["snr"], "raw_bkg": raw["bkg"], "raw_rms": raw["rms"],
                 "diff_flux": dif["flux"], "diff_snr": dif["snr"],
@@ -221,10 +223,18 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
         others = [x for x in measured if x["row"] == r and not x["is_this_rows_own_member"]]
         persist = [x["raw_snr"] for x in others if x["raw_snr"] is not None]
         dsn = [x["diff_snr"] for x in others if x["diff_snr"] is not None]
+        oflux = [x["raw_flux"] for x in others if x["raw_flux"] is not None]
+        oscaled = [x["raw_flux"] / x["photometric_scale"] for x in others if x["raw_flux"] is not None and x["photometric_scale"] > 0]
         summary_rows.append({
             "row": r, "own_epoch_diff_snr": own["diff_snr"], "median_other_epoch_diff_snr": float(np.median(dsn)) if dsn else None,
             "own_epoch_raw_snr": own["raw_snr"], "other_epochs_raw_snr_ge_3": sum(1 for s in persist if s >= 3.0),
             "other_epochs_measured": len(persist),
+            # revision 6: the same fixed-aperture raw fluxes, summarised for the objective stationary-chain predicate
+            "own_epoch_raw_flux": own["raw_flux"], "median_other_epoch_raw_flux": float(np.median(oflux)) if oflux else None,
+            # divided by each exposure's frozen window photometric scale (the Arm-A leave-one-out scales), so transparency and
+            # zero-point differences between exposures do not masquerade as a transient excess or deficit
+            "own_epoch_scaled_raw_flux": (own["raw_flux"] / own["photometric_scale"]) if own["raw_flux"] is not None and own["photometric_scale"] > 0 else None,
+            "median_other_epoch_scaled_raw_flux": float(np.median(oscaled)) if oscaled else None,
         })
     evidence = _evidence_products(prepared, sub, candidate, row_sets, out_dir)
     if cut_raw:

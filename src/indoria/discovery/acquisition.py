@@ -1,17 +1,41 @@
-"""Product acquisition with hash/provenance. Production: anonymous HTTPS to IRSA only. Offline fixture
-mode copies files by basename from a local directory (used by tests and by `--offline-fixture-root`)."""
+"""Product acquisition with hash/provenance and a typed availability taxonomy (revision 6).
+
+Production: anonymous HTTPS to IRSA only, under the frozen retry/backoff policy ``operations.OPS.irsa_products``.
+Offline fixture mode copies files by basename from a local directory (tests, development, ``--offline-fixture-root``);
+an optional fault plan injects archive statuses so the availability semantics are testable end to end.
+
+Every product request returns a provenance record ``{url, kind, outcome, status, path, sha256, bytes, attempts}`` and
+never raises for an archive or network condition. ``outcome`` is one of ``operations.PRODUCT_OUTCOMES``.
+
+Window outcome (``window_outcome``), decided only by the science and mask products of the selected exposures:
+
+* every science and mask product OK -> ``ACQUIRED``;
+* first non-OK science/mask product ARCHIVE_UNAVAILABLE -> ``ACQUISITION_UNAVAILABLE`` (infrastructure; both arms);
+* first non-OK science/mask product ABSENT -> ``FAILED`` class ``PRODUCT_ABSENT``;
+* first non-OK science/mask product INVALID -> ``FAILED`` class ``INVALID_PRODUCT``.
+
+After the first non-OK science/mask product nothing further is requested (``NOT_ATTEMPTED``). A difference product
+(Arm B only) never decides the window: its outcome is passed to Arm B as that exposure's availability reason
+(``missing`` for ABSENT, ``archive_unavailable``, ``invalid_product``), and Arm B's frozen rule applies (fewer than
+four usable products -> ``ARM_B_UNAVAILABLE``). Arm A never depends on a difference product.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import shutil
+import json
+import time
 from pathlib import Path
 
 from indoria.archive.irsa import ScienceExposure
+from indoria.discovery import operations as ops
 from indoria.discovery.frontend_b import difference_url
 
 ALLOWED_HOST = "irsa.ipac.caltech.edu"
 MAX_BYTES = 200 * 1024**2
+KINDS = ("science", "mask", "difference")
+REQUIRED_KINDS = ("science", "mask")
+DIFF_REASON = {ops.ABSENT: "missing", ops.ARCHIVE_UNAVAILABLE: "archive_unavailable", ops.INVALID: "invalid_product", ops.NOT_ATTEMPTED: "not_attempted"}
 
 
 class AcquisitionError(RuntimeError):
@@ -24,53 +48,117 @@ def product_urls(row: dict) -> dict[str, str]:
             "difference": difference_url(se.product_url_for("science"))}
 
 
-def http_fetch(url: str, dest: Path, *, attempts: int = 3, timeout: float = 180.0) -> dict:
+def _record(url: str, kind: str, res: dict, dest: Path) -> dict:
+    rec = {"url": url, "kind": kind, "outcome": res["outcome"], "status": res.get("status"), "path": None, "sha256": None, "bytes": 0,
+           "attempts": res.get("attempts", [])}
+    if res.get("reason"):
+        rec["reason"] = res["reason"]
+    if res["outcome"] == ops.OK:
+        body = res["body"]
+        if len(body) > MAX_BYTES:
+            rec.update(outcome=ops.INVALID, reason="product_exceeds_size_bound", bytes=len(body))
+            return rec
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+        rec.update(path=str(dest), sha256=hashlib.sha256(body).hexdigest(), bytes=len(body))
+    return rec
+
+
+def http_fetcher(*, policy: ops.RetryPolicy = ops.OPS.irsa_products, sleep=time.sleep, clock=time.monotonic):
+    """Production fetch: ``fetch(url, dest, kind, deadline) -> provenance``. One HTTP client per window."""
     import httpx
 
-    if ALLOWED_HOST not in url:
-        raise AcquisitionError("host not allowed")
-    last = None
-    with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
-        for attempt in range(1, attempts + 1):
+    client = httpx.Client(trust_env=False, follow_redirects=False, timeout=policy.request_timeout_seconds)
+
+    def fetch(url: str, dest: Path, kind: str = "product", deadline: float | None = None) -> dict:
+        if ALLOWED_HOST not in url:
+            return {"url": url, "kind": kind, "outcome": ops.INVALID, "status": None, "path": None, "sha256": None, "bytes": 0,
+                    "attempts": [], "reason": "host_not_allowed"}
+
+        def request():
             try:
                 r = client.get(url)
-            except httpx.HTTPError as err:
-                last = repr(err)
-                continue
-            if r.status_code in (404, 403):
-                return {"url": url, "status": r.status_code, "path": None, "sha256": None, "bytes": 0}
-            if r.status_code != 200:
-                last = f"http_{r.status_code}"
-                continue
-            if len(r.content) > MAX_BYTES:
-                raise AcquisitionError("product exceeds size bound")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(r.content)
-            return {"url": url, "status": 200, "path": str(dest), "sha256": hashlib.sha256(r.content).hexdigest(), "bytes": len(r.content)}
-    raise AcquisitionError(f"acquisition failed: {last}")
+            except httpx.HTTPError as err:  # transport-level: timeouts, resets, DNS
+                raise ops.TransportFailure(repr(err)) from None
+            return r.status_code, r.content
 
+        return _record(url, kind, ops.run_with_policy(request, policy, sleep=sleep, clock=clock, deadline=deadline), Path(dest))
 
-def fixture_fetch(root: Path):
-    def fetch(url: str, dest: Path) -> dict:
-        src = Path(root) / url.rsplit("/", 1)[-1]
-        if not src.exists():
-            return {"url": url, "status": 404, "path": None, "sha256": None, "bytes": 0}
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
-        data = dest.read_bytes()
-        return {"url": url, "status": 200, "path": str(dest), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
     return fetch
 
 
-def acquire_window(rows: list[dict], directory: Path, fetch) -> dict:
-    """Returns {exposure_id: {"science": prov, "mask": prov, "difference": prov}}; science/mask must exist."""
-    out = {}
+def fixture_fetcher(root: Path, *, faults: dict | None = None, policy: ops.RetryPolicy = ops.OPS.irsa_products, sleep=lambda s: None,
+                    clock=time.monotonic, calls: list | None = None):
+    """Offline fetch by basename. ``faults``: basename -> list of statuses served before the file (``"transport"`` = no
+    status); a list longer than the policy's attempts makes the product ARCHIVE_UNAVAILABLE. Missing file -> 404."""
+    faults = {k: list(v) for k, v in (faults or {}).items()}
+
+    def fetch(url: str, dest: Path, kind: str = "product", deadline: float | None = None) -> dict:
+        name = url.rsplit("/", 1)[-1]
+        src = Path(root) / name
+
+        def request():
+            if calls is not None:
+                calls.append(name)
+            plan = faults.get(name)
+            if plan:
+                status = plan.pop(0)
+                if status == "transport":
+                    raise ops.TransportFailure("injected transport failure")
+                return int(status), b""
+            if not src.exists():
+                return 404, b""
+            return 200, src.read_bytes()
+
+        return _record(url, kind, ops.run_with_policy(request, policy, sleep=sleep, clock=clock, deadline=deadline), Path(dest))
+
+    return fetch
+
+
+def load_fault_plan(path: Path | None) -> dict | None:
+    return json.loads(Path(path).read_text()) if path else None
+
+
+def _not_attempted(url: str, kind: str) -> dict:
+    return {"url": url, "kind": kind, "outcome": ops.NOT_ATTEMPTED, "status": None, "path": None, "sha256": None, "bytes": 0, "attempts": []}
+
+
+def acquire_window(rows: list[dict], directory: Path, fetch, *, budget_seconds: float = ops.OPS.window_acquisition_budget_seconds,
+                   clock=time.monotonic) -> dict:
+    """Returns ``{"outcome", "failure_class", "decided_by", "products": {exposure_id: {kind: provenance}}, "wall_seconds"}``.
+    Never raises for archive/network conditions (see the module docstring for the window outcome rule)."""
+    t0 = clock()
+    deadline = t0 + budget_seconds
+    products: dict = {}
+    outcome, failure_class, decided_by = "ACQUIRED", None, None
     for row in rows:
         urls = product_urls(row)
         entry = {}
-        for kind, url in urls.items():
-            entry[kind] = fetch(url, Path(directory) / url.rsplit("/", 1)[-1])
-        if entry["science"]["status"] != 200 or entry["mask"]["status"] != 200:
-            raise AcquisitionError(f"science/mask product unavailable for exposure {row['expid']}")
-        out[row["expid"]] = entry
-    return out
+        for kind in KINDS:
+            url = urls[kind]
+            if outcome != "ACQUIRED":
+                entry[kind] = _not_attempted(url, kind)
+                continue
+            entry[kind] = fetch(url, Path(directory) / url.rsplit("/", 1)[-1], kind, deadline)
+            res = entry[kind]["outcome"]
+            if kind in REQUIRED_KINDS and res != ops.OK:
+                decided_by = {"exposure_id": row["expid"], "kind": kind, "outcome": res, "reason": entry[kind].get("reason")}
+                if res == ops.ARCHIVE_UNAVAILABLE:
+                    outcome, failure_class = "ACQUISITION_UNAVAILABLE", "ARCHIVE_UNAVAILABLE"
+                else:
+                    outcome, failure_class = "FAILED", ("PRODUCT_ABSENT" if res == ops.ABSENT else "INVALID_PRODUCT")
+        products[row["expid"]] = entry
+    return {"outcome": outcome, "failure_class": failure_class, "decided_by": decided_by, "products": products,
+            "wall_seconds": round(clock() - t0, 3), "budget_seconds": budget_seconds, "policy_sha256": ops.OPS.sha256()}
+
+
+def difference_availability(provenance: dict) -> tuple[dict, dict]:
+    """(exposure_id -> local path of every OK difference product, exposure_id -> Arm-B availability reason for the rest)."""
+    paths, reasons = {}, {}
+    for eid, entry in provenance["products"].items():
+        d = entry["difference"]
+        if d["outcome"] == ops.OK:
+            paths[eid] = Path(d["path"])
+        else:
+            reasons[eid] = DIFF_REASON.get(d["outcome"], "missing")
+    return paths, reasons

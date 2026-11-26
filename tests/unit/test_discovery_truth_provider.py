@@ -120,4 +120,4 @@ def test_provider_module_never_imports_discovery_front_end_code():
     import indoria.discovery.truth_provider as tp
     tree = ast.parse(Path(tp.__file__).read_text())
     names = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
-    assert not {m for m in names if m.startswith("indoria.discovery") and m not in ("indoria.discovery.truth",)}
+    assert not {m for m in names if m.startswith("indoria.discovery") and m not in ("indoria.discovery.truth", "indoria.discovery.operations")}

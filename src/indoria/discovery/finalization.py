@@ -1,25 +1,49 @@
 """Truth-opening half of the governed run (``finalize``): the only module that imports truth, provider, scoring,
 acceptance, metrics, serendipity or the TruthGate. Never imported by the ``execute`` command path (tested).
 
-Gate order inside ``finalize`` (every refusal happens before any truth-provider invocation and, when the audit chain is
-intact, is itself recorded as ``finalize_refused``):
+Run states (revision 6; derived from the verified audit chain and the run directory, never from flags):
 
-1. the whole audit hash chain is recomputed (AuditIntegrityError otherwise) and the run must not already be terminal;
-2. the supplied freeze package is hashed and the execute handoff is verified (receipt, audit anchor, selection, window set,
-   arm seals, visual-stage record contents and self-hash);
-3. runtime identity (git HEAD, configuration, runner, pinned modules, no tracked modification) and, for production runs, the
-   authorisation record are verified against that freeze;
-4. the human-review record (seal or waiver) is verified and bound to this exact execute identity;
-5. immediately before the truth gate opens, identity and every arm seal are verified once more.
-   The sealed adjudication record (verified against the audit chain and the execute identity) is the only source of P2 labels, and
-   the window execution seals bind the geometry (truth-query context) and worker resources (P4) that finalize reads.
-Afterwards the full chain is verified again before the terminal receipt is written; terminal outputs are read-only.
+* ``PRE_TRUTH``            execute stopped, review/adjudication may be sealed, no truth event yet;
+* ``TRUTH_COLLECTION``     ``truth_gate_opening`` exists, no ``acceptance_committed``: truth collection is RESUMABLE;
+* ``ACCEPTANCE_COMMITTED`` ``acceptance_committed`` exists, no terminal receipt: TERMINALIZATION-ONLY recovery;
+* ``TERMINAL``             ``EXECUTION-RECEIPT.json`` exists: everything refuses.
+
+Every ``finalize`` invocation in PRE_TRUTH or TRUTH_COLLECTION runs the full gate sequence again (every refusal happens
+before any truth-provider invocation and, when the audit chain is intact, is itself recorded as ``finalize_refused``):
+
+1. the whole audit hash chain is recomputed (AuditIntegrityError otherwise) and the run must not be terminal;
+2. the supplied freeze package is hashed and the execute handoff is verified (receipt, audit anchor and post-execute
+   grammar, selection, window set, arm seals, visual-stage record contents and self-hash);
+3. runtime identity (git HEAD, configuration, runner, pinned modules, operational policy, runtime environment, no tracked
+   modification) and, for production runs, the authorisation record and its execution-attempt ID;
+4. the human-review record (seal or waiver) is verified and bound to this exact execute identity; once truth has begun it
+   must equal the state recorded by the first ``review_gate`` event;
+5. the sealed adjudication record and the window execution seals are verified; every certified cached truth response is
+   re-hashed and re-certified (TruthStoreIntegrityError: refusal, zero new queries);
+6. immediately before the truth gate opens (or resumes), identity, every arm and window seal, the adjudication record and
+   the audit chain are verified once more.
+
+Truth collection is append-only and keyed by the exact sealed query identity (``truth_provider.query_key``: window,
+exposure and every request parameter). Each attempt is an audit event ``truth_query`` (parameters, status, raw SHA-256,
+bytes, error); a certified response is stored read-only under ``truth/raw/<sha256>.json`` and then recorded by
+``truth_exposure_certified``; an exposure that stays uncertified after the frozen policy gets ``truth_exposure_uncertified``.
+A certified exposure is never queried again; on resume only missing/uncertified exposures are queried, and retry
+eligibility depends only on certification status. Discovery, selection, review and adjudication are never re-run.
+
+If collection stays incomplete the invocation stops with ``TRUTH_INCOMPLETE_RESUMABLE`` (audit ``truth_collection_incomplete``).
+The operator may resume later, or terminalize explicitly (``terminalize_incomplete_truth=True`` with a reason): no further
+query is made, ``truth_terminalized_incomplete`` is recorded, windows without certified truth are not scored, P5 is
+INCONCLUSIVE and no arm can PASS. Complete truth -> scoring and P1-P5 exactly once: ``acceptance-result.json.pending`` ->
+audit ``acceptance_committed{sha256}`` -> rename to the read-only ``acceptance-result.json``. Then the non-gating
+serendipity disposition, ``finalize_complete``, chain verification, ``EXECUTION-RECEIPT.json``, ``FILE-HASHES.json``.
+A crash after ``acceptance_committed`` is recovered by terminalization only (no truth query, no re-scoring).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from astropy.io import fits
@@ -31,6 +55,8 @@ from indoria.discovery import serendipity
 from indoria.discovery.config import FROZEN
 from indoria.discovery.execution import (
     ARMS,
+    TRUTH_EVENT_KINDS,
+    AttemptLedger,
     Audit,
     AuthorisationError,
     HandoffIntegrityError,
@@ -46,12 +72,34 @@ from indoria.discovery.execution import (
     verify_runtime_identity,
     verify_window_seals,
 )
+from indoria.discovery.operations import OPS
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, verify_seal
 from indoria.discovery.sealing import TruthGate
 from indoria.discovery.truth import WindowTruth
-from indoria.discovery.truth_provider import ArtificialObjectProvider, SkybotTruthProvider
+from indoria.discovery.truth_provider import ArtificialObjectProvider, SkybotTruthProvider, certify_response
 from indoria.discovery.window_exec import write_text
+
+RUN_STATES = ("PRE_TRUTH", "TRUTH_COLLECTION", "ACCEPTANCE_COMMITTED", "TERMINAL")
+P5_SCOPE = ("P5 proves that the governed pipeline made no recorded truth query before the frozen boundary and that every governed "
+            "verdict input was sealed before pipeline truth opened. It does not, and cannot, prove that nobody performed an "
+            "out-of-band known-object lookup; the external execute checkpoint is the provenance control for that.")
+
+
+class TruthStoreIntegrityError(TruthSeparationError):
+    """A persisted, certified truth response is missing, altered, or no longer certifies: refuse, query nothing."""
+
+
+def run_state(out: Path, events: list[dict]) -> str:
+    out = Path(out)
+    if (out / "EXECUTION-RECEIPT.json").exists():
+        return "TERMINAL"
+    kinds = {e["kind"] for e in events}
+    if "acceptance_committed" in kinds:
+        return "ACCEPTANCE_COMMITTED"
+    if kinds & set(TRUTH_EVENT_KINDS):
+        return "TRUTH_COLLECTION"
+    return "PRE_TRUTH"
 
 
 # --------------------------------------------------------------------------------- evaluation ----
@@ -76,30 +124,143 @@ def truth_windows_from_geometry(out: Path, window_ids: list[str], geometry_by_wi
     return windows
 
 
-class _AuditedProvider:
-    def __init__(self, inner, audit: Audit):
-        self.inner, self.audit = inner, audit
+class GovernedTruthCollector:
+    """Store-backed, audited, resumable per-exposure truth collection (see the module docstring)."""
 
-    def query(self, window_id: str):
-        self.audit.event("truth_query", window_id=window_id)
-        return self.inner.query(window_id)
+    def __init__(self, out: Path, audit: Audit, provider: SkybotTruthProvider, geometry: dict, *, network: bool = True):
+        self.out, self.audit, self.provider, self.geometry, self.network = Path(out), audit, provider, geometry, network
+        self.raw_dir = self.out / "truth" / "raw"
+        self._results: dict[str, dict] = {}
 
+    def _certified_events(self) -> dict:
+        found = {}
+        for e in self.audit.events():
+            if e["kind"] == "truth_exposure_certified":
+                if e["query_key"] in found:
+                    raise TruthStoreIntegrityError(f"exposure query {e['query_key'][:12]} was certified twice")
+                found[e["query_key"]] = e
+        return found
 
-class _Partial:
-    """Wrap the provider so a window without geometry (e.g. a failed window) yields incomplete truth."""
+    def _load_cached(self, req: dict, ev: dict) -> dict:
+        if (ev["window_id"], ev["exposure_id"]) != (req["window_id"], req["exposure_id"]):
+            raise TruthStoreIntegrityError("a certified truth event does not match its sealed query identity")
+        body = b""
+        if ev["bytes"]:
+            path = self.raw_dir / f"{ev['raw_sha256']}.json"
+            if not path.exists():
+                raise TruthStoreIntegrityError(f"certified truth response {ev['raw_sha256'][:12]} is missing from the store")
+            body = path.read_bytes()
+        if hashlib.sha256(body).hexdigest() != ev["raw_sha256"] or len(body) != ev["bytes"]:
+            raise TruthStoreIntegrityError(f"certified truth response for exposure {req['exposure_id']} was altered after certification")
+        cert = certify_response(ev["status"], body)
+        if not cert["certified"]:
+            raise TruthStoreIntegrityError(f"cached truth response for exposure {req['exposure_id']} no longer certifies")
+        return {"status": ev["status"], "sha256": ev["raw_sha256"], "cert": cert, "attempts": [], "cached": True}
 
-    def __init__(self, provider, geometry):
-        self.provider, self.geometry = provider, geometry
+    def requests(self) -> list[dict]:
+        return [r for wid in sorted(self.geometry) for r in self.provider.exposure_requests(wid)]
 
-    def query(self, window_id):
+    def verify_cache(self) -> dict:
+        """Re-hash and re-certify every certified cached response; raises before any new query on any inconsistency."""
+        certified = self._certified_events()
+        keys = {r["query_key"]: r for r in self.requests()}
+        stray = sorted(set(certified) - set(keys))
+        if stray:
+            raise TruthStoreIntegrityError("certified truth events exist for queries outside the sealed window geometry")
+        for k, ev in certified.items():
+            self._results[k] = self._load_cached(keys[k], ev)
+        return {"certified_cached": len(certified)}
+
+    def query(self, window_id: str) -> WindowTruth:
         if window_id not in self.geometry:
-            return WindowTruth(window_id, (), {}, {}, (), False, {"error": "window has no geometry (acquisition failed)"})
-        return self.provider.query(window_id)
+            return WindowTruth(window_id, (), {}, {}, (), False, {"error": "window has no geometry (acquisition unavailable or failed)"})
+        results = {}
+        for req in self.provider.exposure_requests(window_id):
+            k = req["query_key"]
+            if k in self._results:
+                results[req["exposure_id"]] = self._results[k]
+                continue
+            if not self.network or not req["within_budget"]:
+                continue
+
+            def on_attempt(rec, req=req):
+                self.audit.event("truth_query", query_key=req["query_key"], window_id=req["window_id"], exposure_id=req["exposure_id"],
+                                 params=req["params"], **rec)
+
+            res = self.provider.fetch_exposure(req, on_attempt=on_attempt)
+            if res["cert"]["certified"]:
+                self.audit.event("truth_exposure_certified", query_key=k, window_id=req["window_id"], exposure_id=req["exposure_id"],
+                                 status=res["status"], raw_sha256=res["sha256"], bytes=len(res["body"]), objects=len(res["cert"]["objects"]))
+                self._results[k] = {**res, "body": None}
+            else:
+                self.audit.event("truth_exposure_uncertified", query_key=k, window_id=req["window_id"], exposure_id=req["exposure_id"],
+                                 reason=res["cert"]["reason"], attempts=len(res["attempts"]))
+            results[req["exposure_id"]] = res
+        return self.provider.assemble(window_id, results)
+
+    def missing(self) -> list[dict]:
+        return [{"window_id": r["window_id"], "exposure_id": r["exposure_id"], "query_key": r["query_key"]}
+                for r in self.requests() if r["query_key"] not in self._results]
+
+
+def truth_integrity(events: list[dict], n_seals: int) -> dict:
+    """P5 integrity from the audit chain: every pipeline truth query lies inside a gated block (after a truth_gate_opening /
+    truth_resume marker that follows a complete set of n_seals arm-seal verifications within the same invocation)."""
+    calls_outside, opened_after, ok_block, marker_seen = 0, True, False, False
+    verified = 0
+    for e in events:
+        k = e["kind"]
+        if k == "finalize_start":
+            verified, ok_block = 0, False
+        elif k == "arm_seal_verified":
+            verified += 1
+        elif k in ("truth_gate_opening", "truth_resume"):
+            marker_seen = True
+            ok_block = verified >= n_seals
+            opened_after = opened_after and ok_block
+        elif k == "truth_query" and not ok_block:
+            calls_outside += 1
+    return {"truth_calls_before_seals": calls_outside, "opened_after_all_seals": bool(marker_seen and opened_after)}
+
+
+def _commit_acceptance(out: Path, audit: Audit, result: dict, *, readonly: bool) -> str:
+    pending = out / "acceptance-result.json.pending"
+    text = json.dumps(result, indent=1, sort_keys=True, default=float)
+    if pending.exists():
+        pending.unlink()  # an uncommitted earlier evaluation (no acceptance_committed event): never trusted
+    pending.write_text(text)
+    with pending.open("rb") as f:
+        os.fsync(f.fileno())
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    audit.event("acceptance_committed", acceptance_result_sha256=digest)
+    _finish_acceptance_rename(out, digest, readonly=readonly)
+    return digest
+
+
+def _finish_acceptance_rename(out: Path, digest: str, *, readonly: bool) -> None:
+    final, pending = out / "acceptance-result.json", out / "acceptance-result.json.pending"
+    if pending.exists():
+        if hashlib.sha256(pending.read_bytes()).hexdigest() != digest:
+            raise TruthSeparationError("pending acceptance result differs from the committed SHA-256")
+        if final.exists():
+            raise TruthSeparationError("both a pending and a final acceptance result exist")
+        os.replace(pending, final)
+    if not final.exists() or hashlib.sha256(final.read_bytes()).hexdigest() != digest:
+        raise TruthSeparationError("acceptance-result.json is missing or differs from the committed SHA-256")
+    if readonly:
+        final.chmod(0o444)
 
 
 def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, adjudications: dict | None = None,
                      artificial: ArtificialObjectProvider | None = None, extra_audit: dict | None = None, on_truth=None,
-                     before_truth=None, terminal_readonly: bool = False, window_inputs: dict | None = None) -> dict:
+                     before_truth=None, terminal_readonly: bool = False, window_inputs: dict | None = None,
+                     require_complete_truth: bool = False, terminalize_incomplete: str | None = None, truth_sleep=None,
+                     before_collection=None) -> dict:
+    """Seal verification -> truth gate -> store-backed truth collection -> (complete or terminalized) scoring, P1-P5 ->
+    committed acceptance-result.json. Returns the result, or ``{"state": "TRUTH_INCOMPLETE_RESUMABLE", ...}`` when
+    ``require_complete_truth`` and collection is incomplete without an explicit terminalization reason."""
+    import time
+
     out = Path(out)
     audit = Audit(out / "audit.jsonl")
     sealed = out / "sealed"
@@ -117,27 +278,39 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
                 seal_ok[(w["window_id"], arm)] = False
                 audit.event("arm_seal_FAILED", window_id=w["window_id"], arm=arm)
             payloads[(w["window_id"], arm)] = json.loads((sealed / seal.path).read_text())
-    last_seal_seq = audit.n
     gate = TruthGate(sealed, selection_manifest)
     if window_inputs is not None:  # production: only window-seal-verified, already-parsed inputs
         has_geometry = [w["window_id"] for w in windows if window_inputs[w["window_id"]]["geometry"] is not None]
         geometry = truth_windows_from_geometry(out, has_geometry, {k: window_inputs[k]["geometry"] for k in has_geometry})
     else:
         geometry = truth_windows_from_geometry(out, [w["window_id"] for w in windows if (out / "windows" / w["window_id"] / "geometry.json").exists()])
-    provider = SkybotTruthProvider(geometry, skybot_transport, out / "truth" / "raw")
+    provider = SkybotTruthProvider(geometry, skybot_transport, out / "truth" / "raw", sleep=truth_sleep or time.sleep)
+    collector = GovernedTruthCollector(out, audit, provider, geometry, network=terminalize_incomplete is None)
+    cache = collector.verify_cache()  # TruthStoreIntegrityError before any new query
+    if before_collection is not None:
+        before_collection()
     if before_truth is not None:
-        before_truth()  # last fail-closed check (runtime identity); raising here means no truth was opened
-    audit.event("truth_gate_opening")
+        before_truth()  # last fail-closed check (runtime identity, seals, adjudication); raising here means no truth was queried
+    resumed = any(e["kind"] == "truth_gate_opening" for e in audit.events())
+    if resumed:
+        audit.event("truth_resume", certified_cached=cache["certified_cached"], terminalize=terminalize_incomplete is not None)
+    else:
+        audit.event("truth_gate_opening")
     truth_by_window: dict[str, WindowTruth] = {}
     try:
-        opened = gate.open(_AuditedProvider(_Partial(provider, geometry), audit))
-        truth_by_window = opened
+        truth_by_window = gate.open(collector)
     except TruthSeparationError as err:
         audit.event("truth_gate_refused", reason=str(err))
+    missing = collector.missing()
+    if missing:
+        if require_complete_truth and terminalize_incomplete is None:
+            audit.event("truth_collection_incomplete", missing_exposures=len(missing), missing=[[m["window_id"], m["exposure_id"]] for m in missing])
+            return {"state": "TRUTH_INCOMPLETE_RESUMABLE", "missing": missing, "certified": len(collector._results)}
+        if terminalize_incomplete is not None:
+            audit.event("truth_terminalized_incomplete", reason=terminalize_incomplete[:500], missing_exposures=len(missing))
     queries = [e for e in audit.events() if e["kind"] == "truth_query"]
-    truth_calls_before_seals = sum(1 for e in queries if e["seq"] < last_seal_seq)
-    opened_after = bool(truth_by_window) and all(e["seq"] > last_seal_seq for e in queries)
-    # ---- scoring, acceptance
+    integrity = truth_integrity(audit.events(), len(windows) * len(ARMS))
+    # ---- scoring (only windows whose truth is certified complete), acceptance, reporting
     arm_scores = {a: [] for a in ARMS}
     arm_windows = {a: [] for a in ARMS}
     adjudications = adjudications or {}
@@ -151,38 +324,50 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
         for arm in ARMS:
             payload = payloads[(wid, arm)]
             status = payload.get("status", "EXECUTED")
-            rec = acceptance.WindowRecord(wid, status if status in ("EXECUTED", "ARM_B_UNAVAILABLE") else "FAILED",
-                                          failure=(payload.get("failure") or {}).get("type"), seal_verified=seal_ok[(wid, arm)],
+            failure = payload.get("failure") or {}
+            rec = acceptance.WindowRecord(wid, status if status in acceptance.ARM_STATUSES else "FAILED",
+                                          failure=failure.get("type"), failure_class=failure.get("class"), seal_verified=seal_ok[(wid, arm)],
                                           wall_seconds=res.get("wall_seconds"), peak_rss_gib=res.get("peak_rss_gib"), scratch_gib=res.get("scratch_gib"),
-                                          adjudications={k: v for k, v in adjudications.get(arm, {}).items()})
-            if status == "EXECUTED" and wid in truth_by_window:
-                score = scoring.score_window(payload, truth_by_window[wid])
-                rec.score = score
+                                          capacity_error=failure.get("class") in acceptance.CAPACITY_CLASSES,
+                                          adjudications={k: v for k, v in adjudications.get(arm, {}).items()},
+                                          objective_stationary=acceptance.objective_stationary_ids(payload))
+            truth = truth_by_window.get(wid)
+            if status == "EXECUTED":
                 rec.coverage_complete_tiles = bool(payload["coverage"]["complete_exactly_once"])
-                arm_scores[arm].append(score)
-            elif status == "EXECUTED":
-                rec.coverage_complete_tiles = bool(payload["coverage"]["complete_exactly_once"])
+                if truth is not None and truth.coverage_complete:
+                    score = scoring.score_window(payload, truth)
+                    rec.score = score
+                    arm_scores[arm].append(score)
             arm_windows[arm].append(rec)
     verdicts, summaries = {}, {}
     for arm in ARMS:
-        ev = acceptance.ArmEvidence(arm, arm_windows[arm], len(windows), opened_after, truth_calls_before_seals)
+        ev = acceptance.ArmEvidence(arm, arm_windows[arm], len(windows), integrity["opened_after_all_seals"], integrity["truth_calls_before_seals"])
         verdicts[arm] = acceptance.evaluate_arm(ev)
         summaries[arm] = scoring.summarize(arm_scores[arm]) if arm_scores[arm] else {}
     artificial = artificial or ArtificialObjectProvider()
     unresolved = [{"candidate_id": c} for s in arm_scores["A"] + arm_scores["B"] for c in s["unresolved_candidate_ids"]]
     result = {
-        "selection_manifest_sha256": sel_sha, "config_sha256": FROZEN.sha256(), "verdicts": verdicts, "scoring_summary": summaries,
+        "selection_manifest_sha256": sel_sha, "config_sha256": FROZEN.sha256(), "operations_policy_sha256": OPS.sha256(),
+        "verdicts": verdicts, "scoring_summary": summaries,
         "operational": {a: metrics.operational_summary([p for (wid, arm), p in payloads.items() if arm == a]) for a in ARMS},
         "arm_comparison": metrics.compare_arms(arm_scores["A"], arm_scores["B"]),
-        "adjudication_report": {a: metrics.adjudication_report(arm_scores[a], adjudications.get(a, {})) for a in ARMS},
+        "adjudication_report": {a: metrics.adjudication_report(arm_scores[a], adjudications.get(a, {}),
+                                                               objective={r.window_id: r.objective_stationary for r in arm_windows[a]}) for a in ARMS},
+        "stratified_report": {a: metrics.stratified_report(selection_manifest, arm_scores[a]) for a in ARMS},
+        "rate_bin_report": {a: metrics.rate_bin_report(arm_scores[a]) for a in ARMS},
+        "arm_b_static_veto_report": metrics.static_veto_report(selection_manifest, payloads),
+        "availability_report": metrics.availability_report(payloads),
         "artificial_object_dispositions": [vars(x) for x in artificial.check(unresolved)],
-        "truth_audit": {"events": len(audit.events()), "last_seal_seq": last_seal_seq, "truth_queries": len(queries),
-                        "truth_calls_before_seals": truth_calls_before_seals, "opened_after_all_seals": opened_after, "chain_head": audit.prev,
-                        **(extra_audit or {})},
+        "truth_collection": {"certified_exposures": len(collector._results), "missing_exposures": [[m["window_id"], m["exposure_id"]] for m in missing],
+                             "terminalized_incomplete": terminalize_incomplete is not None, "terminalization_reason": terminalize_incomplete,
+                             "scored_windows_require_certified_truth": True},
+        "truth_audit": {"last_seal_seq": max((e["seq"] for e in audit.events() if e["kind"] == "arm_seal_verified"), default=0),
+                        "truth_queries": len(queries), "truth_calls_before_seals": integrity["truth_calls_before_seals"],
+                        "opened_after_all_seals": integrity["opened_after_all_seals"], "p5_scope": P5_SCOPE, **(extra_audit or {})},
         "per_window_scores": {f"{s['window_id']}.{a}": s for a in ARMS for s in arm_scores[a]},
     }
-    write_text(out / "acceptance-result.json", json.dumps(result, indent=1, sort_keys=True, default=float), readonly=terminal_readonly)
-    if on_truth is not None:  # post-truth exploratory hook: runs after P1-P5 are written and cannot change them
+    _commit_acceptance(out, audit, result, readonly=terminal_readonly)
+    if on_truth is not None:  # post-truth exploratory hook: runs after P1-P5 are committed and cannot change them
         on_truth(truth_by_window, payloads)
     return result
 
@@ -191,17 +376,100 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
 _REFUSALS = (AuthorisationError, ReviewGateError, TruthSeparationError, FileNotFoundError, review_mod.ReviewError)
 
 
+def _verify_review_state(out: Path, receipt: dict, events: list[dict]) -> dict:
+    if receipt["blind_review_requested"]:
+        try:
+            gate = review_mod.verify_review(out)
+        except review_mod.ReviewError as exc:
+            raise ReviewGateError(str(exc)) from exc
+        if gate["state"] == "OPEN":
+            raise ReviewGateError("blind visual review was requested: seal the human-review record (or waive it explicitly) before finalize")
+    else:
+        gate = {"state": "NOT_REQUESTED"}
+    governing = _governing_review_gate(events)
+    if governing is not None:
+        recorded = {k: v for k, v in governing.items() if k not in ("seq", "kind", "chain")}
+        if recorded != {k: v for k, v in gate.items() if k != "window_status"}:
+            raise ReviewGateError("the human-review record changed after pipeline truth began")
+    return gate
+
+
+def _governing_review_gate(events: list[dict]) -> dict | None:
+    """The review_gate event that preceded the first truth_gate_opening (None while no truth has begun)."""
+    opening = next((e["seq"] for e in events if e["kind"] == "truth_gate_opening"), None)
+    if opening is None:
+        return None
+    gates = [e for e in events if e["kind"] == "review_gate" and e["seq"] < opening]
+    if not gates:
+        raise HandoffIntegrityError("pipeline truth opened without a preceding review gate")
+    return gates[-1]
+
+
+def _post_truth(out: Path, marks, window_status, truth_by_window, payloads, status: dict) -> None:
+    """Exploratory and non-gating: P1-P5 and the verdict are already committed; a failure here is recorded, never fatal."""
+    try:
+        d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window)
+        write_text(out / "serendipity-disposition.json", json.dumps(d, indent=1, sort_keys=True, default=float), readonly=True)
+    except Exception as exc:
+        status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
+        try:
+            failed = {"status": "SERENDIPITY_DISPOSITION_FAILED", "error_type": type(exc).__name__, "error_message": str(exc)[:500],
+                      "gating": False, "p1_p5_unaffected": True}
+            write_text(out / "serendipity-disposition.json", json.dumps(failed, indent=1, sort_keys=True), readonly=True)
+        except Exception:  # the audit event still records the failure
+            pass
+
+
+def _terminal_receipt(out: Path, receipt: dict, ledger_path: str | None) -> dict:
+    """Terminal receipt built only from committed artifacts and the audit chain (identical on normal and recovery paths)."""
+    events = verify_audit_file(out / "audit.jsonl")[2]
+    done = [e for e in events if e["kind"] == "finalize_complete"]
+    committed = [e for e in events if e["kind"] == "acceptance_committed"]
+    if len(done) != 1 or len(committed) != 1:
+        raise TruthSeparationError("terminal receipt requires exactly one acceptance_committed and one finalize_complete event")
+    result = json.loads((out / "acceptance-result.json").read_text())
+    seren = next((e for e in reversed(events) if e["kind"] == "serendipity_disposition"), {"status": "NOT_RUN"})
+    adj = next((e for e in events if e["kind"] == "adjudication_sealed"), {})
+    gate = _governing_review_gate(events) or {}
+    final = {"status": "EXECUTED", "state": "FINALIZED", "mode": receipt["mode"], "freeze_sha256": receipt["freeze_sha256"], "code_commit": receipt["code_commit"],
+             "metadata_pool_sha256": receipt["metadata_pool_sha256"], "selection_sha256": receipt["selection_sha256"],
+             "execution_attempt_id": receipt.get("execution_attempt_id"),
+             "execute_receipt_sha256": hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), "audit_events": done[0]["seq"], "audit_chain_head": done[0]["chain"],
+             "verdicts": {a: result["verdicts"][a]["verdict"] for a in ARMS}, "truth_audit": result["truth_audit"], "truth_collection": result["truth_collection"],
+             "review_gate": gate.get("state"), "acceptance_result_sha256": committed[0]["acceptance_result_sha256"],
+             "window_seals_sha256": receipt["window_seals_sha256"], "adjudication_record_sha256": adj.get("record_sha256"),
+             "operations_policy_sha256": receipt.get("operations_policy_sha256"), "runtime_environment": receipt.get("runtime_environment"),
+             "serendipity_disposition_status": seren.get("status"), "serendipity_error": {k: v for k, v in seren.items() if k in ("error_type", "error_message")} or None,
+             "serendipity_disposition_sha256": hashlib.sha256((out / "serendipity-disposition.json").read_bytes()).hexdigest() if (out / "serendipity-disposition.json").exists() else None}
+    write_text(out / "EXECUTION-RECEIPT.json", json.dumps(final, indent=1, sort_keys=True), readonly=True)
+    hashes = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.rglob("*"))
+              if p.is_file() and not {"products", "packets", "visual"} & set(p.parts) and p.name != "FILE-HASHES.json"}
+    write_text(out / "FILE-HASHES.json", json.dumps(hashes, indent=1, sort_keys=True), readonly=True)
+    (out / "audit.jsonl").chmod(0o444)
+    if ledger_path:
+        AttemptLedger(Path(ledger_path)).append("attempt_finalized", receipt.get("execution_attempt_id"),
+                                                execution_receipt_sha256=hashlib.sha256((out / "EXECUTION-RECEIPT.json").read_bytes()).hexdigest())
+    return final
+
+
 def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_path: Path | None = None,
              artificial: ArtificialObjectProvider | None = None, expected_execute_receipt_sha256: str | None = None,
-             repo_root: Path | None = None, require_production: bool = False) -> dict:
-    """The only place truth may be opened. See the module docstring for the gate order.
+             repo_root: Path | None = None, require_production: bool = False, terminalize_incomplete_truth: str | None = None,
+             truth_sleep=None) -> dict:
+    """The only place truth may be opened. See the module docstring for run states and gate order.
 
-    P2 adjudication labels are never an argument: they are read from the sealed ``adjudication/ADJUDICATION-RECORD.json``."""
+    P2 adjudication labels are never an argument: they are read from the sealed ``adjudication/ADJUDICATION-RECORD.json``.
+    Returns the terminal receipt, or ``{"state": "TRUTH_INCOMPLETE_RESUMABLE", ...}`` (not terminal; call again to resume,
+    or pass ``terminalize_incomplete_truth=<reason>`` to terminalize INCONCLUSIVE without further queries)."""
     out = Path(out)
     audit = Audit(out / "audit.jsonl")  # recomputes the whole chain; AuditIntegrityError -> nothing is appended, no truth
     if audit.n == 0:
         raise HandoffIntegrityError("no audit log: execute has not run in this directory")
-    assert_not_terminal(out, audit.events())  # TerminalStateError: finalize is one-shot
+    assert_not_terminal(out, audit.events())  # TerminalStateError
+    state = run_state(out, audit.events())
+    if terminalize_incomplete_truth is not None and not str(terminalize_incomplete_truth).strip():
+        raise ReviewGateError("an explicit, non-empty terminalization reason is required")
+    ledger_path = None
     try:
         text = Path(freeze_path).read_text()
         freeze_sha = hashlib.sha256(text.encode()).hexdigest()
@@ -209,19 +477,19 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
         receipt = verify_execute_handoff(out, package, freeze_sha, audit.events(), expected_receipt_sha256=expected_execute_receipt_sha256)
         if require_production and (receipt.get("mode") != "production" or receipt.get("identity_enforced") is not True):
             raise RuntimeIdentityError("the production finalize command only accepts a run that was executed in enforced production mode")
+        if require_production and expected_execute_receipt_sha256 is None:
+            raise HandoffIntegrityError("the production finalize command requires the externally recorded execute-receipt SHA-256")
         offline = receipt.get("mode") != "production"
         enforce = bool(receipt.get("identity_enforced"))
         load_freeze(freeze_path, authorisation_path, offline_fixture=offline, repo_root=repo_root, enforce_identity=enforce)
-        audit.event("finalize_start", execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), identity_enforced=enforce)
-        if receipt["blind_review_requested"]:
-            try:
-                gate = review_mod.verify_review(out)
-            except review_mod.ReviewError as exc:
-                raise ReviewGateError(str(exc)) from exc
-            if gate["state"] == "OPEN":
-                raise ReviewGateError("blind visual review was requested: seal the human-review record (or waive it explicitly) before finalize")
-        else:
-            gate = {"state": "NOT_REQUESTED"}
+        if not offline:
+            auth = json.loads(Path(authorisation_path).read_text())
+            if auth.get("execution_attempt_id") != receipt.get("execution_attempt_id"):
+                raise AuthorisationError("the authorisation record names a different execution attempt than this run")
+            ledger_path = auth.get("attempt_ledger")
+        audit.event("finalize_start", execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), identity_enforced=enforce,
+                    run_state=state)
+        gate = _verify_review_state(out, receipt, audit.events())
         selection = json.loads((out / "selection" / "selection-manifest.json").read_text())
         labels, adjudication_sha = adjudication.load_sealed_adjudication(out, receipt, audit.events(), selection)
         arm_hashes = verify_all_seals(out, selection)
@@ -229,25 +497,16 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
     except _REFUSALS as exc:
         audit.event("finalize_refused", reason=f"{type(exc).__name__}: {exc}")
         raise
-    gate_seq = audit.event("review_gate", **{k: v for k, v in gate.items() if k != "window_status"})
     marks = review_mod.read_marks(out) if gate["state"] == "SEALED" else []
     window_status = gate.get("window_status") or {w["window_id"]: "NOT_REVIEWED" for w in selection["windows"]}
-
+    if state == "ACCEPTANCE_COMMITTED":
+        return _terminalize_only(out, audit, receipt, selection, window_inputs, marks, window_status, ledger_path)
+    gate_seq = audit.event("review_gate", **{k: v for k, v in gate.items() if k != "window_status"}) if state == "PRE_TRUTH" else \
+        _governing_review_gate(audit.events())["seq"]
     serendipity_status = {"status": "COMPLETE"}
 
     def post_truth(truth_by_window, payloads):
-        """Exploratory and non-gating: P1-P5 and the verdict are already written; a failure here is recorded, never fatal."""
-        try:
-            d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window)
-            write_text(out / "serendipity-disposition.json", json.dumps(d, indent=1, sort_keys=True, default=float), readonly=True)
-        except Exception as exc:
-            serendipity_status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
-            try:
-                failed = {"status": "SERENDIPITY_DISPOSITION_FAILED", "error_type": type(exc).__name__, "error_message": str(exc)[:500],
-                          "gating": False, "p1_p5_unaffected": True}
-                write_text(out / "serendipity-disposition.json", json.dumps(failed, indent=1, sort_keys=True), readonly=True)
-            except Exception:  # the audit event below still records the failure
-                pass
+        _post_truth(out, marks, window_status, truth_by_window, payloads, serendipity_status)
 
     def before_truth():
         if enforce:
@@ -259,24 +518,58 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
         if recheck != labels:
             raise ReviewGateError("sealed adjudication labels changed between the gate and the truth opening")
 
-    result = evaluate_outputs(out, selection, skybot_transport, adjudications=labels, artificial=artificial,
-                              extra_audit={"review_gate": gate["state"], "review_gate_seq": gate_seq, "adjudication_record_sha256": adjudication_sha},
-                              on_truth=post_truth, before_truth=before_truth, terminal_readonly=True, window_inputs=window_inputs)
+    try:
+        result = evaluate_outputs(out, selection, skybot_transport, adjudications=labels, artificial=artificial,
+                                  extra_audit={"review_gate": gate["state"], "review_gate_seq": gate_seq, "adjudication_record_sha256": adjudication_sha},
+                                  on_truth=post_truth, before_truth=before_truth, terminal_readonly=True, window_inputs=window_inputs,
+                                  require_complete_truth=True, terminalize_incomplete=terminalize_incomplete_truth, truth_sleep=truth_sleep)
+    except _REFUSALS as exc:
+        Audit(out / "audit.jsonl").event("finalize_refused", reason=f"{type(exc).__name__}: {exc}")
+        raise
+    if result.get("state") == "TRUTH_INCOMPLETE_RESUMABLE":
+        return {**result, "resumable": True, "terminal": False}
     audit = Audit(out / "audit.jsonl")
     audit.event("serendipity_disposition", **serendipity_status)
     audit.event("finalize_complete", acceptance_result_sha256=hashlib.sha256((out / "acceptance-result.json").read_bytes()).hexdigest())
     audit.verify()  # completed chain verified again before the terminal receipt exists
-    final = {"status": "EXECUTED", "state": "FINALIZED", "mode": receipt["mode"], "freeze_sha256": receipt["freeze_sha256"], "code_commit": receipt["code_commit"],
-             "metadata_pool_sha256": receipt["metadata_pool_sha256"], "selection_sha256": receipt["selection_sha256"],
-             "execute_receipt_sha256": hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), "audit_events": audit.n, "audit_chain_head": audit.prev,
-             "verdicts": {a: result["verdicts"][a]["verdict"] for a in ARMS}, "truth_audit": result["truth_audit"], "review_gate": gate["state"],
-             "acceptance_result_sha256": hashlib.sha256((out / "acceptance-result.json").read_bytes()).hexdigest(),
-             "window_seals_sha256": receipt["window_seals_sha256"], "adjudication_record_sha256": adjudication_sha,
-             "serendipity_disposition_status": serendipity_status["status"], "serendipity_error": {k: v for k, v in serendipity_status.items() if k != "status"} or None,
-             "serendipity_disposition_sha256": hashlib.sha256((out / "serendipity-disposition.json").read_bytes()).hexdigest() if (out / "serendipity-disposition.json").exists() else None}
-    write_text(out / "EXECUTION-RECEIPT.json", json.dumps(final, indent=1, sort_keys=True), readonly=True)
-    hashes = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.rglob("*"))
-              if p.is_file() and not {"products", "packets", "visual"} & set(p.parts) and p.name != "FILE-HASHES.json"}
-    write_text(out / "FILE-HASHES.json", json.dumps(hashes, indent=1, sort_keys=True), readonly=True)
-    (out / "audit.jsonl").chmod(0o444)
-    return final
+    return _terminal_receipt(out, receipt, ledger_path)
+
+
+def _terminalize_only(out: Path, audit: Audit, receipt: dict, selection: dict, window_inputs: dict, marks, window_status, ledger_path) -> dict:
+    """Recovery after acceptance_committed: finish the committed acceptance file, the non-gating disposition (from cached,
+    certified truth only; zero network), finalize_complete and the terminal receipt. Never scores or queries again."""
+    events = audit.events()
+    committed = [e for e in events if e["kind"] == "acceptance_committed"]
+    if len(committed) != 1:
+        raise TruthSeparationError("exactly one acceptance_committed event is required for terminalization recovery")
+    audit.event("terminalization_recovery", acceptance_result_sha256=committed[0]["acceptance_result_sha256"])
+    _finish_acceptance_rename(out, committed[0]["acceptance_result_sha256"], readonly=True)
+    if not any(e["kind"] == "serendipity_disposition" for e in events):
+        status = {"status": "COMPLETE"}
+        p = out / "serendipity-disposition.json"
+        if p.exists():  # written but never recorded: set aside, regenerate
+            os.replace(p, out / "serendipity-disposition.json.uncommitted")
+        try:
+            has_geometry = [w["window_id"] for w in selection["windows"] if window_inputs[w["window_id"]]["geometry"] is not None]
+            geometry = truth_windows_from_geometry(out, has_geometry, {k: window_inputs[k]["geometry"] for k in has_geometry})
+
+            def no_network(url, params):
+                raise RuntimeError("terminalization recovery never queries truth")
+
+            provider = SkybotTruthProvider(geometry, no_network, out / "truth" / "raw")
+            collector = GovernedTruthCollector(out, audit, provider, geometry, network=False)
+            collector.verify_cache()
+            truth_by_window = {wid: collector.query(wid) for wid in geometry}
+            payloads = {}
+            for w in selection["windows"]:
+                for arm in ARMS:
+                    seal = ArmSeal(**json.loads((out / "sealed" / f"{w['window_id']}.{arm}.seal.json").read_text()))
+                    payloads[(w["window_id"], arm)] = json.loads((out / "sealed" / seal.path).read_text())
+            _post_truth(out, marks, window_status, truth_by_window, payloads, status)
+        except Exception as exc:
+            status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
+        audit.event("serendipity_disposition", **status)
+    if not any(e["kind"] == "finalize_complete" for e in audit.events()):
+        audit.event("finalize_complete", acceptance_result_sha256=committed[0]["acceptance_result_sha256"])
+    audit.verify()
+    return _terminal_receipt(out, receipt, ledger_path)

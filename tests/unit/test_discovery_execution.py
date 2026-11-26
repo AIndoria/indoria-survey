@@ -93,7 +93,7 @@ def test_complete_chain_runs_offline_and_every_stage_leaves_evidence(executed):
 def test_truth_opens_only_after_every_arm_is_sealed_and_is_audited(executed):
     out, receipt, _ = executed
     audit = json.loads((out / "acceptance-result.json").read_text())["truth_audit"]
-    assert audit["truth_calls_before_seals"] == 0 and audit["opened_after_all_seals"] is True and audit["truth_queries"] == 1
+    assert audit["truth_calls_before_seals"] == 0 and audit["opened_after_all_seals"] is True and audit["truth_queries"] == 6  # one per exposure (rev 6)
     events = [json.loads(x) for x in (out / "audit.jsonl").read_text().splitlines()]
     kinds = [e["kind"] for e in events]
     assert kinds.index("truth_gate_opening") > max(i for i, k in enumerate(kinds) if k == "arm_seal_verified")
@@ -169,5 +169,6 @@ def test_a_window_failure_is_typed_sealed_and_counts_against_arm_a(tmp_path):
     out = tmp_path / "out"
     a = json.loads(next((out / "sealed").glob("*.A.sealed.json")).read_text())
     assert a["status"] == "FAILED" and a["failure"]["type"] == "AcquisitionError" and a["failure"]["software_error"] is False
+    assert a["failure"]["class"] == "PRODUCT_ABSENT"  # a 404 for a metadata-listed product is deterministic: FAILED, not unavailable
     result = json.loads((out / "acceptance-result.json").read_text())
     assert result["verdicts"]["A"]["gates"][2]["outcome"] == "FAIL" and result["verdicts"]["A"]["verdict"] == "FAIL"

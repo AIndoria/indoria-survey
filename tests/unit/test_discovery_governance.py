@@ -53,6 +53,7 @@ def make_repo(root: Path) -> Path:
     for p in (REAL / "src" / "indoria" / "discovery").glob("*.py"):
         shutil.copy(p, repo / "src" / "indoria" / "discovery" / p.name)
     shutil.copy(REAL / "tools" / "run_discovery_benchmark.py", repo / "tools" / "run_discovery_benchmark.py")
+    shutil.copy(REAL / "uv.lock", repo / "uv.lock")
     (repo / "src" / "indoria" / "other.py").write_text("X = 1\n")
     (repo / "configs" / "c.toml").write_text("a = 1\n")
     _git(repo, "init", "-q")
@@ -62,8 +63,11 @@ def make_repo(root: Path) -> Path:
 
 
 def package_for(repo: Path) -> dict:
+    from indoria.discovery.operations import OPS
+
     return {"configuration": {"sha256": FROZEN.sha256()}, "code": {"commit": _git(repo, "rev-parse", "HEAD")},
-            "selection": {"exclusion_manifest_sha256": "e"},
+            "selection": {"exclusion_manifest_sha256": "e"}, "operations_policy": {"sha256": OPS.sha256()},
+            "runtime_environment": governance.current_runtime_environment(repo),
             "production_runner": {"entry_point_sha256": _sha(repo / "tools" / "run_discovery_benchmark.py"),
                                   "modules": {p.name: _sha(p) for p in sorted((repo / "src" / "indoria" / "discovery").glob("*.py"))}}}
 
@@ -197,7 +201,8 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
     package["selection"]["exclusion_manifest_sha256"] = manifest["sha256"]
     freeze = write_freeze(tmp_path / "freeze.json", package)
     auth = tmp_path / "auth.json"
-    auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True}))
+    auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True, "execution_attempt_id": "cli-test-attempt-0001",
+                                "attempt_ledger": str(tmp_path / "ledger" / "attempts.jsonl")}))
     (tmp_path / "exclusions.json").write_text(json.dumps(manifest))
     (tmp_path / "body.csv").write_bytes(world["body"])
     script = textwrap.dedent(f"""
@@ -660,22 +665,23 @@ def test_finalize_runs_once_then_is_terminal_and_read_only(world, tmp_path):
 
 
 def test_existing_acceptance_result_or_terminal_receipt_blocks_finalize(world, tmp_path):
-    for name in ("acceptance-result.json", "EXECUTION-RECEIPT.json"):
+    for name, exc in (("acceptance-result.json", HandoffIntegrityError), ("EXECUTION-RECEIPT.json", TerminalStateError)):
         out = clone(world["out"], tmp_path / name)
         review.waive_review(out, reviewer="t", reason="governance test")
         (out / name).write_text(json.dumps({"planted": True}))
         counter = Counting(world["exposures"])
-        with pytest.raises(TerminalStateError):
+        with pytest.raises(exc):  # a planted (uncommitted) acceptance result refuses; a terminal receipt is terminal
             finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
         assert counter.calls == 0 and not (out / "truth").exists() and json.loads((out / name).read_text()) == {"planted": True}
 
 
-def test_audit_showing_truth_already_opened_blocks_finalize(world, tmp_path):
+def test_a_planted_truth_event_without_the_governed_gate_sequence_refuses(world, tmp_path):
+    """Revision 6: truth having begun is resumable, not terminal, but only for a chain that shows the governed gate order."""
     out = clone(world["out"], tmp_path / "run")
     review.waive_review(out, reviewer="t", reason="governance test")
-    Audit(out / "audit.jsonl").event("truth_gate_opening")  # e.g. a crashed earlier finalize
+    Audit(out / "audit.jsonl").event("truth_gate_opening")  # no finalize_start / review_gate before it
     counter = Counting(world["exposures"])
-    with pytest.raises(TerminalStateError):
+    with pytest.raises(HandoffIntegrityError, match="without a preceding"):
         finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
     assert counter.calls == 0
 
@@ -838,6 +844,15 @@ def _candidate_pairs(out):
     return [(arm, c) for arm, ids in adjudication.candidate_ids(out, selection).items() for c in ids]
 
 
+def adjudication_entry(out, arm, cid, label, **over):
+    """A protocol-complete decided label (evidence = the candidate's own sealed packet summary)."""
+    ev = next(str(p.relative_to(out)) for p in (out / "windows").glob(f"*/packets/{arm}/{cid}/packet-summary.json"))
+    entry = {"label": label, "evidence": [ev], "justification": "fixed-position raw blink shows the source in every exposure",
+             "reviewer": "governance-test", "timestamp_utc": "2026-11-25T12:00:00Z", "attests_no_known_object_lookup": True}
+    entry.update(over)
+    return {k: v for k, v in entry.items() if v is not None}
+
+
 def _seal(world, out, labels, **kw):
     return adjudication.seal_adjudication(out, labels, freeze_path=world["freeze"], repo_root=world["repo"], **kw)
 
@@ -874,11 +889,12 @@ def test_explicit_empty_record_is_sealed_read_only_and_audited_before_truth(worl
 def test_sealed_labels_give_the_same_result_as_passing_the_dict_directly(world, tmp_path):
     pairs = _candidate_pairs(world["pre"])
     assert pairs, "the synthetic fixture must produce at least one candidate to adjudicate"
-    labels = {}
+    labels, entries = {}, {}
+    sealed_out = _pre(world, tmp_path, "sealed")
     for arm, cid in pairs:
         labels.setdefault(arm, {})[cid] = "stationary_chain"
-    sealed_out = _pre(world, tmp_path, "sealed")
-    _seal(world, sealed_out, labels)
+        entries.setdefault(arm, {})[cid] = adjudication_entry(sealed_out, arm, cid, "stationary_chain")
+    _seal(world, sealed_out, entries)
     sealed_final, _ = fin(world, sealed_out)
     direct_out = _pre(world, tmp_path, "direct")  # the pre-revision-5 path: evaluate_outputs with an in-memory dict
     selection = json.loads((direct_out / "selection" / "selection-manifest.json").read_text())
@@ -1005,3 +1021,57 @@ def test_serendipity_failure_does_not_strand_terminalization_or_change_p1_p5(wor
     assert counter.calls == queried
     for name in ("EXECUTION-RECEIPT.json", "acceptance-result.json", "serendipity-disposition.json", "FILE-HASHES.json", "audit.jsonl"):
         assert not (out / name).stat().st_mode & 0o222, name
+
+
+# ============================================ 9. revision 6: runtime environment identity ====
+def test_runtime_environment_and_operations_policy_mismatch_refuse(world):
+    package = package_for(world["repo"])
+    assert verify_runtime_identity(package, repo_root=world["repo"])["runtime_environment"]["packages"]["numpy"]
+    for mutate in (lambda p: p["runtime_environment"]["packages"].update(numpy="0.0.1"),
+                   lambda p: p["runtime_environment"]["packages"].update(sep="0.0.1"),
+                   lambda p: p["runtime_environment"]["packages"].pop("astropy"),
+                   lambda p: p["runtime_environment"].update(python_version="3.0.0"),
+                   lambda p: p["runtime_environment"].update(uv_lock_sha256="0" * 64),
+                   lambda p: p.pop("runtime_environment"),
+                   lambda p: p["operations_policy"].update(sha256="0" * 64)):
+        bad = json.loads(json.dumps(package))
+        mutate(bad)
+        with pytest.raises(RuntimeIdentityError):
+            verify_runtime_identity(bad, repo_root=world["repo"])
+
+
+def test_runtime_environment_mismatch_refuses_execute_before_any_metadata_work(world, tmp_path):
+    bad = package_for(world["repo"])
+    bad["runtime_environment"]["packages"]["scipy"] = "0.0.0"
+    freeze = write_freeze(tmp_path / "bad-freeze.json", bad)
+    calls = []
+    with pytest.raises(RuntimeIdentityError, match="package versions"):
+        execution.run_execute(tmp_path / "out", freeze, None, metadata_transport=lambda u, p: calls.append(1) or (200, world["body"]),
+                              exposure_exclusions=NO_EXCLUSIONS, offline_fixture_root=world["products"], rule=RULE, repo_root=world["repo"], enforce_identity=True)
+    assert calls == [] and not (tmp_path / "out").exists()
+
+
+def test_installed_environment_drift_after_execute_refuses_finalize_with_zero_truth(world, tmp_path, monkeypatch):
+    out = clone(world["out"], tmp_path / "run")
+    review.waive_review(out, reviewer="t", reason="governance test")
+    real = governance.current_runtime_environment
+
+    def drift(repo_root=None):
+        env = real(repo_root)
+        env["packages"]["numpy"] = "9.9.9"
+        return env
+
+    monkeypatch.setattr(governance, "current_runtime_environment", drift)
+    counter = Counting(world["exposures"])
+    with pytest.raises(RuntimeIdentityError):
+        finalization.finalize(out, counter, freeze_path=world["freeze"], repo_root=world["repo"])
+    assert_no_truth(out, counter)
+
+
+def test_an_edited_lockfile_refuses_even_with_unchanged_head(world, tmp_path):
+    repo = make_repo(tmp_path)
+    package = package_for(repo)
+    verify_runtime_identity(package, repo_root=repo)
+    (repo / "uv.lock").write_text((repo / "uv.lock").read_text() + "\n# drift\n")
+    with pytest.raises(RuntimeIdentityError):
+        verify_runtime_identity(package, repo_root=repo)

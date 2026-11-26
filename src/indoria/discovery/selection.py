@@ -16,7 +16,13 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
 
-SELECTION_RULE_ID = "indoria-fresh-window-selection-v2"
+SELECTION_RULE_ID = "indoria-fresh-window-selection-v3"
+# Palomar (ZTF, MPC I41) geodetic east longitude. The observing-night key is the local-mean-solar-time calendar date of
+# the evening on which a night starts: key = floor(JD_utc + PALOMAR_EAST_LONGITUDE_DEG / 360), rendered as the UTC
+# calendar date of that JD integer (JD n is 12:00 UTC of that date). The key changes at local mean noon
+# (about 19:47 UTC), which never falls inside a Palomar night; floor(JD) (v2) changed at 12:00 UTC = about 04:13 local
+# mean time, inside winter nights.
+PALOMAR_EAST_LONGITUDE_DEG = -116.8650
 
 
 @dataclass(frozen=True)
@@ -34,14 +40,20 @@ class SelectionRule:
     gap_minutes_max: float = 40.0
     span_minutes_min: float = 20.0
     span_minutes_max: float = 120.0
-    n_windows: int = 12
+    n_windows: int = 24  # revision 6: 24 windows (conservative P1 power protection; see the PlanDoc)
     galactic_bins_deg: tuple = (10.0, 25.0)  # |b| < 10 crowded, 10-25 intermediate, >= 25 uncrowded
-    galactic_targets: tuple = (4, 4, 4)
+    galactic_targets: tuple = (8, 8, 8)
     seeing_split_arcsec: float = 2.4
     maglimit_split: float = 20.3
     cadence_split_min: float = 8.0
     max_windows_per_field: int = 1
     max_windows_per_night: int = 1
+
+
+def palomar_night_key(obsjd: float) -> str:
+    """Deterministic Palomar observing-night key (local evening date, YYYY-MM-DD); see PALOMAR_EAST_LONGITUDE_DEG."""
+    n = math.floor(float(obsjd) + PALOMAR_EAST_LONGITUDE_DEG / 360.0)
+    return Time(float(n), format="jd", scale="utc").iso[:10]
 
 
 def _hash_rank(seed: str, key: str) -> str:
@@ -72,7 +84,7 @@ def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_expo
         date = r.get("obsdate", "")[:10] or Time(float(r["obsjd"]), format="jd", scale="utc").iso[:10]
         if not rule.date_start_utc <= date <= rule.date_end_utc:
             continue
-        night = str(math.floor(float(r["obsjd"])))  # observing night = JD integer (UTC noon, after Palomar's night)
+        night = palomar_night_key(float(r["obsjd"]))  # Palomar local-noon boundary (v3); never splits one night
         groups.setdefault((r["field"], r["ccdid"], r["qid"], night), []).append(r)
     windows = []
     for (field, ccd, qid, night), items in sorted(groups.items()):

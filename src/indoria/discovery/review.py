@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,6 +35,28 @@ def _sha(text: str) -> str:
 
 def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _assert_pre_truth(out: Path) -> None:
+    """Revision 6: the review record is closed once pipeline truth has begun or the run is terminal."""
+    from indoria.discovery.governance import TruthStartedError, assert_pre_truth, verify_audit_file
+
+    try:
+        assert_pre_truth(out, verify_audit_file(Path(out) / "audit.jsonl")[2])
+    except TruthStartedError as exc:
+        raise ReviewError(str(exc)) from exc
+    except Exception as exc:  # TerminalStateError or a broken chain: no review change
+        raise ReviewError(f"review refused: {exc}") from exc
+
+
+def _write_readonly_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    if tmp.exists():
+        tmp.chmod(0o644)
+        tmp.unlink()
+    tmp.write_text(text)
+    tmp.chmod(0o444)
+    os.replace(tmp, path)
 
 
 def is_sealed(out: Path) -> bool:
@@ -80,6 +103,7 @@ def tile_xy_to_frame(out: Path, window_id: str, tile: str, tile_xy: tuple[float,
 def add_mark(out: Path, *, window_id: str, tile: str, products: list[str], frames: list[int], category: str, text: str,
              reviewer: str, tile_xy: tuple[float, float] | None = None, clock=_now) -> dict:
     out = Path(out)
+    _assert_pre_truth(out)
     if is_sealed(out) or is_waived(out):
         raise ReviewError("the review record is sealed or waived and is immutable")
     if category not in CATEGORIES:
@@ -115,6 +139,7 @@ def add_mark(out: Path, *, window_id: str, tile: str, products: list[str], frame
 def seal_review(out: Path, *, reviewer: str, reviewed_windows: list[str], all_windows: list[str], clock=_now) -> dict:
     """'Review complete'. Windows not declared reviewed are recorded NOT_REVIEWED (never a negative observation)."""
     out = Path(out)
+    _assert_pre_truth(out)
     if is_sealed(out):
         raise ReviewError("already sealed")
     if is_waived(out):
@@ -134,8 +159,7 @@ def seal_review(out: Path, *, reviewer: str, reviewed_windows: list[str], all_wi
             "execute_binding": execute_binding(out)}
     path = _dir(out) / "REVIEW-SEAL.json"
     _dir(out).mkdir(parents=True, exist_ok=True)
-    path.write_text(canonical(body))
-    path.chmod(0o444)
+    _write_readonly_atomic(path, canonical(body))
     mp = _dir(out) / "marks.jsonl"
     if mp.exists():
         mp.chmod(0o444)
@@ -144,6 +168,7 @@ def seal_review(out: Path, *, reviewer: str, reviewed_windows: list[str], all_wi
 
 def waive_review(out: Path, *, reviewer: str, reason: str, clock=_now) -> dict:
     out = Path(out)
+    _assert_pre_truth(out)
     if is_sealed(out) or is_waived(out):
         raise ReviewError("the review record is already sealed or waived")
     if read_marks(out):
@@ -151,9 +176,7 @@ def waive_review(out: Path, *, reviewer: str, reason: str, clock=_now) -> dict:
     body = {"reviewer": reviewer, "reason": reason, "waived_utc": clock(), "windows": "ALL_NOT_REVIEWED", "execute_binding": execute_binding(out),
             "visual_stage_record_sha256": hashlib.sha256((out / "visual" / "VISUAL-STAGE-RECORD.json").read_bytes()).hexdigest()}
     _dir(out).mkdir(parents=True, exist_ok=True)
-    p = _dir(out) / "REVIEW-WAIVER.json"
-    p.write_text(canonical(body))
-    p.chmod(0o444)
+    _write_readonly_atomic(_dir(out) / "REVIEW-WAIVER.json", canonical(body))
     return body
 
 

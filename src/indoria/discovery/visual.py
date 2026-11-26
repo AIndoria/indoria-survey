@@ -142,7 +142,10 @@ def load_window_inputs(out: Path, window: dict) -> dict:
     prov_path = wdir / "acquired-products.json"
     if not prov_path.exists():
         return {"status": "WINDOW_NO_PIXELS", "reason": "acquisition failed; no acquired products exist for this window"}
-    prov = json.loads(prov_path.read_text())
+    acq = json.loads(prov_path.read_text())
+    if acq.get("outcome") != "ACQUIRED":  # revision 6 layout: typed window outcome + per-exposure products
+        return {"status": "WINDOW_NO_PIXELS", "reason": f"window acquisition outcome {acq.get('outcome')} ({acq.get('failure_class')}); no usable products"}
+    prov = acq["products"]
     sealed = out / "sealed"
     payloads = {}
     for arm in ARMS:
