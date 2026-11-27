@@ -10,10 +10,12 @@ State machine (a real fresh run):
 
     run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR [--no-blind-review]
         metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth).
-        The authorisation names execution_attempt_id and attempt_ledger. A pre-pixel metadata outage ends PRE_PIXEL_RETRYABLE
-        (re-run the same attempt into a fresh --out); after pixels are opened the attempt is spent and never re-runnable.
-    run_discovery_benchmark.py attempt status --ledger L [--attempt-id ID]
-    run_discovery_benchmark.py attempt abort  --ledger L --attempt-id ID --reason T [--out DIR]   (records a SPENT attempt as aborted)
+        The authorisation names execution_attempt_id and purpose (primary_prospective | engineering_replay); the attempt
+        ledger is the canonical ledger of the freeze (never chosen by the authorisation). A pre-pixel metadata outage ends
+        PRE_PIXEL_RETRYABLE (re-run the same attempt into a fresh --out); once any attempt opens pixels the freeze's prospective
+        sample is consumed: no further primary execute under that freeze; an engineering_replay is labelled non-prospective.
+    run_discovery_benchmark.py attempt status --freeze F [--attempt-id ID]
+    run_discovery_benchmark.py attempt abort  --freeze F --attempt-id ID --reason T [--out DIR]   (records a SPENT attempt as aborted)
     run_discovery_benchmark.py checkpoint --out DIR
         prints the truth-free external checkpoint (execute-receipt SHA-256, audit head, freeze SHA, selection SHA) to commit
     run_discovery_benchmark.py review add  --out DIR --window W --tile r1c1 --products P... --frames N... --category C --reviewer R [--text T] [--xy X Y]
@@ -97,10 +99,10 @@ def main(argv=None) -> int:
     att = sub.add_parser("attempt")
     atsub = att.add_subparsers(dest="action", required=True)
     ast = atsub.add_parser("status")
-    ast.add_argument("--ledger", required=True)
+    ast.add_argument("--freeze", required=True)
     ast.add_argument("--attempt-id", default=None)
     aab = atsub.add_parser("abort")
-    for flag in ("--ledger", "--attempt-id", "--reason"):
+    for flag in ("--freeze", "--attempt-id", "--reason"):
         aab.add_argument(flag, required=True)
     aab.add_argument("--out", default=None)
     chk = sub.add_parser("checkpoint")
@@ -118,10 +120,11 @@ def main(argv=None) -> int:
         execute_receipt = Path(args.out) / "EXECUTE-RECEIPT.json"
         receipt = {**receipt, "execute_receipt_sha256": hashlib.sha256(execute_receipt.read_bytes()).hexdigest() if execute_receipt.exists() else None}
     elif args.command == "attempt":
+        freeze_sha = hashlib.sha256(Path(args.freeze).read_bytes()).hexdigest()
         if args.action == "status":
-            receipt = attempt_status(Path(args.ledger), args.attempt_id)
+            receipt = attempt_status(freeze_sha, args.attempt_id)
         else:
-            receipt = abort_attempt(Path(args.ledger), args.attempt_id, reason=args.reason, out=Path(args.out) if args.out else None)
+            receipt = abort_attempt(freeze_sha, args.attempt_id, reason=args.reason, out=Path(args.out) if args.out else None)
     elif args.command == "checkpoint":
         receipt = external_checkpoint(Path(args.out))
     elif args.command == "review":

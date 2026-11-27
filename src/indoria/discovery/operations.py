@@ -1,4 +1,4 @@
-"""Frozen operational policy (revision 6): network retry/backoff, availability taxonomy, process timeouts.
+"""Frozen operational policy (revision 6, amended in revision 7): network retry/backoff, availability taxonomy, process timeouts.
 
 None of these values is a scientific threshold. They decide how the governed run waits for, retries and classifies
 archive/network conditions, and how long a worker process may live. The detector configuration
@@ -7,6 +7,16 @@ archive/network conditions, and how long a worker process may live. The detector
 Retry schedule: attempt k (1-based) that fails retryably is followed by a sleep of
 ``min(initial_delay_seconds * backoff_factor ** (k - 1), max_delay_seconds)`` seconds, for k < max_attempts.
 There is no jitter. The schedule is a pure function of the policy, so it is reproducible and auditable.
+
+HTTP classification of a benchmark product request (revision 7):
+* 200 -> OK;
+* 404 / 410 -> ABSENT (definitive: the product does not exist);
+* 401 / 403 -> access denial, NOT proof of absence: retried under the same frozen schedule; if it persists the product
+  is ARCHIVE_UNAVAILABLE with reason ``access_denied_persistent`` (on a required science/mask product the window is
+  ``ACQUISITION_UNAVAILABLE``, failure class ``ACCESS_DENIED``, P3 INCONCLUSIVE; on an optional difference product only
+  that Arm-B exposure is unavailable, reason ``access_denied``);
+* 408 / 425 / 429 / 5xx listed below and transport errors -> retried, then ARCHIVE_UNAVAILABLE (``retries_exhausted``);
+* any other status -> INVALID (non-retryable).
 """
 
 from __future__ import annotations
@@ -19,13 +29,15 @@ SCHEMA = "indoria-discovery-operations-policy-v1"
 
 # HTTP statuses that indicate a transient archive/network condition (retried, then ARCHIVE_UNAVAILABLE)
 RETRYABLE_STATUSES = (408, 425, 429, 500, 502, 503, 504)
-# HTTP statuses that mean the product genuinely does not exist for anonymous public access
-ABSENT_STATUSES = (403, 404, 410)
+# HTTP statuses that mean the product genuinely does not exist (revision 7: 403 removed)
+ABSENT_STATUSES = (404, 410)
+# HTTP statuses that deny access: never proof of absence; retried, then infrastructure/access unavailability (revision 7)
+ACCESS_DENIED_STATUSES = (401, 403)
 
 # ----- product-level acquisition outcomes (acquired-products.json "outcome")
 OK = "OK"
-ABSENT = "ABSENT"  # 403/404/410 after a definitive answer: the product genuinely does not exist
-ARCHIVE_UNAVAILABLE = "ARCHIVE_UNAVAILABLE"  # retryable status / transport error after the frozen policy, or budget exhausted
+ABSENT = "ABSENT"  # 404/410: the product genuinely does not exist
+ARCHIVE_UNAVAILABLE = "ARCHIVE_UNAVAILABLE"  # retryable status / transport error / persistent 401-403 after the frozen policy, or budget exhausted
 INVALID = "INVALID"  # non-retryable unexpected status, oversize body, disallowed host: a pipeline/acquisition defect
 NOT_ATTEMPTED = "NOT_ATTEMPTED"  # the window outcome was already decided by an earlier science/mask product
 PRODUCT_OUTCOMES = (OK, ABSENT, ARCHIVE_UNAVAILABLE, INVALID, NOT_ATTEMPTED)
@@ -33,6 +45,7 @@ PRODUCT_OUTCOMES = (OK, ABSENT, ARCHIVE_UNAVAILABLE, INVALID, NOT_ATTEMPTED)
 # ----- window/arm failure classes (sealed payload "failure.class"); only ARCHIVE_UNAVAILABLE is non-scientific
 FAILURE_CLASSES = {
     "ARCHIVE_UNAVAILABLE": "infrastructure: science/mask product unavailable after the frozen retry policy (ACQUISITION_UNAVAILABLE, never FAILED)",
+    "ACCESS_DENIED": "infrastructure/access: persistent HTTP 401/403 on a science/mask product after the frozen retry policy (ACQUISITION_UNAVAILABLE, never FAILED)",
     "PRODUCT_ABSENT": "a metadata-listed science/mask product does not exist (deterministic; recurs on retry; FAILED)",
     "INVALID_PRODUCT": "malformed/oversize product or non-retryable unexpected archive answer (FAILED)",
     "PROCESSING_FAILURE": "deterministic preparation/registration failure on valid products (FAILED)",
@@ -76,6 +89,10 @@ class OperationsPolicy:
     window_worker_timeout_seconds: float = 6600.0
     visual_worker_timeout_seconds: float = 3600.0
     absent_statuses: tuple[int, ...] = ABSENT_STATUSES
+    access_denied_statuses: tuple[int, ...] = ACCESS_DENIED_STATUSES
+    # revision 7: required science/mask products of ALL exposures are acquired first; optional Arm-B difference products
+    # only afterwards, within what remains of the same per-window budget (they can never consume required capacity)
+    acquisition_order: str = "required_science_mask_all_exposures_then_optional_difference"
 
     def canonical_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
@@ -114,7 +131,7 @@ def run_with_policy(request, policy: RetryPolicy, *, sleep, clock=None, deadline
         if status in OPS.absent_statuses:
             attempts.append(rec)
             return {"outcome": ABSENT, "status": status, "body": None, "attempts": attempts}
-        if status is not None and status not in policy.retryable_statuses:
+        if status is not None and status not in policy.retryable_statuses and status not in OPS.access_denied_statuses:
             attempts.append(rec)
             return {"outcome": INVALID, "status": status, "body": None, "attempts": attempts, "reason": f"non_retryable_http_{status}"}
         if k < policy.max_attempts:
@@ -123,5 +140,6 @@ def run_with_policy(request, policy: RetryPolicy, *, sleep, clock=None, deadline
             sleep(policy.delay_after(k))
         else:
             attempts.append(rec)
-    return {"outcome": ARCHIVE_UNAVAILABLE, "status": attempts[-1].get("status") if attempts else None, "body": None, "attempts": attempts,
-            "reason": "retries_exhausted"}
+    last = attempts[-1].get("status") if attempts else None
+    return {"outcome": ARCHIVE_UNAVAILABLE, "status": last, "body": None, "attempts": attempts,
+            "reason": "access_denied_persistent" if last in OPS.access_denied_statuses else "retries_exhausted"}

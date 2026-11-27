@@ -63,6 +63,8 @@ def adjudication_report(window_scores: list[dict], adjudications: dict[str, str]
         "undecided": counts["undecided"],
         "objective_stationary_unresolved": flagged_unresolved,
         "objective_stationary_on_known_object_matched_candidates": sorted(c for c in matched if obj.get(c) is True),
+        "human_stationary_on_known_object_matched_candidates": sorted(c for c in matched if adjudications.get(c) == "stationary_chain"),
+        "stationary_on_known_object_matched_fail_p2": True,  # revision 7: an association never weakens the hard gate
         "objective_not_evaluable_unresolved": sorted(c for c in unmatched if c in obj and obj[c] is None),
     }
 

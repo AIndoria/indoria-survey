@@ -64,8 +64,12 @@ def _flaky(exposures, failing: set[int], status=503):
     return transport
 
 
-def _attempt(tmp_path: Path, aid: str = "rev6-test-attempt-0001") -> dict:
-    return {"execution_attempt_id": aid, "attempt_ledger": str(tmp_path / "ledger" / "attempts.jsonl")}
+def _attempt(tmp_path: Path, aid: str = "rev6-test-attempt-0001", **extra) -> dict:
+    return {"execution_attempt_id": aid, **extra}  # revision 7: the ledger is always the canonical ledger of the freeze
+
+
+def _ledger(tmp_path: Path) -> AttemptLedger:
+    return AttemptLedger.canonical(hashlib.sha256(_freeze(tmp_path).read_bytes()).hexdigest())
 
 
 def _execute(tmp_path, body, products, out_name="out", **kw):
@@ -242,11 +246,11 @@ def test_metadata_outage_is_a_retryable_pre_pixel_attempt_under_the_same_attempt
     assert first["state"] == "PRE_PIXEL_METADATA_UNAVAILABLE" and first["pixels_opened"] is False and first["retryable"] is True
     assert not (tmp_path / "try1" / "windows").exists() and not (tmp_path / "try1" / "sealed").exists()
     assert "pixels_opening" not in _kinds(tmp_path / "try1") and "metadata_unavailable" in _kinds(tmp_path / "try1")
-    ledger = AttemptLedger(Path(attempt["attempt_ledger"]))
+    ledger = _ledger(tmp_path)
     assert ledger.state(attempt["execution_attempt_id"]) == "PRE_PIXEL"
     second = _execute(tmp_path, body, products, "try2", attempt=attempt)
     assert second["state"] == "VISUAL_PRODUCTS_READY" and second["execution_attempt_id"] == attempt["execution_attempt_id"] and second["try_number"] == 2
-    ledger = AttemptLedger(Path(attempt["attempt_ledger"]))
+    ledger = _ledger(tmp_path)
     assert ledger.state(attempt["execution_attempt_id"]) == "EXECUTED"
     kinds = [e["kind"] for e in ledger.events()]
     assert kinds == ["attempt_try_started", "attempt_pre_pixel_ended", "attempt_try_started", "attempt_pixels_opened", "attempt_execute_completed"]
@@ -262,7 +266,7 @@ def test_pixels_opened_is_durably_recorded_before_the_first_product_request(tmp_
 
     def spy(cmd, *a, **k):
         if "indoria.discovery.window_worker" in cmd:
-            seen.append((AttemptLedger(Path(attempt["attempt_ledger"])).state(attempt["execution_attempt_id"]), "pixels_opening" in _kinds(tmp_path / "out"),
+            seen.append((_ledger(tmp_path).state(attempt["execution_attempt_id"]), "pixels_opening" in _kinds(tmp_path / "out"),
                          (tmp_path / "out" / "windows").exists()))
         return real(cmd, *a, **k)
 
@@ -283,35 +287,40 @@ def test_a_post_pixel_execute_crash_is_spent_and_cannot_be_silently_restarted(tm
         m.setattr(execution, "execute_selected_windows", crash)
         with pytest.raises(RuntimeError):
             _execute(tmp_path, body, products, "crashed", attempt=attempt)
-    ledger_path = Path(attempt["attempt_ledger"])
-    assert AttemptLedger(ledger_path).state(attempt["execution_attempt_id"]) == "SPENT"
+    freeze_sha = hashlib.sha256(_freeze(tmp_path).read_bytes()).hexdigest()
+    assert _ledger(tmp_path).state(attempt["execution_attempt_id"]) == "SPENT"
     calls = []
     with pytest.raises(AttemptLedgerError, match="SPENT"):  # same attempt ID, brand-new output directory
         _execute(tmp_path, body, products, "fresh", attempt=attempt, transport=lambda u, p: calls.append(1) or (200, body))
-    with pytest.raises(AttemptLedgerError, match="already consumed"):  # a new attempt ID without acknowledging the consumed sample
+    with pytest.raises(AttemptLedgerError, match="consumed"):  # a new attempt ID: the freeze's prospective sample is consumed
         _execute(tmp_path, body, products, "fresh2", attempt=_attempt(tmp_path, "rev6-test-attempt-0002"), transport=lambda u, p: calls.append(1) or (200, body))
     assert calls == [] and not (tmp_path / "fresh").exists() and not (tmp_path / "fresh2").exists()
-    record = execution.abort_attempt(ledger_path, attempt["execution_attempt_id"], reason="host lost power during workers", out=tmp_path / "crashed")
-    assert record["rerunnable"] is False and (tmp_path / "crashed" / "ATTEMPT-ABORTED.json").exists()
+    record = execution.abort_attempt(freeze_sha, attempt["execution_attempt_id"], reason="host lost power during workers", out=tmp_path / "crashed")
+    assert record["rerunnable"] is False and record["freeze_sample_consumed"] is True and (tmp_path / "crashed" / "ATTEMPT-ABORTED.json").exists()
     with pytest.raises(AttemptLedgerError):
         _execute(tmp_path, body, products, "fresh3", attempt=attempt)
     ack = {**_attempt(tmp_path, "rev6-test-attempt-0003"), "acknowledges_consumed_attempts": [attempt["execution_attempt_id"]]}
-    receipt = _execute(tmp_path, body, products, "acknowledged", attempt=ack)  # an explicit new governance decision
-    assert receipt["state"] == "VISUAL_PRODUCTS_READY"
-    status = execution.attempt_status(ledger_path)
-    assert status["attempts"]["rev6-test-attempt-0001"]["state"] == "SPENT" and status["attempts"]["rev6-test-attempt-0003"]["state"] == "EXECUTED"
+    with pytest.raises(execution.AuthorisationError, match="acknowledge"):  # revision 7: acknowledgement never restores the sample
+        _execute(tmp_path, body, products, "acknowledged", attempt=ack, transport=lambda u, p: calls.append(1) or (200, body))
+    assert calls == [] and not (tmp_path / "acknowledged").exists()
+    status = execution.attempt_status(freeze_sha)
+    assert status["attempts"]["rev6-test-attempt-0001"]["state"] == "SPENT" and status["prospective_sample_consumed"] is True
+    assert "rev6-test-attempt-0003" not in status["attempts"]
 
 
 def test_production_authorisation_must_name_an_attempt_id_and_an_external_ledger(tmp_path):
     freeze = _freeze(tmp_path)
     sha = hashlib.sha256(freeze.read_bytes()).hexdigest()
     auth = tmp_path / "auth.json"
-    for bad in ({}, {"execution_attempt_id": "short"}, {"execution_attempt_id": "phase07-rev6-attempt-01", "attempt_ledger": "relative/ledger.jsonl"}):
+    for bad in ({}, {"execution_attempt_id": "short"}, {"execution_attempt_id": "phase07-rev6-attempt-01", "attempt_ledger": "relative/ledger.jsonl"},
+                {"execution_attempt_id": "phase07-rev6-attempt-01", "acknowledges_consumed_attempts": ["phase07-rev6-attempt-00"]},
+                {"execution_attempt_id": "phase07-rev6-attempt-01", "purpose": "salvage"},
+                {"execution_attempt_id": "phase07-rev6-attempt-01", "purpose": "engineering_replay"}):
         auth.write_text(json.dumps({"freeze_sha256": sha, "execution_authorised": True, **bad}))
         with pytest.raises(execution.AuthorisationError):
             execution.load_freeze(freeze, auth, offline_fixture=False)
     with pytest.raises(AttemptLedgerError, match="outside"):
-        governance.ledger_for_execute(None, {"execution_attempt_id": "phase07-rev6-attempt-01", "attempt_ledger": str(tmp_path / "out" / "l.jsonl")}, tmp_path / "out")
+        governance.ledger_for_execute(None, {"execution_attempt_id": "phase07-rev6-attempt-01"}, governance.LEDGER_ROOT, sha)
 
 
 def test_external_checkpoint_is_truth_free_and_refused_after_truth_begins(pre_truth, tmp_path):

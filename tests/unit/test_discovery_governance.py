@@ -201,8 +201,7 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
     package["selection"]["exclusion_manifest_sha256"] = manifest["sha256"]
     freeze = write_freeze(tmp_path / "freeze.json", package)
     auth = tmp_path / "auth.json"
-    auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True, "execution_attempt_id": "cli-test-attempt-0001",
-                                "attempt_ledger": str(tmp_path / "ledger" / "attempts.jsonl")}))
+    auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True, "execution_attempt_id": "cli-test-attempt-0001"}))
     (tmp_path / "exclusions.json").write_text(json.dumps(manifest))
     (tmp_path / "body.csv").write_bytes(world["body"])
     script = textwrap.dedent(f"""
@@ -212,6 +211,7 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
         import run_discovery_benchmark as tool
         from indoria.discovery import governance
         governance.REPO_ROOT = Path({str(repo)!r})
+        governance.LEDGER_ROOT = Path({str(tmp_path / "ledgers")!r})
         governance.assert_imported_from_repo = lambda repo_root=None: None
         body = open({str(tmp_path / "body.csv")!r}, "rb").read()
         tool.tap_transport = lambda url, params: (200, body)
@@ -228,6 +228,8 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
     assert json.loads((tmp_path / "cli-out" / "EXECUTION-RECEIPT.json").read_text())["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE"
     kinds_seen = kinds(tmp_path / "cli-out")
     assert "truth_query" not in kinds_seen and kinds_seen[0] == "start"
+    ledger = governance.AttemptLedger(tmp_path / "ledgers" / _sha(freeze) / governance.LEDGER_FILE, _sha(freeze))  # the canonical ledger, not a chosen one
+    assert [e["kind"] for e in ledger.audit.events()] == ["ledger_genesis", "attempt_try_started", "attempt_selection_shortfall"]
 
 
 def test_execution_module_ast_has_no_truth_side_imports():

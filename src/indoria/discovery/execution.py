@@ -23,7 +23,8 @@ Execute -> review -> finalize handoff (verified by ``verify_execute_handoff`` at
   truth-query context and P4 resources from the very bytes it hashed) at the handoff and again immediately before truth.
 * the audit event ``execute_stopped_before_truth`` carries the receipt file SHA-256, so the receipt is part of the hash chain.
 
-Revision-6 lifecycle and crash semantics of ``execute`` (the attempt ledger is named by the authorisation record):
+Revision-6/7 lifecycle and crash semantics of ``execute`` (revision 7: ONE canonical attempt ledger per freeze, see
+``governance.canonical_ledger_path``; the authorisation names the attempt ID and purpose, never its own ledger):
 
 * identity, authorisation and ledger checks, fresh output directory          -> nothing recorded if refused;
 * ``attempt_try_started`` (ledger) / ``start`` (audit) -> metadata (frozen TAP retry policy) -> selection seal:
@@ -32,9 +33,14 @@ Revision-6 lifecycle and crash semantics of ``execute`` (the attempt ledger is n
   again (fresh output directory, same frozen code and rules) because no benchmark pixel was requested;
 * selection shortfall -> terminal ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
 * ``pixels_opened``: the ledger event ``attempt_pixels_opened`` is durably appended (fsync), then the audit event
-  ``pixels_opening``, BEFORE the first window worker starts. From then on the attempt is SPENT: a crash before the
-  execute receipt exists aborts it (``abort_attempt`` records ``attempt_aborted_spent``); the attempt ID refuses every
-  later execute and any new attempt under the same freeze must acknowledge it in its authorisation;
+  ``pixels_opening``, BEFORE the first window worker starts; the ledger event records every selected window, exposure
+  and field-night. From then on the attempt is SPENT and the FREEZE's prospective sample is consumed: a crash before the
+  execute receipt exists aborts the attempt (``abort_attempt`` records ``attempt_aborted_spent``); the attempt ID refuses
+  every later execute; no further ``primary_prospective`` execute is possible under that freeze (acknowledgement is
+  refused); an ``engineering_replay`` (naming the consumed attempts) may re-run the same selection, but its receipt,
+  acceptance result and terminal receipt are labelled non-prospective and can never carry a P1-P5 prospective verdict;
+  a new primary execution needs a new freeze whose exclusion manifest removes the consumed observations
+  (``governance.assert_consumed_observations_excluded``, checked here before any metadata call);
 * workers run under the frozen parent timeout; a hung worker is killed and sealed ``WORKER_TIMEOUT``;
 * execute receipt -> ledger ``attempt_execute_completed``.
 """
@@ -49,6 +55,7 @@ from pathlib import Path
 
 from indoria.discovery import metadata
 from indoria.discovery.config import FROZEN
+from indoria.discovery.exclusions import digest as exclusions_digest
 from indoria.discovery.governance import (  # noqa: F401
     TRUTH_EVENT_KINDS,
     AttemptLedger,
@@ -62,6 +69,7 @@ from indoria.discovery.governance import (  # noqa: F401
     RuntimeIdentityError,
     TerminalStateError,
     TruthStartedError,
+    assert_consumed_observations_excluded,
     assert_fresh_output_dir,
     assert_not_terminal,
     assert_pre_truth,
@@ -122,7 +130,8 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     Runtime identity (git HEAD, configuration, runner, every pinned module, operational policy, runtime environment, no
     tracked modification) is verified first; a production run is one-shot per output directory and per attempt ID. All
     refusals happen before any metadata or network work. ``attempt`` (offline only) supplies ``execution_attempt_id`` and
-    ``attempt_ledger`` for tests; production reads both from the authorisation record."""
+    ``purpose`` / ``replays_consumed_attempts`` for tests; production reads them from the authorisation record. The
+    ledger is always the canonical ledger of the freeze."""
     offline = offline_fixture_root is not None
     package, freeze_sha = load_freeze(freeze_path, authorisation_path, offline_fixture=offline, repo_root=repo_root, enforce_identity=enforce_identity)
     identity_enforced = (not offline) if enforce_identity is None else enforce_identity
@@ -133,20 +142,27 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     auth = json.loads(Path(authorisation_path).read_text()) if (authorisation_path is not None and not offline) else None
     rule = rule or SelectionRule()
     out = Path(out)
-    ledger, attempt_id, acknowledged = ledger_for_execute(auth, attempt, out)
+    ledger, attempt_id, purpose, replays = ledger_for_execute(auth, attempt, out, freeze_sha)
     if not offline and ledger is None:
-        raise AuthorisationError("a production execute requires an attempt ledger")
-    prior_state = ledger.check_execute_allowed(attempt_id, freeze_sha, acknowledged) if ledger is not None else None
+        raise AuthorisationError("a production execute requires an execution attempt")
+    if not offline and (exclusions_digest(exposure_exclusions) != exposure_exclusions.get("sha256")
+                        or exposure_exclusions.get("sha256") != package["selection"]["exclusion_manifest_sha256"]):
+        raise AuthorisationError("exclusion manifest does not match the frozen digest")
+    prior_state = ledger.check_execute_allowed(attempt_id, purpose, replays) if ledger is not None else None
+    if purpose == "primary_prospective":
+        assert_consumed_observations_excluded(package, freeze_sha, exposure_exclusions)
     assert_fresh_output_dir(out)
     out.mkdir(parents=True, exist_ok=True)
     try_number = (ledger.tries(attempt_id) + 1) if ledger is not None else 1
     if ledger is not None:
         ledger.append("attempt_try_started", attempt_id, freeze_sha256=freeze_sha, out=str(out.resolve()), try_number=try_number,
-                      prior_state=prior_state, code_commit=package["code"]["commit"], mode="offline_fixture" if offline else "production")
+                      prior_state=prior_state, code_commit=package["code"]["commit"], mode="offline_fixture" if offline else "production",
+                      purpose=purpose, replays_consumed_attempts=replays)
     audit = Audit(out / "audit.jsonl")
     audit.event("start", freeze_sha256=freeze_sha, mode="offline_fixture" if offline else "production", blind_review_requested=blind_review,
                 identity_enforced=identity_enforced, code_commit=package["code"]["commit"], execution_attempt_id=attempt_id, try_number=try_number,
-                operations_policy_sha256=OPS.sha256())
+                operations_policy_sha256=OPS.sha256(), purpose=purpose, prospective=purpose == "primary_prospective",
+                attempt_ledger_id=ledger.ledger_id if ledger is not None else None)
     raw_dir = out / "metadata" / "raw"
 
     def store(digest, body):
@@ -173,14 +189,17 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     if selection["status"] != "SELECTED":
         receipt = {"status": "SELECTION_SHORTFALL_INCONCLUSIVE", "state": "TERMINAL_SHORTFALL", "freeze_sha256": freeze_sha, "selection_sha256": sel_sha,
                    "stratum_counts_selected": selection["stratum_counts_selected"], "stratum_counts_available": selection["stratum_counts_available"],
-                   "pixels_opened": False, "execution_attempt_id": attempt_id}
+                   "pixels_opened": False, "execution_attempt_id": attempt_id, "purpose": purpose}
         write_text(out / "EXECUTION-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
         if ledger is not None:
-            ledger.append("attempt_selection_shortfall", attempt_id, freeze_sha256=freeze_sha, selection_sha256=sel_sha)
+            ledger.append("attempt_selection_shortfall", attempt_id, selection_sha256=sel_sha)
         return receipt
     # ---- pixels_opened: durable ledger record first, then the audit event, then (only then) the first product request
     if ledger is not None:
-        ledger.append("attempt_pixels_opened", attempt_id, freeze_sha256=freeze_sha, selection_sha256=sel_sha, out=str(out.resolve()))
+        ledger.append("attempt_pixels_opened", attempt_id, selection_sha256=sel_sha, out=str(out.resolve()), purpose=purpose,
+                      window_ids=[w["window_id"] for w in selection["windows"]],
+                      exposure_ids=sorted({str(e) for w in selection["windows"] for e in w["exposure_ids"]}),
+                      field_nights=sorted({(str(w["field"]), w["night"]) for w in selection["windows"]}))
     audit.event("pixels_opening", selection_sha256=sel_sha, execution_attempt_id=attempt_id)
     receipt = execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=offline_fixture_root, python=python,
                                        blind_review=blind_review, offline_fault_plan=offline_fault_plan, worker_timeout_seconds=worker_timeout_seconds,
@@ -189,16 +208,20 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                                                        "code_commit": package["code"]["commit"], "metadata_pool_sha256": pool_sha, "selection_sha256": sel_sha,
                                                        "identity_enforced": identity_enforced, "execution_attempt_id": attempt_id, "try_number": try_number,
                                                        "operations_policy_sha256": OPS.sha256(), "runtime_environment": current_runtime_environment(repo_root),
-                                                       "attempt_ledger_head_at_pixels_opened": ledger.head() if ledger is not None else None})
+                                                       "attempt_ledger_head_at_pixels_opened": ledger.head() if ledger is not None else None,
+                                                       "attempt_ledger": str(ledger.path) if ledger is not None else None,
+                                                       "purpose": purpose, "prospective": purpose == "primary_prospective",
+                                                       "replays_consumed_attempts": replays})
     if ledger is not None:
-        ledger.append("attempt_execute_completed", attempt_id, freeze_sha256=freeze_sha, out=str(out.resolve()),
+        ledger.append("attempt_execute_completed", attempt_id, out=str(out.resolve()),
                       execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest())
     return receipt
 
 
-def abort_attempt(ledger_path: Path, attempt_id: str, *, reason: str, out: Path | None = None) -> dict:
-    """Record that a SPENT attempt (pixels opened, no execute receipt) is aborted. It never makes the attempt re-runnable."""
-    ledger = AttemptLedger(Path(ledger_path))
+def abort_attempt(freeze_sha: str, attempt_id: str, *, reason: str, out: Path | None = None) -> dict:
+    """Record that a SPENT attempt (pixels opened, no execute receipt) is aborted, in the canonical ledger of its freeze.
+    It never makes the attempt re-runnable and never restores the freeze's prospective sample."""
+    ledger = AttemptLedger.canonical(freeze_sha)
     state = ledger.state(attempt_id)
     if state != "SPENT":
         raise AttemptLedgerError(f"only a SPENT attempt (pixels opened, no execute receipt) can be aborted; {attempt_id} is {state}")
@@ -206,7 +229,7 @@ def abort_attempt(ledger_path: Path, attempt_id: str, *, reason: str, out: Path 
         raise AttemptLedgerError("an abort reason is required")
     ledger.append("attempt_aborted_spent", attempt_id, reason=reason, out=str(Path(out).resolve()) if out else None)
     record = {"schema": "indoria-attempt-aborted-v1", "state": "ABORTED_SPENT", "execution_attempt_id": attempt_id, "reason": reason,
-              "pixels_opened": True, "rerunnable": False, "ledger_head": ledger.head()}
+              "pixels_opened": True, "rerunnable": False, "freeze_sample_consumed": True, "ledger_head": ledger.head()}
     if out is not None and Path(out).exists() and not (Path(out) / "ATTEMPT-ABORTED.json").exists():
         write_text(Path(out) / "ATTEMPT-ABORTED.json", json.dumps(record, indent=1, sort_keys=True), readonly=True)
         if (Path(out) / "audit.jsonl").exists():
@@ -214,10 +237,13 @@ def abort_attempt(ledger_path: Path, attempt_id: str, *, reason: str, out: Path 
     return record
 
 
-def attempt_status(ledger_path: Path, attempt_id: str | None = None) -> dict:
-    ledger = AttemptLedger(Path(ledger_path))
+def attempt_status(freeze_sha: str, attempt_id: str | None = None) -> dict:
+    ledger = AttemptLedger.canonical(freeze_sha)
     ids = sorted({e["attempt_id"] for e in ledger.events()}) if attempt_id is None else [attempt_id]
-    return {"ledger_head": ledger.head(), "attempts": {a: {"state": ledger.state(a), "tries": ledger.tries(a)} for a in ids}}
+    consumed = ledger.consumed_attempts()
+    return {"ledger": str(ledger.path), "ledger_head": ledger.head(), "prospective_sample_consumed": bool(consumed), "consumed_by": consumed,
+            "consumed_observations": ledger.consumed_observations(),
+            "attempts": {a: {"state": ledger.state(a), "tries": ledger.tries(a), "purpose": ledger.purpose(a)} for a in ids}}
 
 
 def external_checkpoint(out: Path) -> dict:

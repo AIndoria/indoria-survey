@@ -5,10 +5,13 @@ All statistics are exact and frozen:
   the bright-object denominator must be >= 30. With N = 30 at least 21 recoveries are needed.
 * P2 uses the exact one-sided 95% Garwood (Poisson) upper confidence bound on the aggregate count of
   unresolved candidates, divided by the number of executed (scored) windows, <= 2.0 per window; plus a hard gate
-  of zero stationary-chain candidates. Revision 6: an unresolved candidate is a stationary chain if the OBJECTIVE
-  predicate (``stationary.py``, sealed pre-truth in the arm payload) says so OR a human labelled it
-  ``stationary_chain``; a human label can never weaken the objective finding. With 24 executed windows the largest
-  passing aggregate unresolved count is 36 (k = 36: upper 1.981/window; k = 37: 2.028/window).
+  of zero stationary-chain candidates. A candidate is a stationary chain if the OBJECTIVE predicate (``stationary.py``,
+  sealed pre-truth in the arm payload) says so OR a human labelled it ``stationary_chain``; a human label can never
+  weaken the objective finding. Revision 7: the hard gate scans EVERY sealed candidate of every executed/scored window,
+  not only the unresolved ones; a post-truth known-object association can never weaken or erase a pre-truth
+  stationary-chain finding (the association is reported next to the stationary evidence). The unresolved burden, its
+  count and denominator, and the undecided rule (unresolved candidates only) are unchanged. With 24 executed windows the
+  largest passing aggregate unresolved count is 36 (k = 36: upper 1.981/window; k = 37: 2.028/window).
 * P3 (revision 6): an archive/network-unavailable window (``ACQUISITION_UNAVAILABLE``, after the frozen retry policy)
   makes P3 INCONCLUSIVE, never FAIL; every FAILED window (absent/invalid product, processing, software, capacity,
   worker timeout or crash) still makes P3 FAIL.
@@ -73,6 +76,7 @@ class WindowRecord:
     seal_verified: bool = False
     adjudications: dict = field(default_factory=dict)  # candidate_id -> label
     objective_stationary: dict = field(default_factory=dict)  # candidate_id -> True/False/None (sealed pre-truth evidence)
+    candidate_ids: list = field(default_factory=list)  # every sealed candidate of this arm/window (revision 7 hard gate)
 
 
 @dataclass
@@ -106,12 +110,21 @@ def p2(ev: ArmEvidence) -> dict:
     k = len(unresolved_ids)
     upper = garwood_upper(k) / len(executed)
     by_window = {w.window_id: w for w in executed}
-    labels = {c: by_window[wid].adjudications.get(c) for wid, c in unresolved_ids}
-    objective = {c: by_window[wid].objective_stationary.get(c) for wid, c in unresolved_ids}
-    objective_stationary = sorted(c for c, v in objective.items() if v is True)
-    human_stationary = sorted(c for c, v in labels.items() if v == "stationary_chain")
-    stationary = sorted(set(objective_stationary) | set(human_stationary))  # one-way: objective OR human
-    undecided = sorted(c for c, v in labels.items() if v in (None, "undecided") and c not in stationary)
+    unresolved_set = set(unresolved_ids)
+    # revision 7: the stationary-chain hard gate scans every sealed candidate, whatever its truth association
+    all_ids = sorted({(w.window_id, c) for w in executed
+                      for c in (*w.candidate_ids, *w.objective_stationary, *w.score["unresolved_candidate_ids"])})
+    objective_all = {key: by_window[key[0]].objective_stationary.get(key[1]) for key in all_ids}
+    human_all = {key: by_window[key[0]].adjudications.get(key[1]) for key in all_ids}
+    objective_keys = {key for key, v in objective_all.items() if v is True}
+    human_keys = {key for key, v in human_all.items() if v == "stationary_chain"}
+    stationary_keys = objective_keys | human_keys  # one-way: objective OR human, any candidate
+    objective_stationary = sorted(f"{w}:{c}" for w, c in objective_keys)
+    human_stationary = sorted(f"{w}:{c}" for w, c in human_keys)
+    stationary = sorted(f"{w}:{c}" for w, c in stationary_keys)
+    labels = {key: human_all.get(key) for key in unresolved_ids}
+    objective = {key: objective_all.get(key) for key in unresolved_ids}
+    undecided = sorted(key for key, v in labels.items() if v in (None, "undecided") and key not in stationary_keys)
     burden = PASS if upper <= P2_MAX_UPPER_PER_WINDOW else FAIL
     if stationary:
         outcome = FAIL
@@ -124,8 +137,11 @@ def p2(ev: ArmEvidence) -> dict:
     return _gate("P2", outcome, {"unresolved_candidates": k, "executed_windows": len(executed), "rate_point": k / len(executed),
                                  "garwood_upper_count": garwood_upper(k), "garwood_upper_per_window": upper,
                                  "burden_gate": burden, "stationary_chains": len(stationary), "objective_stationary_chains": len(objective_stationary),
-                                 "human_stationary_labels": len(human_stationary),
-                                 "objective_not_evaluable": sorted(c for c, v in objective.items() if v is None), "undecided": len(undecided)})
+                                 "human_stationary_labels": len(human_stationary), "candidates_scanned_for_stationary": len(all_ids),
+                                 "stationary_candidates": stationary,
+                                 "stationary_unresolved": sorted(f"{w}:{c}" for w, c in stationary_keys & unresolved_set),
+                                 "stationary_with_known_object_association": sorted(f"{w}:{c}" for w, c in stationary_keys - unresolved_set),
+                                 "objective_not_evaluable": sorted(c for (w, c), v in objective.items() if v is None), "undecided": len(undecided)})
 
 
 def p3(ev: ArmEvidence) -> dict:
@@ -175,6 +191,17 @@ def p5(ev: ArmEvidence) -> dict:
     return _gate("P5", PASS, {"seals_verified": len(executed), "truth_coverage": "certified complete in every evaluated window",
                               "scope": "governed-pipeline integrity only: no recorded pipeline truth query before the frozen boundary and every governed "
                                        "verdict input sealed before pipeline truth opened; not a proof of the absence of out-of-band lookups"})
+
+
+NOT_PROSPECTIVE = "NOT_PROSPECTIVE_ENGINEERING_REPLAY"
+
+
+def non_prospective(verdict: dict, purpose: str) -> dict:
+    """Revision 7: an engineering replay of a consumed sample is not the governed prospective benchmark. Its arm result
+    carries no ``verdict`` of PASS/FAIL/INCONCLUSIVE and no ``gates``; the gate evaluation is kept only as a labelled
+    engineering diagnostic."""
+    return {"arm": verdict["arm"], "verdict": NOT_PROSPECTIVE, "prospective": False, "purpose": purpose,
+            "engineering_diagnostic": {"not_acceptance": True, "diagnostic_outcome": verdict["verdict"], "diagnostic_gates": verdict["gates"]}}
 
 
 def evaluate_arm(ev: ArmEvidence) -> dict:

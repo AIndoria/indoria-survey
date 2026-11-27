@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 6) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 7) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -33,6 +33,25 @@ def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def consumed_prior_samples(supersedes: dict, manifest: dict) -> tuple[list, list]:
+    """Revision 7: read the canonical attempt ledger of every superseded freeze (and any other ledger under the account's
+    ledger root); every consumed observation must already be in the exclusion manifest, or the freeze cannot be built."""
+    freezes = sorted({v["freeze_sha256"] for v in supersedes.values() if isinstance(v, dict) and v.get("freeze_sha256")})
+    checked, consumed = [], []
+    root = Path(governance.LEDGER_ROOT)
+    others = sorted(p.parent.name for p in root.glob(f"*/{governance.LEDGER_FILE}")) if root.exists() else []
+    for f in sorted(set(freezes) | set(others)):
+        path = governance.canonical_ledger_path(f)
+        exists = path.exists()
+        checked.append({"freeze_sha256": f, "ledger_exists": exists})
+        if exists:
+            obs = governance.AttemptLedger(path, f).consumed_observations()
+            if obs["exposure_ids"] or obs["field_nights"]:
+                consumed.append({"freeze_sha256": f, **obs})
+    governance.assert_consumed_observations_excluded({"consumed_prior_samples": consumed}, "this-freeze-not-yet-hashed", manifest)
+    return consumed, checked
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--regression-summary", required=True)
@@ -55,9 +74,13 @@ def main() -> None:
     if dirty:
         raise SystemExit(f"working tree has uncommitted code changes:\n{dirty}")
     base = git("merge-base", "HEAD", "main")
+    consumed, ledgers_checked = consumed_prior_samples(json.loads(args.supersedes), json.loads(Path(args.exclusions).read_text()))
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v6",
+        "schema": "indoria-discovery-preexecution-freeze-v7",
+        "consumed_prior_samples": consumed,
+        "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
+                                         "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
         "supersedes": json.loads(args.supersedes),
         "code": {"repository": "AIndoria/indoria-survey", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "commit": git("rev-parse", "HEAD"), "baseline_main_commit": base,
@@ -150,19 +173,20 @@ def main() -> None:
         "governance_v6": {
             "network_policy": {"irsa_products": "operations.OPS.irsa_products", "irsa_tap_metadata": "operations.OPS.irsa_tap_metadata",
                                "skybot_truth": "operations.OPS.skybot_truth", "jitter": "none (deterministic schedule)",
-                               "retryable": "HTTP 408/425/429/500/502/503/504 and transport errors", "absent": "HTTP 403/404/410", "invalid": "any other non-200 status, oversize body, disallowed host",
+                               "retryable": "HTTP 408/425/429/500/502/503/504 and transport errors", "absent": "HTTP 404/410 (revision 7: 403 removed)",
+                               "access_denied": "HTTP 401/403 (revision 7): retried under the same schedule; persistent -> ARCHIVE_UNAVAILABLE reason access_denied_persistent (science/mask: ACQUISITION_UNAVAILABLE class ACCESS_DENIED, P3 INCONCLUSIVE; difference: that Arm-B exposure only)",
+                               "invalid": "any other non-200 status, oversize body, disallowed host",
                                "attempt_provenance": "every attempt (status or transport error, sleep that followed) is recorded in acquired-products.json, metadata/log.json and the audit chain (truth_query)"},
-            "availability": {"window_outcomes": {"ACQUIRED": "all science and mask products OK", "ACQUISITION_UNAVAILABLE": "first non-OK science/mask product ARCHIVE_UNAVAILABLE (sealed, both arms; P3 INCONCLUSIVE)",
+            "availability": {"window_outcomes": {"ACQUIRED": "all science and mask products OK", "ACQUISITION_UNAVAILABLE": "first non-OK science/mask product ARCHIVE_UNAVAILABLE incl. persistent 401/403 (sealed, both arms; P3 INCONCLUSIVE)",
                                                  "FAILED/PRODUCT_ABSENT": "first non-OK science/mask product ABSENT", "FAILED/INVALID_PRODUCT": "INVALID product or preparation failure on acquired products"},
-                             "difference_products": "affect only that Arm-B exposure (missing | archive_unavailable | invalid_product); <4 usable -> ARM_B_UNAVAILABLE; never Arm A",
+                             "difference_products": "affect only that Arm-B exposure (missing | archive_unavailable | access_denied | invalid_product); <4 usable -> ARM_B_UNAVAILABLE; never Arm A",
+                             "acquisition_order": OPS.acquisition_order + " (revision 7; see governance_v7.acquisition)",
                              "acquisition_budget_seconds": OPS.window_acquisition_budget_seconds, "p4_wall": "processing wall after acquisition; acquisition wall recorded separately",
                              "worker_timeout_seconds": OPS.window_worker_timeout_seconds, "visual_worker_timeout_seconds": OPS.visual_worker_timeout_seconds},
-            "attempt_identity": {"authorisation_fields": ["freeze_sha256", "execution_authorised", "execution_attempt_id", "attempt_ledger (absolute, outside the run directory)",
-                                                          "acknowledges_consumed_attempts (optional; explicit new governance decision)"],
+            "attempt_identity": {"superseded_by": "governance_v7.attempt_identity (canonical per-freeze ledger; acknowledgement refused)",
                                  "ledger": "governance.AttemptLedger: append-only, hash-chained, fsync per event",
                                  "states": list(governance.ATTEMPT_STATES), "pixels_opened": "true from the durable ledger event attempt_pixels_opened, appended after the selection seal and before the first window worker (no product request precedes it)",
-                                 "rules": ["NEW or PRE_PIXEL may execute (fresh output directory each try)", "SPENT (pixels opened, no receipt; or aborted), EXECUTED, SHORTFALL never execute again",
-                                           "any other attempt under the same freeze that opened pixels must be acknowledged by the new authorisation"]},
+                                 "rules": ["NEW or PRE_PIXEL may execute (fresh output directory each try)", "SPENT (pixels opened, no receipt; or aborted), EXECUTED, SHORTFALL never execute again"]},
             "run_states": ["PRE_TRUTH", "TRUTH_COLLECTION (resumable)", "ACCEPTANCE_COMMITTED (terminalization-only)", "TERMINAL"],
             "truth_collection": {"identity": "truth_provider.query_key(window_id, exposure_id, exact request parameters)", "certification": "truth_provider.certify_response (pure)",
                                  "store": "truth/raw/<sha256>.json read-only + audit truth_query / truth_exposure_certified / truth_exposure_uncertified",
@@ -171,7 +195,7 @@ def main() -> None:
                                  "acceptance_commit": "acceptance-result.json.pending -> audit acceptance_committed{sha256} -> rename read-only"},
             "objective_stationary_chain": {"rule_id": stationary.RULE_ID, "rule": asdict(stationary.RULE), "rule_sha256": stationary.RULE.sha256(),
                                            "inputs": "packet summary rows (fixed-position raw aperture persistence and scale-normalised other/own flux), sealed in the arm payload pre-truth",
-                                           "p2": "objective OR human stationary_chain among unresolved candidates hard-fails P2; a human label can never weaken an objective finding",
+                                           "p2": "objective OR human stationary_chain on ANY sealed candidate of an executed/scored window hard-fails P2 (revision 7), whatever its truth association; a human label can never weaken an objective finding",
                                            "validation_sha256": sha(Path(args.stationary_validation))},
             "adjudication_protocol": {"vocabulary": list(adjudication.ADJUDICATION_LABELS), "removed": list(adjudication.REMOVED_LABELS),
                                       "protocol_sha256": adjudication.PROTOCOL_SHA256, "protocol": adjudication.PROTOCOL, "attestation": adjudication.ATTESTATION,
@@ -182,6 +206,32 @@ def main() -> None:
                           "arm_b_static_veto_report (diff_static_dipole counts per exposure beside science seeing; reference seeing unavailable in the archive product)",
                           "availability_report", "truth_collection"],
             "modules": ["operations.py", "stationary.py"],
+        },
+        "governance_v7": {
+            "attempt_identity": {
+                "authorisation_fields": ["freeze_sha256", "execution_authorised", "execution_attempt_id",
+                                         "purpose (primary_prospective | engineering_replay; default primary_prospective)",
+                                         "replays_consumed_attempts (engineering_replay only: exactly the consumed attempts)",
+                                         "attempt_ledger (optional; if present must resolve to the canonical ledger)"],
+                "refused_fields": ["acknowledges_consumed_attempts (acknowledgement cannot restore prospective blindness)"],
+                "canonical_ledger": {"rule_id": governance.LEDGER_RULE_ID, "location_rule": governance.LEDGER_LOCATION_RULE,
+                                     "ledger_id": "SHA-256('indoria-attempt-ledger-v1\\n' + freeze_sha256)",
+                                     "genesis": "first event ledger_genesis{ledger_rule, ledger_id, freeze_sha256}; every event carries freeze_sha256; a mismatching file refuses",
+                                     "not_chosen_by": ["the authorisation record", "the output directory", "the code checkout", "$HOME / environment variables"]},
+                "pixels_opened_event": "attempt_pixels_opened{selection_sha256, purpose, window_ids, exposure_ids, field_nights} appended (fsync) before the first worker",
+                "consumed_sample": "once ANY attempt of a freeze records attempt_pixels_opened, that freeze's prospective sample is consumed for primary acceptance: no later primary_prospective execute under the same freeze (with or without acknowledgement)",
+                "engineering_replay": "permitted only after the sample is consumed and naming exactly the consumed attempts; same deterministic selection; receipt/acceptance/terminal receipt carry purpose=engineering_replay, prospective=false; every arm verdict is NOT_PROSPECTIVE_ENGINEERING_REPLAY with the gates only under engineering_diagnostic",
+                "finalize": "the run's attempt must be EXECUTED in the canonical ledger, bound to this execute receipt SHA-256 and of the receipt's purpose; a primary run must be the first attempt of the freeze that opened pixels; else refused with zero truth queries",
+                "new_sample": "a new primary prospective execution after a consumed attempt needs a new freeze (new seed) whose exclusion manifest contains every consumed exposure and field-night; execute checks this against consumed_prior_samples and every other canonical ledger under the account's ledger root (governance.assert_consumed_observations_excluded) before any metadata call",
+                "residual": "a ledger deleted by hand, or execution under another account/host, is outside software enforcement; the procedural anchors are the committed authorisation record, the committed external checkpoint and the ledger head recorded in the execute receipt"},
+            "p2_stationary_gate": {"scope": "every sealed candidate of every executed/scored window (WindowRecord.candidate_ids + sealed stationary evidence)",
+                                   "fails_on": "objective_stationary_chain is True OR human label stationary_chain, regardless of any known-object association",
+                                   "unchanged": ["unresolved burden: post-truth unresolved set, Garwood count and executed-window denominator", "undecided rule (unresolved candidates only)", "P1 (no candidate is removed from P1)"],
+                                   "reporting": ["stationary_unresolved", "stationary_with_known_object_association", "candidates_scanned_for_stationary"]},
+            "acquisition": {"order": OPS.acquisition_order, "phase_1": "science+mask of every selected exposure; decides ACQUIRED / ACQUISITION_UNAVAILABLE / FAILED",
+                            "phase_2": "Arm-B difference products only if phase 1 ACQUIRED, within the remaining per-window budget; any failure or budget exhaustion here is per-exposure Arm-B unavailability only",
+                            "record": "acquired-products.json request_order and required_phase_wall_seconds"},
+            "operations_policy_sha256": OPS.sha256(),
         },
         "execution_authorised": False,
     }

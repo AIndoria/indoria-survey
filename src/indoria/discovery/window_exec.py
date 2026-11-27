@@ -81,17 +81,19 @@ def _resources(t_compute0: float, acquisition_wall: float) -> dict:
             "peak_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20}
 
 
-def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZEN, *, acquisition_budget_seconds: float | None = None) -> dict:
+def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZEN, *, acquisition_budget_seconds: float | None = None,
+                   acquisition_clock=None) -> dict:
     wid = window["window_id"]
     wdir = Path(out) / "windows" / wid
     sha = cfg.sha256()
     result_record = {"window_id": wid, "arms": {}}
     sealed = Path(out) / "sealed"
     budget = OPS.window_acquisition_budget_seconds if acquisition_budget_seconds is None else acquisition_budget_seconds
-    acq = acquire_window(window["rows"], wdir / "products", fetch, budget_seconds=budget)
+    acq = acquire_window(window["rows"], wdir / "products", fetch, budget_seconds=budget,
+                         **({"clock": acquisition_clock} if acquisition_clock is not None else {}))
     write_text(wdir / "acquired-products.json", canonical(acq))
     result_record["acquisition"] = {"outcome": acq["outcome"], "failure_class": acq["failure_class"], "decided_by": acq["decided_by"],
-                                    "wall_seconds": acq["wall_seconds"]}
+                                    "wall_seconds": acq["wall_seconds"], "required_phase_wall_seconds": acq["required_phase_wall_seconds"]}
     if acq["outcome"] != "ACQUIRED":
         # ACQUISITION_UNAVAILABLE (archive/network after the frozen policy) is an infrastructure state, never FAILED;
         # PRODUCT_ABSENT / INVALID_PRODUCT remain typed scientific/pipeline failures.

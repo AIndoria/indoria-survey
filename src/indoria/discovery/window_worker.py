@@ -10,7 +10,7 @@ import json
 import sys
 from pathlib import Path
 
-from indoria.discovery.acquisition import fixture_fetcher, http_fetcher, load_fault_plan
+from indoria.discovery.acquisition import VIRTUAL_CLOCK_KEY, VirtualClock, fixture_fetcher, http_fetcher, load_fault_plan
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.window_exec import execute_window
 
@@ -32,11 +32,17 @@ def main(argv=None) -> int:
         import time
 
         time.sleep(args.offline_hang_seconds)
+    clock = None
     if args.offline_fixture_root:
-        fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=load_fault_plan(args.offline_fault_plan))
+        plan = load_fault_plan(args.offline_fault_plan) or {}
+        if plan.pop(VIRTUAL_CLOCK_KEY, False):  # offline test hook: backoff sleeps and injected request time advance a virtual clock
+            clock = VirtualClock()
+            fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=plan, sleep=clock.sleep, clock=clock)
+        else:
+            fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=plan)
     else:
         fetch = http_fetcher()
-    execute_window(window, sha256_text(canonical(selection)), out, fetch)
+    execute_window(window, sha256_text(canonical(selection)), out, fetch, acquisition_clock=clock)
     return 0
 
 

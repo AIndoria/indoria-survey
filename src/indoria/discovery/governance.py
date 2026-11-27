@@ -7,8 +7,10 @@
   package that affects discovery or scoring must equal the freeze's ``runtime_environment`` (revision 6).
 * One-shot guards for governed output directories; ``truth began`` (resumable truth collection) is distinct from
   ``terminal`` (revision 6).
-* ``AttemptLedger``: the append-only, hash-chained execution-attempt history named by the authorisation record. It
-  survives new output directories, so a prospective attempt that opened pixels can never be replaced silently.
+* ``AttemptLedger``: the append-only, hash-chained execution-attempt history of one freeze, at ONE canonical location
+  derived from the freeze SHA-256 (revision 7; not chosen by the authorisation). Once any attempt of a freeze opens
+  pixels, that freeze's prospective sample is consumed for primary acceptance; a new primary execution needs a new
+  freeze whose exclusion manifest removes every consumed observation.
 
 Audit chain convention: event k is ``{"seq": k, "kind": ..., **fields, "chain": c_k}`` with
 ``c_0 = "0" * 64`` and ``c_k = SHA-256(c_{k-1} + canonical_json(event_k without "chain"))``.
@@ -307,41 +309,103 @@ def assert_pre_truth(out: Path, events: list[dict]) -> None:
 
 
 # ------------------------------------------------------------------------------ attempt ledger ----
+# Revision 7: ONE canonical attempt ledger per freeze. Its identity is derived from the freeze SHA-256 and its location
+# from a frozen rule rooted in the executing account's home directory as recorded in the password database (not $HOME,
+# not an argument, not the authorisation record), so neither a new output directory, a new clone of the code repository
+# nor an authorisation naming a different file can present an empty attempt history for the same freeze.
+LEDGER_RULE_ID = "indoria-attempt-ledger-v1"
+LEDGER_RELATIVE = Path(".local") / "state" / "indoria" / "attempt-ledgers"
+LEDGER_FILE = "ATTEMPT-LEDGER.jsonl"
+LEDGER_LOCATION_RULE = f"<account home from the password database>/{LEDGER_RELATIVE.as_posix()}/<freeze_sha256>/{LEDGER_FILE}"
+PURPOSES = ("primary_prospective", "engineering_replay")
+
+
+def _account_home() -> Path:
+    import pwd
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+LEDGER_ROOT = _account_home() / LEDGER_RELATIVE  # fixed per account; tests redirect this module attribute only
+
+
+def ledger_id(freeze_sha: str) -> str:
+    return hashlib.sha256(f"{LEDGER_RULE_ID}\n{freeze_sha}".encode()).hexdigest()
+
+
+def canonical_ledger_path(freeze_sha: str) -> Path:
+    return (Path(LEDGER_ROOT) / freeze_sha / LEDGER_FILE).resolve()
+
+
 def validate_authorisation_attempt(auth: dict) -> None:
-    """A production authorisation must name a unique execution attempt and an absolute ledger path (revision 6)."""
-    aid, ledger = auth.get("execution_attempt_id"), auth.get("attempt_ledger")
+    """A production authorisation names a unique execution attempt and its purpose (revision 7).
+
+    ``attempt_ledger`` is no longer chosen by the authorisation: if present it must resolve to the canonical ledger of
+    the freeze (checked in ``ledger_for_execute``). ``acknowledges_consumed_attempts`` is refused: acknowledging a consumed
+    sample does not restore prospective blindness. An ``engineering_replay`` must list the consumed attempts it replays."""
+    aid = auth.get("execution_attempt_id")
     if not isinstance(aid, str) or not ATTEMPT_ID_PATTERN.match(aid):
         raise AuthorisationError("authorisation record lacks a valid execution_attempt_id")
-    if not isinstance(ledger, str) or not Path(ledger).is_absolute():
-        raise AuthorisationError("authorisation record lacks an absolute attempt_ledger path")
-    ack = auth.get("acknowledges_consumed_attempts", [])
-    if not isinstance(ack, list) or not all(isinstance(x, str) for x in ack) or aid in ack:
-        raise AuthorisationError("acknowledges_consumed_attempts must be a list of other attempt IDs")
+    purpose = auth.get("purpose", "primary_prospective")
+    if purpose not in PURPOSES:
+        raise AuthorisationError(f"authorisation purpose must be one of {PURPOSES}")
+    if auth.get("acknowledges_consumed_attempts"):
+        raise AuthorisationError("acknowledges_consumed_attempts is not accepted (revision 7): a consumed prospective sample cannot be made "
+                                 "fresh by acknowledgement; a new primary prospective execution needs a new freeze whose exclusion "
+                                 "manifest removes every consumed observation")
+    if "attempt_ledger" in auth and (not isinstance(auth["attempt_ledger"], str) or not Path(auth["attempt_ledger"]).is_absolute()):
+        raise AuthorisationError("attempt_ledger, if given, must be the absolute canonical ledger path of this freeze")
+    replays = auth.get("replays_consumed_attempts", [])
+    if not isinstance(replays, list) or not all(isinstance(x, str) for x in replays) or aid in replays:
+        raise AuthorisationError("replays_consumed_attempts must be a list of other attempt IDs")
+    if purpose == "engineering_replay" and not replays:
+        raise AuthorisationError("an engineering_replay authorisation must name the consumed attempts it replays (replays_consumed_attempts)")
+    if purpose == "primary_prospective" and replays:
+        raise AuthorisationError("replays_consumed_attempts is only meaningful for an engineering_replay")
 
 
 ATTEMPT_STATES = ("NEW", "PRE_PIXEL", "SPENT", "EXECUTED", "SHORTFALL")
+PIXELS_OPENED_STATES = ("SPENT", "EXECUTED")
 
 
 class AttemptLedger:
-    """Append-only, hash-chained (same convention as ``Audit``) history of prospective execution attempts.
+    """Append-only, hash-chained (same convention as ``Audit``) history of the execution attempts of ONE freeze.
 
-    Events: ``attempt_try_started``, ``attempt_pre_pixel_ended``, ``attempt_selection_shortfall``, ``attempt_pixels_opened``,
-    ``attempt_execute_completed``, ``attempt_aborted_spent``, ``attempt_finalized``. ``pixels_opened`` becomes true for an
-    attempt at the moment ``attempt_pixels_opened`` is durably appended; execute appends it before the first benchmark
-    product request is issued, so no pixel is ever requested by an attempt the ledger does not mark as spent."""
+    The first event is ``ledger_genesis`` {ledger_rule, ledger_id, freeze_sha256}; every later event carries the same
+    ``freeze_sha256``; opening a ledger whose genesis or events name another freeze or identity refuses.
 
-    def __init__(self, path: Path):
-        self.audit = Audit(Path(path))
+    Events: ``attempt_try_started``, ``attempt_pre_pixel_ended``, ``attempt_selection_shortfall``, ``attempt_pixels_opened``
+    (with the selected window, exposure and field-night identities), ``attempt_execute_completed``, ``attempt_aborted_spent``,
+    ``attempt_finalized``. ``pixels_opened`` becomes true for an attempt at the moment ``attempt_pixels_opened`` is durably
+    appended; execute appends it before the first benchmark product request is issued."""
+
+    def __init__(self, path: Path, freeze_sha: str):
+        self.path, self.freeze_sha, self.ledger_id = Path(path), freeze_sha, ledger_id(freeze_sha)
+        self.audit = Audit(self.path)
+        ev = self.audit.events()
+        if ev:
+            g = ev[0]
+            if g["kind"] != "ledger_genesis" or g.get("ledger_id") != self.ledger_id or g.get("freeze_sha256") != freeze_sha:
+                raise AttemptLedgerError(f"{self.path} is not the canonical attempt ledger of freeze {freeze_sha}")
+            if any(e.get("freeze_sha256") != freeze_sha for e in ev):
+                raise AttemptLedgerError(f"{self.path} holds events of another freeze")
+
+    @classmethod
+    def canonical(cls, freeze_sha: str) -> AttemptLedger:
+        return cls(canonical_ledger_path(freeze_sha), freeze_sha)
 
     def events(self, attempt_id: str | None = None) -> list[dict]:
-        ev = self.audit.events()
+        ev = [e for e in self.audit.events() if e["kind"] != "ledger_genesis"]
         return [e for e in ev if attempt_id is None or e.get("attempt_id") == attempt_id]
 
     def append(self, kind: str, attempt_id: str, **fields) -> int:
+        if self.audit.n == 0:
+            self.audit.event("ledger_genesis", ledger_rule=LEDGER_RULE_ID, ledger_id=self.ledger_id, freeze_sha256=self.freeze_sha)
+        fields["freeze_sha256"] = self.freeze_sha
         return self.audit.event(kind, attempt_id=attempt_id, **fields)
 
     def head(self) -> dict:
-        return {"events": self.audit.n, "chain_head": self.audit.prev}
+        return {"ledger_id": self.ledger_id, "events": self.audit.n, "chain_head": self.audit.prev}
 
     def state(self, attempt_id: str) -> str:
         kinds = [e["kind"] for e in self.events(attempt_id)]
@@ -355,36 +419,101 @@ class AttemptLedger:
             return "SHORTFALL"
         return "PRE_PIXEL"
 
+    def purpose(self, attempt_id: str) -> str | None:
+        return next((e.get("purpose") for e in self.events(attempt_id) if e["kind"] == "attempt_try_started"), None)
+
     def tries(self, attempt_id: str) -> int:
         return sum(1 for e in self.events(attempt_id) if e["kind"] == "attempt_try_started")
 
-    def consumed_attempts(self, freeze_sha: str) -> list[str]:
-        """Attempts under this freeze that opened benchmark pixels (spent, aborted or executed)."""
-        ids = sorted({e["attempt_id"] for e in self.events() if e.get("freeze_sha256") == freeze_sha and e["kind"] == "attempt_try_started"})
-        return [a for a in ids if self.state(a) in ("SPENT", "EXECUTED")]
+    def consumed_attempts(self) -> list[str]:
+        """Attempts of this freeze that opened benchmark pixels (spent, aborted or executed), any purpose."""
+        ids = sorted({e["attempt_id"] for e in self.events() if e["kind"] == "attempt_try_started"})
+        return [a for a in ids if self.state(a) in PIXELS_OPENED_STATES]
 
-    def check_execute_allowed(self, attempt_id: str, freeze_sha: str, acknowledged: list[str]) -> str:
+    def first_pixels_opened(self) -> str | None:
+        return next((e["attempt_id"] for e in self.events() if e["kind"] == "attempt_pixels_opened"), None)
+
+    def consumed_observations(self) -> dict:
+        """Union of the exposure IDs, field-nights and window IDs of every attempt that opened pixels."""
+        ids, fns, wids = set(), set(), set()
+        for e in self.events():
+            if e["kind"] == "attempt_pixels_opened":
+                ids.update(e.get("exposure_ids", []))
+                fns.update(tuple(x) for x in e.get("field_nights", []))
+                wids.update(e.get("window_ids", []))
+        return {"exposure_ids": sorted(ids), "field_nights": sorted([list(x) for x in fns]), "window_ids": sorted(wids)}
+
+    def check_execute_allowed(self, attempt_id: str, purpose: str, replays: list[str]) -> str:
+        """Primary prospective: only while NO attempt of this freeze has opened pixels (the sample is unconsumed).
+        Engineering replay: only once the sample IS consumed, naming exactly the consumed attempts; never prospective."""
         state = self.state(attempt_id)
         if state not in ("NEW", "PRE_PIXEL"):
-            raise AttemptLedgerError(f"execution attempt {attempt_id} is {state}: a prospective attempt that opened pixels or ended "
-                                     "can never be re-executed; a new attempt needs a new authorisation acknowledging the consumed sample")
-        foreign = [e for e in self.events(attempt_id) if e.get("freeze_sha256") not in (None, freeze_sha)]
-        if foreign:
-            raise AttemptLedgerError(f"execution attempt {attempt_id} belongs to a different freeze package")
-        unack = [a for a in self.consumed_attempts(freeze_sha) if a != attempt_id and a not in acknowledged]
-        if unack:
-            raise AttemptLedgerError(f"benchmark pixels under this freeze were already consumed by attempts {unack}; the authorisation must "
-                                     "acknowledge them explicitly (acknowledges_consumed_attempts)")
+            raise AttemptLedgerError(f"execution attempt {attempt_id} is {state}: an attempt that opened pixels or ended can never be re-executed")
+        recorded = self.purpose(attempt_id)
+        if recorded is not None and recorded != purpose:
+            raise AttemptLedgerError(f"execution attempt {attempt_id} was started as {recorded}, not {purpose}")
+        consumed = [a for a in self.consumed_attempts() if a != attempt_id]
+        if purpose == "primary_prospective" and consumed:
+            raise AttemptLedgerError(f"the prospective sample of this freeze was consumed by attempts {consumed} (pixels opened): no further "
+                                     "primary prospective execute is possible under this freeze, with or without acknowledgement. Use a new "
+                                     "freeze whose exclusion manifest removes the consumed observations, or an engineering_replay")
+        if purpose == "engineering_replay":
+            if not consumed:
+                raise AttemptLedgerError("an engineering replay is only permitted once the freeze's prospective sample is consumed; "
+                                         "it would otherwise consume an unseen sample without being able to evaluate it")
+            if sorted(set(replays)) != consumed:
+                raise AttemptLedgerError(f"replays_consumed_attempts {sorted(set(replays))} must name exactly the consumed attempts {consumed}")
         return state
 
 
-def ledger_for_execute(auth: dict | None, attempt: dict | None, out: Path) -> tuple[AttemptLedger | None, str | None, list[str]]:
-    """(ledger, attempt_id, acknowledged) from a production authorisation or an explicit offline ``attempt`` dict."""
+def ledger_for_execute(auth: dict | None, attempt: dict | None, out: Path, freeze_sha: str) -> tuple[AttemptLedger | None, str | None, str, list[str]]:
+    """(canonical ledger, attempt_id, purpose, replays) from a production authorisation or an explicit offline ``attempt``.
+    Any ``attempt_ledger`` named by either must resolve to the canonical ledger of this freeze."""
     src = auth if auth is not None else attempt
     if src is None:
-        return None, None, []
-    ledger_path = Path(src["attempt_ledger"]).resolve()
+        return None, None, "primary_prospective", []
+    if attempt is not None and auth is None:
+        validate_authorisation_attempt(attempt)
+    canonical_path = canonical_ledger_path(freeze_sha)
+    if src.get("attempt_ledger") is not None and Path(src["attempt_ledger"]).resolve() != canonical_path:
+        raise AttemptLedgerError(f"attempt_ledger {src['attempt_ledger']} is not the canonical ledger of this freeze ({canonical_path}); "
+                                 "an authorisation cannot choose its own attempt history")
     out_res = Path(out).resolve()
-    if ledger_path == out_res or out_res in ledger_path.parents:
+    if canonical_path == out_res or out_res in canonical_path.parents:
         raise AttemptLedgerError("the attempt ledger must live outside the run output directory")
-    return AttemptLedger(ledger_path), src["execution_attempt_id"], list(src.get("acknowledges_consumed_attempts", []))
+    return (AttemptLedger(canonical_path, freeze_sha), src["execution_attempt_id"], src.get("purpose", "primary_prospective"),
+            list(src.get("replays_consumed_attempts", [])))
+
+
+def consumed_observations_elsewhere(freeze_sha: str) -> dict:
+    """freeze_sha256 -> consumed observations, for every OTHER freeze with a canonical ledger under ``LEDGER_ROOT``."""
+    found = {}
+    root = Path(LEDGER_ROOT)
+    if not root.exists():
+        return found
+    for path in sorted(root.glob(f"*/{LEDGER_FILE}")):
+        other = path.parent.name
+        if other == freeze_sha:
+            continue
+        obs = AttemptLedger(path, other).consumed_observations()
+        if obs["exposure_ids"] or obs["field_nights"]:
+            found[other] = obs
+    return found
+
+
+def assert_consumed_observations_excluded(package: dict, freeze_sha: str, exclusions: dict) -> dict:
+    """A freeze may define a prospective sample only if every observation consumed by any earlier attempt (recorded in the
+    freeze's ``consumed_prior_samples`` or found in another freeze's canonical ledger) is in its exclusion manifest."""
+    ids, fns = set(exclusions.get("exposure_ids", [])), {tuple(x) for x in exclusions.get("field_nights", [])}
+    sources: dict = {}
+    for s in [*package.get("consumed_prior_samples", []), *({"freeze_sha256": k, **v} for k, v in consumed_observations_elsewhere(freeze_sha).items())]:
+        merged = sources.setdefault(s["freeze_sha256"], {"exposure_ids": set(), "field_nights": set()})
+        merged["exposure_ids"].update(s.get("exposure_ids", []))
+        merged["field_nights"].update(tuple(x) for x in s.get("field_nights", []))
+    for other, s in sources.items():
+        missing_ids = sorted(s["exposure_ids"] - ids)
+        missing_fns = sorted(s["field_nights"] - fns)
+        if missing_ids or missing_fns:
+            raise AttemptLedgerError(f"observations consumed under freeze {other} are not excluded by this freeze "
+                                     f"(exposures {missing_ids[:5]}..., field-nights {missing_fns[:5]}...): it cannot define an unseen sample")
+    return {"checked_freezes": sorted(sources), "ledger_root_rule": LEDGER_LOCATION_RULE}

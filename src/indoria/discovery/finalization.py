@@ -57,6 +57,7 @@ from indoria.discovery.execution import (
     ARMS,
     TRUTH_EVENT_KINDS,
     AttemptLedger,
+    AttemptLedgerError,
     Audit,
     AuthorisationError,
     HandoffIntegrityError,
@@ -255,7 +256,7 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
                      artificial: ArtificialObjectProvider | None = None, extra_audit: dict | None = None, on_truth=None,
                      before_truth=None, terminal_readonly: bool = False, window_inputs: dict | None = None,
                      require_complete_truth: bool = False, terminalize_incomplete: str | None = None, truth_sleep=None,
-                     before_collection=None) -> dict:
+                     before_collection=None, purpose: str = "primary_prospective") -> dict:
     """Seal verification -> truth gate -> store-backed truth collection -> (complete or terminalized) scoring, P1-P5 ->
     committed acceptance-result.json. Returns the result, or ``{"state": "TRUTH_INCOMPLETE_RESUMABLE", ...}`` when
     ``require_complete_truth`` and collection is incomplete without an explicit terminalization reason."""
@@ -330,7 +331,8 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
                                           wall_seconds=res.get("wall_seconds"), peak_rss_gib=res.get("peak_rss_gib"), scratch_gib=res.get("scratch_gib"),
                                           capacity_error=failure.get("class") in acceptance.CAPACITY_CLASSES,
                                           adjudications={k: v for k, v in adjudications.get(arm, {}).items()},
-                                          objective_stationary=acceptance.objective_stationary_ids(payload))
+                                          objective_stationary=acceptance.objective_stationary_ids(payload),
+                                          candidate_ids=[c["candidate_id"] for c in payload.get("candidates", [])])
             truth = truth_by_window.get(wid)
             if status == "EXECUTED":
                 rec.coverage_complete_tiles = bool(payload["coverage"]["complete_exactly_once"])
@@ -343,11 +345,14 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
     for arm in ARMS:
         ev = acceptance.ArmEvidence(arm, arm_windows[arm], len(windows), integrity["opened_after_all_seals"], integrity["truth_calls_before_seals"])
         verdicts[arm] = acceptance.evaluate_arm(ev)
+        if purpose != "primary_prospective":  # revision 7: an engineering replay can never carry a prospective verdict
+            verdicts[arm] = acceptance.non_prospective(verdicts[arm], purpose)
         summaries[arm] = scoring.summarize(arm_scores[arm]) if arm_scores[arm] else {}
     artificial = artificial or ArtificialObjectProvider()
     unresolved = [{"candidate_id": c} for s in arm_scores["A"] + arm_scores["B"] for c in s["unresolved_candidate_ids"]]
     result = {
         "selection_manifest_sha256": sel_sha, "config_sha256": FROZEN.sha256(), "operations_policy_sha256": OPS.sha256(),
+        "purpose": purpose, "prospective": purpose == "primary_prospective",
         "verdicts": verdicts, "scoring_summary": summaries,
         "operational": {a: metrics.operational_summary([p for (wid, arm), p in payloads.items() if arm == a]) for a in ARMS},
         "arm_comparison": metrics.compare_arms(arm_scores["A"], arm_scores["B"]),
@@ -420,7 +425,7 @@ def _post_truth(out: Path, marks, window_status, truth_by_window, payloads, stat
             pass
 
 
-def _terminal_receipt(out: Path, receipt: dict, ledger_path: str | None) -> dict:
+def _terminal_receipt(out: Path, receipt: dict, ledger: AttemptLedger | None) -> dict:
     """Terminal receipt built only from committed artifacts and the audit chain (identical on normal and recovery paths)."""
     events = verify_audit_file(out / "audit.jsonl")[2]
     done = [e for e in events if e["kind"] == "finalize_complete"]
@@ -434,6 +439,8 @@ def _terminal_receipt(out: Path, receipt: dict, ledger_path: str | None) -> dict
     final = {"status": "EXECUTED", "state": "FINALIZED", "mode": receipt["mode"], "freeze_sha256": receipt["freeze_sha256"], "code_commit": receipt["code_commit"],
              "metadata_pool_sha256": receipt["metadata_pool_sha256"], "selection_sha256": receipt["selection_sha256"],
              "execution_attempt_id": receipt.get("execution_attempt_id"),
+             "purpose": result.get("purpose", "primary_prospective"), "prospective": result.get("prospective", True),
+             "attempt_ledger_id": ledger.ledger_id if ledger is not None else None,
              "execute_receipt_sha256": hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), "audit_events": done[0]["seq"], "audit_chain_head": done[0]["chain"],
              "verdicts": {a: result["verdicts"][a]["verdict"] for a in ARMS}, "truth_audit": result["truth_audit"], "truth_collection": result["truth_collection"],
              "review_gate": gate.get("state"), "acceptance_result_sha256": committed[0]["acceptance_result_sha256"],
@@ -446,8 +453,8 @@ def _terminal_receipt(out: Path, receipt: dict, ledger_path: str | None) -> dict
               if p.is_file() and not {"products", "packets", "visual"} & set(p.parts) and p.name != "FILE-HASHES.json"}
     write_text(out / "FILE-HASHES.json", json.dumps(hashes, indent=1, sort_keys=True), readonly=True)
     (out / "audit.jsonl").chmod(0o444)
-    if ledger_path:
-        AttemptLedger(Path(ledger_path)).append("attempt_finalized", receipt.get("execution_attempt_id"),
+    if ledger is not None:
+        ledger.append("attempt_finalized", receipt.get("execution_attempt_id"),
                                                 execution_receipt_sha256=hashlib.sha256((out / "EXECUTION-RECEIPT.json").read_bytes()).hexdigest())
     return final
 
@@ -469,7 +476,7 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
     state = run_state(out, audit.events())
     if terminalize_incomplete_truth is not None and not str(terminalize_incomplete_truth).strip():
         raise ReviewGateError("an explicit, non-empty terminalization reason is required")
-    ledger_path = None
+    ledger = None
     try:
         text = Path(freeze_path).read_text()
         freeze_sha = hashlib.sha256(text.encode()).hexdigest()
@@ -486,7 +493,9 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
             auth = json.loads(Path(authorisation_path).read_text())
             if auth.get("execution_attempt_id") != receipt.get("execution_attempt_id"):
                 raise AuthorisationError("the authorisation record names a different execution attempt than this run")
-            ledger_path = auth.get("attempt_ledger")
+            if auth.get("purpose", "primary_prospective") != receipt.get("purpose", "primary_prospective"):
+                raise AuthorisationError("the authorisation record names a different purpose than this run")
+        ledger = _verify_attempt_ledger(out, receipt, freeze_sha)
         audit.event("finalize_start", execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest(), identity_enforced=enforce,
                     run_state=state)
         gate = _verify_review_state(out, receipt, audit.events())
@@ -500,7 +509,7 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
     marks = review_mod.read_marks(out) if gate["state"] == "SEALED" else []
     window_status = gate.get("window_status") or {w["window_id"]: "NOT_REVIEWED" for w in selection["windows"]}
     if state == "ACCEPTANCE_COMMITTED":
-        return _terminalize_only(out, audit, receipt, selection, window_inputs, marks, window_status, ledger_path)
+        return _terminalize_only(out, audit, receipt, selection, window_inputs, marks, window_status, ledger)
     gate_seq = audit.event("review_gate", **{k: v for k, v in gate.items() if k != "window_status"}) if state == "PRE_TRUTH" else \
         _governing_review_gate(audit.events())["seq"]
     serendipity_status = {"status": "COMPLETE"}
@@ -522,7 +531,8 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
         result = evaluate_outputs(out, selection, skybot_transport, adjudications=labels, artificial=artificial,
                                   extra_audit={"review_gate": gate["state"], "review_gate_seq": gate_seq, "adjudication_record_sha256": adjudication_sha},
                                   on_truth=post_truth, before_truth=before_truth, terminal_readonly=True, window_inputs=window_inputs,
-                                  require_complete_truth=True, terminalize_incomplete=terminalize_incomplete_truth, truth_sleep=truth_sleep)
+                                  require_complete_truth=True, terminalize_incomplete=terminalize_incomplete_truth, truth_sleep=truth_sleep,
+                                  purpose=receipt.get("purpose", "primary_prospective"))
     except _REFUSALS as exc:
         Audit(out / "audit.jsonl").event("finalize_refused", reason=f"{type(exc).__name__}: {exc}")
         raise
@@ -532,10 +542,34 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
     audit.event("serendipity_disposition", **serendipity_status)
     audit.event("finalize_complete", acceptance_result_sha256=hashlib.sha256((out / "acceptance-result.json").read_bytes()).hexdigest())
     audit.verify()  # completed chain verified again before the terminal receipt exists
-    return _terminal_receipt(out, receipt, ledger_path)
+    return _terminal_receipt(out, receipt, ledger)
 
 
-def _terminalize_only(out: Path, audit: Audit, receipt: dict, selection: dict, window_inputs: dict, marks, window_status, ledger_path) -> dict:
+def _verify_attempt_ledger(out: Path, receipt: dict, freeze_sha: str) -> AttemptLedger | None:
+    """Revision 7: the run's attempt must be recorded in the CANONICAL ledger of its freeze, executed, bound to this exact
+    execute receipt and of the receipt's purpose; a primary prospective run must be the first attempt of the freeze that
+    opened pixels. Otherwise the run cannot produce prospective acceptance (refused before any truth query)."""
+    aid = receipt.get("execution_attempt_id")
+    if aid is None:
+        if receipt.get("mode") == "production":
+            raise AttemptLedgerError("a production run without an execution attempt cannot be finalized")
+        return None  # offline fixture run without an attempt (development / unit tests): no ledger
+    ledger = AttemptLedger.canonical(freeze_sha)
+    if receipt.get("attempt_ledger") is None or Path(receipt["attempt_ledger"]).resolve() != ledger.path:
+        raise AttemptLedgerError("the execute receipt does not name the canonical attempt ledger of this freeze")
+    purpose = receipt.get("purpose", "primary_prospective")
+    if ledger.state(aid) != "EXECUTED" or ledger.purpose(aid) != purpose:
+        raise AttemptLedgerError(f"attempt {aid} is {ledger.state(aid)}/{ledger.purpose(aid)} in the canonical ledger, not EXECUTED/{purpose}")
+    done = [e for e in ledger.events(aid) if e["kind"] == "attempt_execute_completed"]
+    if len(done) != 1 or done[0].get("execute_receipt_sha256") != hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest():
+        raise AttemptLedgerError("the canonical ledger does not bind this execute receipt")
+    if purpose == "primary_prospective" and ledger.first_pixels_opened() != aid:
+        raise AttemptLedgerError(f"the prospective sample of this freeze was first consumed by attempt {ledger.first_pixels_opened()}: "
+                                 "this run cannot produce prospective acceptance")
+    return ledger
+
+
+def _terminalize_only(out: Path, audit: Audit, receipt: dict, selection: dict, window_inputs: dict, marks, window_status, ledger) -> dict:
     """Recovery after acceptance_committed: finish the committed acceptance file, the non-gating disposition (from cached,
     certified truth only; zero network), finalize_complete and the terminal receipt. Never scores or queries again."""
     events = audit.events()
@@ -572,4 +606,4 @@ def _terminalize_only(out: Path, audit: Audit, receipt: dict, selection: dict, w
     if not any(e["kind"] == "finalize_complete" for e in audit.events()):
         audit.event("finalize_complete", acceptance_result_sha256=committed[0]["acceptance_result_sha256"])
     audit.verify()
-    return _terminal_receipt(out, receipt, ledger_path)
+    return _terminal_receipt(out, receipt, ledger)
