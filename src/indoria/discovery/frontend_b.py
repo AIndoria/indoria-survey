@@ -47,7 +47,7 @@ class DiffProduct:
     exposure_id: str
     path: Path | None
     available: bool
-    reason: str  # "ok", "missing", "status_0", "shape_mismatch", ...
+    reason: str  # "ok", "missing", "status_not_1", "shape_mismatch", "wcs_incompatible", "invalid_product", ...
 
 
 def wcs_compatible(header, science_wcs, shape: tuple[int, int], arm: ArmBConfig = ArmBConfig()) -> tuple[bool, float | None]:
@@ -70,16 +70,54 @@ def wcs_compatible(header, science_wcs, shape: tuple[int, int], arm: ArmBConfig 
     return bool(np.isfinite(sep) and sep <= arm.wcs_tolerance_arcsec), sep
 
 
+def _error(exc: BaseException) -> dict:
+    return {"error_type": type(exc).__name__, "error": str(exc)[:200]}
+
+
+def _diagnostic_card(header, key: str):
+    """A diagnostic header value that is not part of the product contract: unreadable or exotic values never reject."""
+    try:
+        value = header.get(key)
+    except Exception:
+        return None
+    return value if value is None or isinstance(value, (bool, int, float, str)) else repr(value)
+
+
+def _status_value(raw) -> int:
+    """Integer value of a present STATUS card; raises for a logical, non-integral, non-finite or non-numeric one."""
+    if isinstance(raw, bool):
+        raise ValueError("STATUS is a logical value")
+    value = int(raw)  # TypeError (undefined card), ValueError (text, NaN), OverflowError (infinity)
+    if not isinstance(raw, str) and value != raw:
+        raise ValueError(f"STATUS is not an integer: {raw!r}")
+    return value
+
+
 def load_difference(path: Path, expected_shape: tuple[int, int], science_wcs=None,
                     arm: ArmBConfig = ArmBConfig()) -> tuple[np.ndarray | None, str, dict]:
-    with fits.open(path, memmap=False) as hdus:
-        hdu = next(h for h in hdus if h.data is not None and np.ndim(h.data) == 2)
-        header = hdu.header.copy()
-        data = np.asarray(hdu.data, dtype=np.float64)
-    meta = {"status": header.get("STATUS"), "magzp": header.get("MAGZP"), "seeing": header.get("SEEING")}
+    """(pixels, "ok", meta) or (None, reason, meta). A product that cannot be read or understood is ``invalid_product``;
+    nothing about its content raises (``MemoryError`` is a host condition, not a product property, and propagates)."""
+    # Untrusted archive bytes parsed by third-party code: malformed input surfaces as OSError, ValueError, TypeError,
+    # StopIteration (no 2-D image HDU), KeyError, AttributeError, IndexError, RuntimeError, EOFError, zlib.error,
+    # astropy VerifyError, compression-codec errors, ... so the whole read is classified rather than an exception list.
+    try:
+        with fits.open(path, memmap=False) as hdus:
+            hdu = next(h for h in hdus if h.data is not None and np.ndim(h.data) == 2)
+            header = hdu.header.copy()
+            data = np.asarray(hdu.data, dtype=np.float64)
+    except MemoryError:
+        raise
+    except Exception as exc:
+        return None, "invalid_product", _error(exc)
+    meta = {k.lower(): _diagnostic_card(header, k) for k in ("STATUS", "MAGZP", "SEEING")}
     if data.shape != expected_shape:
         return None, "shape_mismatch", meta
-    if meta["status"] is None or int(meta["status"]) != arm.required_status:
+    try:
+        raw = header.get("STATUS")
+        status = None if raw is None else _status_value(raw)
+    except Exception as exc:  # an unparsable card or an unusable value
+        return None, "invalid_product", {**meta, **_error(exc)}
+    if status is None or status != arm.required_status:
         return None, "status_not_1", meta
     if science_wcs is not None:
         ok, sep = wcs_compatible(header, science_wcs, expected_shape, arm)

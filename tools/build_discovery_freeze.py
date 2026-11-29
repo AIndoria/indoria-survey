@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 7) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 8) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -77,7 +77,7 @@ def main() -> None:
     consumed, ledgers_checked = consumed_prior_samples(json.loads(args.supersedes), json.loads(Path(args.exclusions).read_text()))
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v7",
+        "schema": "indoria-discovery-preexecution-freeze-v8",
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -232,6 +232,19 @@ def main() -> None:
                             "phase_2": "Arm-B difference products only if phase 1 ACQUIRED, within the remaining per-window budget; any failure or budget exhaustion here is per-exposure Arm-B unavailability only",
                             "record": "acquired-products.json request_order and required_phase_wall_seconds"},
             "operations_policy_sha256": OPS.sha256(),
+        },
+        "governance_v8": {
+            "arm_isolation": {"arm_a_packets": "build_candidate_packet(..., diff_paths=None): no Arm-B archive product is read while building Arm-A packets",
+                              "arm_b_packets": "receive the difference paths; the packet difference blink is Arm-B evidence only",
+                              "invariant": "no difference product, whether missing, corrupt, malformed, inaccessible or valid, alters Arm-A packet summary rows, row hashes, stationary evidence or the P2 objective-stationary evaluation"},
+            "invalid_difference_product": {"result": "frontend_b.load_difference returns (None, 'invalid_product', {error_type, error, ...}); the exposure is unavailable to Arm B, never a software failure",
+                                           "covers": ["any exception while opening/reading/converting the FITS product (OSError, ValueError, TypeError, StopIteration for no 2-D image HDU, other parser and codec errors)",
+                                                      "present STATUS that is unparsable, logical, non-integral, non-finite or non-numeric"],
+                                           "not_covered": "MemoryError propagates (host condition)",
+                                           "distinct_outcomes_unchanged": ["acquisition reason (missing | archive_unavailable | access_denied | invalid_product)", "status_not_1 (including absent STATUS)", "shape_mismatch", "wcs_incompatible"],
+                                           "min_usable_products": FROZEN.arm_b.min_usable_products},
+            "unchanged": "Arm-B numerics, packet photometry, stationary thresholds, extraction, linking, scoring, acceptance, selection, acquisition order",
+            "residual": "a native-code crash while decompressing a corrupt tile-compressed product cannot be caught in Python; both arms run in one per-window worker process, so such a crash fails the window for both arms (P4 resources are likewise per window)",
         },
         "execution_authorised": False,
     }

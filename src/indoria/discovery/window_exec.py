@@ -145,7 +145,8 @@ def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZE
         for track in res.link.tracklets:
             row = records.candidate_row(track, lookup)
             try:
-                summary = build_candidate_packet(prepared, res, row, wdir / "packets" / arm, diff_paths=diff_paths)
+                # Arm-B archive products are Arm-B evidence only: an Arm-A packet (and so its P2 stationary evidence) never reads them
+                summary = build_candidate_packet(prepared, res, row, wdir / "packets" / arm, diff_paths=diff_paths if arm == "B" else None)
                 packets[row["candidate_id"]] = sha256_text(canonical(summary["rows"]))
                 evidence[row["candidate_id"]] = stationary.evaluate(summary["rows"])
             except Exception as exc:  # packets are evidence only; the failure is recorded
