@@ -85,13 +85,13 @@ def test_contact_layout_two_by_three_and_sheet_holds_every_frame(executed):
     tile = m["tiles"][4]
     for p in ("science-registered", "science-native", "arm-a-residual", "arm-b-difference"):
         info = tile["products"][p]
-        assert info["status"] == "OK" and info["frames"] == 6
+        assert info["status"] == "OK" and info["frames"] == 5
         gif = Image.open(out / "visual" / wid / info["gif"])
         sheet = Image.open(out / "visual" / wid / info["contact_sheet"])
-        assert gif.n_frames == 6
+        assert gif.n_frames == 5
         fw, fh = gif.size
         assert sheet.size == (3 * fw + 4 * 4, 2 * fh + 3 * 4)  # every frame laid out, same size as the animation frames
-        for k in range(6):  # each contact-sheet cell equals the corresponding animation frame (same stretch/tile/orientation)
+        for k in range(5):  # each contact-sheet cell equals the corresponding animation frame (same stretch/tile/orientation)
             gif.seek(k)
             r, c = divmod(k, 3)
             cell = sheet.crop((4 + c * (fw + 4), 4 + r * (fh + 4), 4 + c * (fw + 4) + fw, 4 + r * (fh + 4) + fh))
@@ -106,8 +106,8 @@ def test_all_nine_tiles_cover_the_quadrant_and_chronology_is_deterministic(execu
     assert m["grid"]["coverage"]["complete_exactly_once"] and not m["generation_failures"]
     order = [i["exposure_id"] for i in m["chronological_exposures"]]
     assert order == [e.exposure_id for e in sorted(exposures, key=lambda e: (e.midpoint_tai_mjd, e.exposure_id))]
-    assert [i["frame"] for i in m["chronological_exposures"]] == list(range(1, 7))
-    assert len(m["chronological_exposures"]) == 6 and all(len(i["filefracday"]) == 14 and i["filefracday"].isdigit() for i in m["chronological_exposures"])
+    assert [i["frame"] for i in m["chronological_exposures"]] == list(range(1, 6))
+    assert len(m["chronological_exposures"]) == 5 and all(len(i["filefracday"]) == 14 and i["filefracday"].isdigit() for i in m["chronological_exposures"])
 
 
 def test_registered_and_native_detector_products_are_distinct(executed):
@@ -118,7 +118,7 @@ def test_registered_and_native_detector_products_are_distinct(executed):
     assert t["science-registered"]["gif_sha256"] != t["science-native"]["gif_sha256"]
     assert t["science-registered"]["stretch"] != t["science-native"]["stretch"] or t["science-registered"]["gif_sha256"] != t["science-native"]["gif_sha256"]
     reg_img, nat_img = (Image.open(out / "visual" / wid / t[p]["gif"]) for p in ("science-registered", "science-native"))
-    reg_img.seek(5), nat_img.seek(5)  # the last exposure carries the largest dither: registration must change the pixels
+    reg_img.seek(4), nat_img.seek(4)  # the last exposure carries the largest dither: registration must change the pixels
     assert not np.array_equal(np.asarray(reg_img.convert("L")), np.asarray(nat_img.convert("L")))
     assert "no interpolation" in m["native_method"]
 

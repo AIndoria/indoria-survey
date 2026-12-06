@@ -54,7 +54,7 @@ class EligibleObject:
 def object_eligibility(obj: KnownObject, truth: WindowTruth, usable_exposures: set[str] | None = None) -> EligibleObject:
     """Eligibility projected onto the exposures that actually exist for the arm being scored.
 
-    ``usable_exposures`` is the sealed arm's usable exposure IDs (all six for Arm A; 4-6 for Arm B).
+    ``usable_exposures`` is the sealed arm's usable exposure IDs (all of the window's exposures for Arm A -- five in revision 9; 4 or 5 for Arm B).
     Footprint, >=4 appearances, >=20 min span and the 0.3-30 arcsec/min rate are all evaluated on
     that subset only; the full-window truth record is left intact.
     """

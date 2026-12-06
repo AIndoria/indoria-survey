@@ -12,12 +12,30 @@ import json
 from pathlib import Path
 
 import pytest
-from discovery_synthetic import make_window, seal_empty_adjudication, write_fits_products
+from discovery_synthetic import make_window, seal_empty_adjudication, votable, write_fits_products
 from test_discovery_execution import MOVER, NO_EXCLUSIONS, RULE, _fixture, _freeze, _skybot
-from test_discovery_rev6 import Counting, _candidates, _clone, _entry, _payloads, _rec, _window, pre_truth  # noqa: F401
+from test_discovery_rev6 import (  # noqa: F401
+    Counting,
+    _candidates,
+    _clone,
+    _entry,
+    _payloads,
+    _rec,
+    _window,
+    pre_truth,
+)
 
-from indoria.discovery import acceptance, acquisition, adjudication, execution, finalization, governance, metadata, operations, review
-from indoria.discovery import window_exec
+from indoria.discovery import (
+    acceptance,
+    acquisition,
+    adjudication,
+    execution,
+    finalization,
+    governance,
+    operations,
+    review,
+    window_exec,
+)
 from indoria.discovery.governance import AttemptLedger, AttemptLedgerError
 
 OPS = operations.OPS
@@ -52,8 +70,7 @@ def _two_window_fixture(tmp_path):
     products = tmp_path / "products"
     second = [{**r, "pid": str(200000 + i)} for i, r in enumerate(write_fits_products(products, later, field=200))]  # distinct pids
     rows = write_fits_products(products, exposures, field=100) + second
-    header = ",".join(metadata.COLUMNS)
-    body = (header + "\n" + "\n".join(",".join(r[c] for c in metadata.COLUMNS) for r in rows)).encode()
+    body = votable(rows)
     return exposures, later, products, body
 
 
@@ -181,7 +198,7 @@ def test_a_new_freeze_that_excludes_the_consumed_observations_defines_a_genuinel
     freeze1 = _freeze_with(tmp_path, "freeze-v1.json", tag="v1")
     _crash_after_pixels(monkeypatch, tmp_path, body, products, "v1-attempt", freeze=freeze1, attempt={"execution_attempt_id": "rev7-attempt-v1-01"})
     consumed = AttemptLedger.canonical(_sha(freeze1)).consumed_observations()
-    assert len(consumed["window_ids"]) == 1 and len(consumed["exposure_ids"]) == 6
+    assert len(consumed["window_ids"]) == 1 and len(consumed["exposure_ids"]) == 5
     freeze2 = _freeze_with(tmp_path, "freeze-v2.json", tag="v2", supersedes={"v1": {"freeze_sha256": _sha(freeze1)}},
                            consumed_prior_samples=[{"freeze_sha256": _sha(freeze1), **consumed}])
     calls = []
@@ -276,7 +293,7 @@ def test_slow_retrying_early_difference_products_cannot_consume_required_acquisi
     assert acq["outcome"] == "ACQUIRED" and acq["failure_class"] is None
     assert all(v[k]["outcome"] == "OK" for v in acq["products"].values() for k in ("science", "mask"))
     kinds = [k for _, k in acq["request_order"]]
-    assert kinds[:12] == ["science", "mask"] * 6 and set(kinds[12:]) == {"difference"}
+    assert kinds[:10] == ["science", "mask"] * 5 and set(kinds[10:]) == {"difference"}
     assert acq["required_phase_wall_seconds"] == 0.0
     reasons = acquisition.difference_availability(acq)[1]
     assert len(reasons) >= 2 and set(reasons.values()) == {"archive_unavailable"}
@@ -308,7 +325,7 @@ def test_end_to_end_slow_difference_products_leave_arm_a_executing_normally(tmp_
     assert set(p["B"]["unavailable"]["products"].values()) == {"archive_unavailable"}
     wid = next(iter(json.loads((tmp_path / "out" / "selection" / "selection-manifest.json").read_text())["windows"]))["window_id"]
     acq = json.loads((tmp_path / "out" / "windows" / wid / "acquired-products.json").read_text())
-    assert acq["outcome"] == "ACQUIRED" and [k for _, k in acq["request_order"]][:12] == ["science", "mask"] * 6
+    assert acq["outcome"] == "ACQUIRED" and [k for _, k in acq["request_order"]][:10] == ["science", "mask"] * 5
 
 
 def test_http_403_is_access_unavailability_never_absence():
@@ -351,7 +368,7 @@ def test_a_403_difference_product_affects_only_that_arm_b_exposure(tmp_path):
     diff = sorted(p.name for p in products.glob("*scimrefdiffimg*"))
     window_exec.execute_window(_window(body), "sel", tmp_path / "out", acquisition.fixture_fetcher(products, faults={diff[2]: [403] * 6}))
     p = _payloads(tmp_path / "out")
-    assert p["A"]["status"] == "EXECUTED" and p["B"]["status"] == "EXECUTED" and len(p["B"]["usable_exposure_ids"]) == 5
+    assert p["A"]["status"] == "EXECUTED" and p["B"]["status"] == "EXECUTED" and len(p["B"]["usable_exposure_ids"]) == 4
     acq = json.loads((tmp_path / "out" / "windows" / "w-synthetic" / "acquired-products.json").read_text())
     assert acq["outcome"] == "ACQUIRED"
     assert acquisition.difference_availability(acq)[1] == {next(e for e, v in acq["products"].items() if v["difference"]["url"].endswith(diff[2])): "access_denied"}

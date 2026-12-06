@@ -16,7 +16,9 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.time import Time
 
-SELECTION_RULE_ID = "indoria-fresh-window-selection-v3"
+from indoria.discovery.roster import METHOD_ID, Item, SelectorFailure, select_roster
+
+SELECTION_RULE_ID = "indoria-fresh-window-selection-v4"
 # Palomar (ZTF, MPC I41) geodetic east longitude. The observing-night key is the local-mean-solar-time calendar date of
 # the evening on which a night starts: key = floor(JD_utc + PALOMAR_EAST_LONGITUDE_DEG / 360), rendered as the UTC
 # calendar date of that JD integer (JD n is 12:00 UTC of that date). The key changes at local mean noon
@@ -28,21 +30,22 @@ PALOMAR_EAST_LONGITUDE_DEG = -116.8650
 @dataclass(frozen=True)
 class SelectionRule:
     filtercode: str = "zr"
-    date_start_utc: str = "2022-01-01"
-    date_end_utc: str = "2023-12-31"
+    # revision 9: the prospective metadata domain. 2022-2023 availability was observed by revision 8 and is development-only.
+    date_start_utc: str = "2024-01-01"
+    date_end_utc: str = "2025-12-31"
     require_infobits_zero: bool = True
     seeing_arcsec_min: float = 1.5
     seeing_arcsec_max: float = 4.0
     maglimit_min: float = 19.5
     max_abs_ecliptic_latitude_deg: float = 15.0  # needs enough main-belt movers to be informative
-    window_exposures: int = 6
+    window_exposures: int = 5  # revision 9
     gap_minutes_min: float = 2.0
     gap_minutes_max: float = 40.0
     span_minutes_min: float = 20.0
     span_minutes_max: float = 120.0
-    n_windows: int = 24  # revision 6: 24 windows (conservative P1 power protection; see the PlanDoc)
+    n_windows: int = 24  # revision 6 count, retained by revision 9 (not re-validated by a five-exposure power calculation)
     galactic_bins_deg: tuple = (10.0, 25.0)  # |b| < 10 crowded, 10-25 intermediate, >= 25 uncrowded
-    galactic_targets: tuple = (8, 8, 8)
+    galactic_targets: tuple = (4, 4, 16)  # revision 9
     seeing_split_arcsec: float = 2.4
     maglimit_split: float = 20.3
     cadence_split_min: float = 8.0
@@ -122,49 +125,52 @@ def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_expo
     return windows
 
 
+def secondary_cell(window: dict) -> tuple[int, int, int]:
+    s = window["strata"]
+    return (s["seeing"], s["depth"], s["cadence"])
+
+
 def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionRule(), *,
                    excluded_exposure_ids: set[str] = frozenset(), excluded_fields_nights: set = frozenset()) -> dict:
+    """Revision 9: exact deterministic selection (``roster.select_roster``).
+
+    Hard constraints: the exact Galactic-stratum targets, ``max_windows_per_field`` and ``max_windows_per_night``, over
+    the eligible candidate windows. Among all rosters satisfying them: maximise the number of distinct (Galactic stratum,
+    seeing, depth, cadence) cells, then take the roster whose ascending list of seeded priority ranks
+    ``(SHA-256(seed|window_key), window_key)`` is lexicographically smallest. ``roster.SelectorFailure`` (the optimiser
+    could not certify an answer) propagates: it is never reported as a shortfall."""
     candidates = build_candidate_windows(rows, rule, set(excluded_exposure_ids), set(excluded_fields_nights))
-    ranked = sorted(candidates, key=lambda w: _hash_rank(seed, w["window_key"]))
+    ranked = sorted(candidates, key=lambda w: (_hash_rank(seed, w["window_key"]), w["window_key"]))
+    if len({w["window_key"] for w in ranked}) != len(ranked):
+        raise SelectorFailure("candidate window keys are not unique: the priority order is undefined")
     if len(rule.galactic_targets) != len(rule.galactic_bins_deg) + 1 or sum(rule.galactic_targets) != rule.n_windows:
         raise ValueError("galactic targets must cover the bins and sum to n_windows")
-    chosen: list[dict] = []
-    used_fields: dict[str, int] = {}
-    used_nights: dict[str, int] = {}
-    seen_cells: set[tuple] = set()
-    for gal, target in enumerate(rule.galactic_targets):
-        pool = [w for w in ranked if w["strata"]["galactic"] == gal]
-        picked = 0
-        while picked < target:
-            def ok(w):
-                return (used_fields.get(w["field"], 0) < rule.max_windows_per_field
-                        and used_nights.get(w["night"], 0) < rule.max_windows_per_night and w not in chosen)
-            avail = [w for w in pool if ok(w)]
-            if not avail:
-                break
-            def cell(w):
-                s = w["strata"]
-                return (s["seeing"], s["depth"], s["cadence"])
-            new = [w for w in avail if (gal, *cell(w)) not in seen_cells]
-            pick = (new or avail)[0]  # lowest hash rank; prefers an unrepresented seeing/depth/cadence cell
-            chosen.append(pick)
-            seen_cells.add((gal, *cell(pick)))
-            used_fields[pick["field"]] = used_fields.get(pick["field"], 0) + 1
-            used_nights[pick["night"]] = used_nights.get(pick["night"], 0) + 1
-            picked += 1
-    shortfall = rule.n_windows - len(chosen)
+    items = [Item(w["field"], w["night"], w["strata"]["galactic"], secondary_cell(w)) for w in ranked]
+    solved = select_roster(items, tuple(rule.galactic_targets), field_cap=rule.max_windows_per_field, night_cap=rule.max_windows_per_night)
+    strata = range(len(rule.galactic_targets))
+    chosen = sorted((ranked[i] for i in solved["chosen"]), key=lambda w: w["strata"]["galactic"])  # stable: priority order within a stratum
+    shortfall = 0 if solved["feasible"] else rule.n_windows - solved["max_selectable"]
     # No silent backfill from another stratum: a shortfall stops the benchmark before any pixel is opened.
-    status = "SELECTED" if shortfall == 0 else "SELECTION_SHORTFALL_INCONCLUSIVE"
+    status = "SELECTED" if solved["feasible"] else "SELECTION_SHORTFALL_INCONCLUSIVE"
+    selector = {"method_id": METHOD_ID, "hard_constraints": ["exact galactic targets", "max_windows_per_field", "max_windows_per_night"],
+                "objective": ["maximise distinct (galactic, seeing, depth, cadence) cells",
+                              "lexicographically smallest ascending priority-rank list"],
+                "priority": "(SHA-256(seed|window_key), window_key), window_key = field:ccdid:qid:first_expid"}
+    if solved["feasible"]:
+        selector["diversity_cells_covered"] = solved["cells_covered"]
+    else:  # unique optima only: no particular partial roster is meaningful
+        selector["infeasibility_certificate"] = {"max_windows_under_quota_caps": solved["max_selectable"],
+                                                 "max_windows_per_stratum_alone": {str(g): v for g, v in enumerate(solved["max_per_stratum_alone"])}}
     return {
         "status": status,
         "rule_id": SELECTION_RULE_ID, "rule": {k: (list(v) if isinstance(v, tuple) else v) for k, v in rule.__dict__.items()},
-        "seed": seed, "candidate_windows": len(candidates), "shortfall": shortfall,
-        "stratum_counts_selected": {str(g): sum(1 for w in chosen if w["strata"]["galactic"] == g) for g in range(len(rule.galactic_targets))},
-        "stratum_counts_available": {str(g): sum(1 for w in candidates if w["strata"]["galactic"] == g) for g in range(len(rule.galactic_targets))},
-        "windows": [] if shortfall else [{**w, "window_id": hashlib.sha256(("|".join(w["exposure_ids"]) + f"|{w['field']}|{w['ccdid']}|{w['qid']}").encode()).hexdigest()}
+        "seed": seed, "candidate_windows": len(candidates), "shortfall": shortfall, "selector": selector,
+        "stratum_counts_selected": {str(g): sum(1 for w in chosen if w["strata"]["galactic"] == g) for g in strata},
+        "stratum_counts_available": {str(g): sum(1 for w in candidates if w["strata"]["galactic"] == g) for g in strata},
+        "windows": [{**w, "window_id": hashlib.sha256(("|".join(w["exposure_ids"]) + f"|{w['field']}|{w['ccdid']}|{w['qid']}").encode()).hexdigest()}
                     for w in chosen],
         "uses_pixels": False, "uses_catalogs_or_truth": False,
     }
 
 
-__all__ = ["SelectionRule", "select_windows", "build_candidate_windows", "math"]
+__all__ = ["SelectionRule", "SelectorFailure", "select_windows", "build_candidate_windows", "secondary_cell", "math"]

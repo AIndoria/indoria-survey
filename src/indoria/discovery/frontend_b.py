@@ -30,7 +30,7 @@ from indoria.discovery.config import FROZEN, FrozenBenchmarkConfig
 from indoria.discovery.config import ArmBConfig
 from indoria.discovery.differencing import background_subtract, dipole_filter
 from indoria.discovery.registration import measure_registration
-from indoria.discovery.extraction import ExtractionAccounting, extract_difference_detections, renumber
+from indoria.discovery.extraction import ExtractionAccounting, enforce_detection_ceiling, extract_difference_detections, renumber
 from indoria.discovery.tiling import coverage_report, plan_tiles
 
 DIFF_SUFFIX = "scimrefdiffimg.fits.fz"
@@ -187,6 +187,7 @@ def run_arm_b(prepared, diff_paths: dict[str, Path], cfg: FrozenBenchmarkConfig 
     detections = []
     for e in usable:
         owned = renumber(per_exposure[e.exposure_id], e.exposure_id, sha)
+        enforce_detection_ceiling(len(owned), e.exposure_id, cfg.tiling.max_detections_per_exposure)
         tot = accounting[e.exposure_id]
         tot.detections = len(owned)
         tot.eligible = sum(d.eligible for d in owned)

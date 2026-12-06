@@ -24,7 +24,7 @@ class RegistrationConfig:
     outside_footprint: str = "nan_and_flagged_bad"
     mask_interpolation_order: int = 0
     spline_crop_margin_px: int = 16  # implementation detail of tiling; response decays as 0.27**k
-    # photometric scaling (V4 values; exposure ratio to the six-frame median on bright pixels)
+    # photometric scaling (V4 values; exposure ratio to the all-frame window median on bright pixels)
     scale_bright_min_adu: float = 500.0
     scale_bright_max_adu: float = 20000.0
     scale_ratio_min: float = 0.2
@@ -33,7 +33,7 @@ class RegistrationConfig:
     scale_lattice_stride_px: int = 4  # deterministic subsample of the reference grid (impl.)
     # reference coverage / masking (V4)
     min_reference_frames: int = 3  # leave-one-out reference needs >=3 finite frames per pixel
-    bright_core_exclusion_adu: float = 15000.0  # six-frame median above this is marked bad
+    bright_core_exclusion_adu: float = 15000.0  # all-frame window median above this is marked bad
     reference_statistic: str = "nanmedian_of_other_frames"
     # measured registration scatter (V4: max(0.2 arcsec, measured), Phase-02 measurement rule)
     scatter_floor_arcsec: float = 0.2

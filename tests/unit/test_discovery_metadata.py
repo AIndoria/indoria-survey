@@ -2,11 +2,10 @@ import hashlib
 import json
 
 import pytest
+from discovery_synthetic import votable
 
 from indoria.discovery import exclusions, metadata, operations
 from indoria.discovery.selection import SelectionRule
-
-HEADER = ",".join(metadata.COLUMNS)
 
 
 def csv_row(pid, expid=None, field=100, ccd=7, qid=1, seeing=2.1, maglimit=20.4, obsjd=2459800.5, ra=150.0, dec=10.0,
@@ -21,18 +20,19 @@ def test_adql_pins_endpoint_columns_and_constraints():
                   "seeing BETWEEN 1.5 AND 4.0", "maglimit>=19.5", "dec BETWEEN -39.0 AND 39.0", "ORDER BY obsjd, pid"):
         assert token in q, token
     assert metadata.TAP_URL == "https://irsa.ipac.caltech.edu/TAP/sync"
-    assert dict(metadata.query_params(q))["FORMAT"] == "csv"
+    params = dict(metadata.query_params(q))
+    assert params["FORMAT"] == "votable" and params["MAXREC"] == str(metadata.MAXREC) == "200000" and params["QUERY"] == q
 
 
 def test_chunks_cover_the_frozen_date_range_exactly_once():
-    chunks = metadata.jd_chunks(SelectionRule())
-    assert chunks[0][0] == pytest.approx(2459580.5) and chunks[-1][1] == pytest.approx(2460311.5)
+    chunks = metadata.jd_chunks(SelectionRule())  # revision 9: 2024-01-01 .. 2025-12-31 (formatting only; nothing is queried)
+    assert chunks[0][0] == pytest.approx(2460310.5) and chunks[-1][1] == pytest.approx(2461041.5)
     assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:], strict=False))
 
 
 def test_malformed_rows_are_rejected_with_reasons_and_duplicates_resolved_deterministically():
-    body = "\n".join([HEADER, csv_row(1), csv_row(2, seeing="x"), csv_row(3, ra=400.0), csv_row(4, ffd="123"),
-                       csv_row(9, obsjd=2459800.6), csv_row(8, obsjd=2459800.6), csv_row(1), csv_row(5, infobits="")]).encode()
+    body = votable([csv_row(1), csv_row(2, seeing="x"), csv_row(3, ra=400.0), csv_row(4, ffd="123"),
+                    csv_row(9, obsjd=2459800.6), csv_row(8, obsjd=2459800.6), csv_row(1), csv_row(5, infobits="")])
     r = metadata.parse_metadata(body)
     assert {x["pid"] for x in r.rows} == {"1", "8"}  # 9/8 share (field,ccd,qid,obsjd): smallest pid kept; repeated pid 1 dropped
     assert len(r.rejected) == 4 and {d["kept"] for d in r.duplicates} == {"8", "1"}
@@ -45,7 +45,7 @@ def test_fetch_retains_every_raw_response_and_hashes_the_canonical_pool():
 
     def transport(url, params):
         calls.append(dict(params)["QUERY"])
-        return 200, (HEADER + "\n" + csv_row(len(calls), obsjd=2459800.5 + len(calls))).encode()
+        return 200, votable([csv_row(len(calls), obsjd=2459800.5 + len(calls))])
 
     result, log = metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: stored.__setitem__(d, b))
     assert len(calls) == len(log) == len(metadata.jd_chunks(SelectionRule())) and len(stored) == len(log)
@@ -80,7 +80,7 @@ def test_metadata_retries_transient_failures_deterministically_and_records_every
             if plan[0][i] == "transport":
                 raise OSError("connection reset")
             return plan[0][i], b""
-        return 200, (HEADER + "\n" + csv_row(i, obsjd=2459800.5 + i)).encode()
+        return 200, votable([csv_row(i, obsjd=2459800.5 + i)])
 
     result, log = metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=sleeps.append)
     first = log[0]["attempts"]
@@ -91,12 +91,79 @@ def test_metadata_retries_transient_failures_deterministically_and_records_every
 def test_a_200_tap_error_document_is_a_retryable_failed_attempt_and_non_retryable_status_stops():
     sleeps = []
     with pytest.raises(metadata.MetadataUnavailable):
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, b"<VOTABLE>ERROR</VOTABLE>"), lambda d, b: None, sleep=sleeps.append)
+        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, votable([], statuses=("ERROR",), message="FATAL: no connection slots")), lambda d, b: None, sleep=sleeps.append)
     assert len(sleeps) == operations.OPS.irsa_tap_metadata.max_attempts - 1
     calls = []
     with pytest.raises(metadata.MetadataUnavailable):
         metadata.fetch_metadata(SelectionRule(), lambda u, p: calls.append(1) or (400, b""), lambda d, b: None, sleep=lambda s: None)
     assert len(calls) == 1
+
+
+GOOD = votable([csv_row(1), csv_row(2, obsjd=2459800.6)])
+UNCERTIFIABLE = {
+    "empty_response": b"",
+    "malformed_xml": GOOD[: len(GOOD) // 2],  # truncated transfer
+    "not_a_votable": b"<html><body>gateway</body></html>",
+    "query_status_error": votable([], statuses=("ERROR",)),
+    "query_status_overflow": votable([csv_row(1)], statuses=("OVERFLOW",)),
+    "query_status_missing_or_ambiguous": votable([csv_row(1)], statuses=()),
+    "unexpected_columns": votable([], columns=metadata.COLUMNS[:-1]),
+    "malformed_table_row": votable(["1,2,3"]),
+    "unsupported_serialization": GOOD.split(b"<DATA>")[0] + b"<DATA><BINARY><STREAM/></BINARY></DATA></TABLE></RESOURCE></VOTABLE>",
+    "unexpected_result_structure": GOOD.replace(b'type="results"', b'type="meta"'),
+    "forbidden_xml_declaration": GOOD.replace(b"<VOTABLE", b"<!DOCTYPE VOTABLE><VOTABLE", 1),
+}
+
+
+def test_only_a_positively_certified_complete_votable_yields_rows():
+    assert [r["pid"] for r in metadata.certify_votable(GOOD)] == ["1", "2"]
+    assert metadata.certify_votable(votable([])) == []  # a certified empty chunk is legitimate
+    for reason, body in UNCERTIFIABLE.items():
+        with pytest.raises(metadata.UncertifiedResponse) as err:
+            metadata.certify_votable(body)
+        assert err.value.reason == reason, (reason, str(err.value))
+        assert err.value.retryable is (reason != "query_status_overflow")
+
+
+@pytest.mark.parametrize("statuses", [("OK", "OK"), ("OK", "OVERFLOW"), ("ERROR", "OK"), ("ok",), ("PENDING",)])
+def test_repeated_conflicting_or_unknown_completion_states_are_never_certified(statuses):
+    with pytest.raises(metadata.UncertifiedResponse):
+        metadata.certify_votable(votable([csv_row(1)], statuses=statuses))
+
+
+def test_a_trailing_overflow_after_the_table_is_rejected():
+    body = GOOD.replace(b"</TABLE>", b'</TABLE><INFO name="QUERY_STATUS" value="OVERFLOW"/>')
+    with pytest.raises(metadata.UncertifiedResponse, match="query_status_overflow"):
+        metadata.certify_votable(body)
+
+
+def test_reaching_the_row_limit_is_not_complete_even_when_marked_ok():
+    with pytest.raises(metadata.UncertifiedResponse, match="row_limit_reached"):
+        metadata.certify_votable(GOOD, maxrec=2)
+
+
+def test_every_non_empty_body_is_persisted_before_parsing_and_overflow_is_not_retried():
+    stored, sleeps = {}, []
+    over = votable([csv_row(1)], statuses=("OVERFLOW",))
+    with pytest.raises(metadata.MetadataUnavailable) as err:
+        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, over), stored.__setitem__, sleep=sleeps.append)
+    assert list(stored.values()) == [over] and sleeps == [] and len(err.value.log) == 1 and err.value.log[0]["certified"] is False
+    stored.clear()
+    with pytest.raises(metadata.MetadataUnavailable):
+        metadata.fetch_metadata(SelectionRule(), lambda u, p: (400, b"bad query"), stored.__setitem__, sleep=sleeps.append)
+    assert list(stored.values()) == [b"bad query"]
+
+
+def test_one_uncertified_chunk_means_no_pool_at_all():
+    calls = []
+
+    def transport(u, p):
+        calls.append(1)
+        return 200, (GOOD if len(calls) == 1 else GOOD[:-40])
+
+    with pytest.raises(metadata.MetadataUnavailable) as err:
+        metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=lambda s: None)
+    assert [c["certified"] for c in err.value.log] == [True, False]
 
 
 def test_exposure_exclusion_manifest_digest_is_stable(tmp_path):

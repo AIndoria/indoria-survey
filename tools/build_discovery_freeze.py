@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 8) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 9) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -14,7 +14,16 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path
 
-from indoria.discovery import adjudication, governance, linker, metadata, stationary
+from indoria.discovery import (
+    adjudication,
+    governance,
+    linker,
+    metadata,
+    roster,
+    stationary,
+    truth_provider,
+    windows,
+)
 from indoria.discovery.config import FROZEN
 from indoria.discovery.operations import FAILURE_CLASSES, OPS, PRODUCT_OUTCOMES
 from indoria.discovery.selection import PALOMAR_EAST_LONGITUDE_DEG, SELECTION_RULE_ID, SelectionRule
@@ -77,7 +86,7 @@ def main() -> None:
     consumed, ledgers_checked = consumed_prior_samples(json.loads(args.supersedes), json.loads(Path(args.exclusions).read_text()))
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v8",
+        "schema": "indoria-discovery-preexecution-freeze-v9",
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -99,19 +108,24 @@ def main() -> None:
                                    "ccds": list(metadata.CENTRAL_CCDS), "qid": 1, "chunk_days": metadata.CHUNK_DAYS,
                                    "dec_prefilter": list(metadata.DEC_BAND),
                                    "adql_template": metadata.build_adql(SelectionRule(), 0.0, 1.0),
+                                   "response_format": metadata.RESPONSE_FORMAT, "maxrec_per_chunk": metadata.MAXREC,
+                                   "completeness_certification": metadata.CERTIFICATION_ID,
                                    "canonicalisation": "numeric columns fixed-decimal, rows sorted by (obsjd, field, ccdid, qid, pid), "
                                                        "malformed rows rejected with reasons, duplicates resolved to the smallest pid"},
                       "exclusion_manifest_sha256": json.loads(Path(args.exclusions).read_text())["sha256"],
                       "observing_night_key": {"rule": "floor(JD_utc + east_longitude/360) rendered as the UTC date of that JD integer (Palomar local mean noon boundary)",
                                               "palomar_east_longitude_deg": PALOMAR_EAST_LONGITUDE_DEG, "replaces": "floor(JD) (12:00 UTC boundary inside winter nights)"},
                       "power_rationale_sha256": sha(Path(args.power)),
-                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill; one window per field and per Palomar night retained"},
+                      "selector_method_id": roster.METHOD_ID,
+                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened, only when the exact selector certifies infeasibility over a certified-complete pool; no cross-stratum backfill; one window per field and per Palomar night retained"},
         "production_runner": {"entry_point": "tools/run_discovery_benchmark.py", "entry_point_sha256": sha(ROOT / "tools/run_discovery_benchmark.py"),
                               "modules": {p.name: sha(p) for p in sorted((ROOT / "src/indoria/discovery").glob("*.py"))},
                               "authorisation": "requires an authorisation record naming this exact package SHA-256 and the frozen code commit",
                               "per_window_process": True, "offline_fixture_mode_tested": True},
         "truth": {"provider": "indoria.discovery.truth_provider.SkybotTruthProvider",
                   "classes": ["numbered_asteroid", "provisional_asteroid", "comet"],
+                  "footprint_cone_rule": windows.CONE_RULE_ID, "query_margin_deg": truth_provider.FOOTPRINT_MARGIN_DEG,
+                  "max_footprint_radius_deg": windows.MAX_FOOTPRINT_RADIUS_DEG,
                   "artificial_objects": "ArtificialObjectProvider: final-candidate-disposition only; ships as NOT_CHECKED; never a gate input",
                   "coverage_rule": "WindowTruth.coverage_complete defaults False; only a fully certified provider run sets it; incomplete truth => INCONCLUSIVE",
                   "validation_against_horizons_inventory_sha256": sha(Path(args.provider_validation))},
@@ -161,7 +175,7 @@ def main() -> None:
                                                 "per-arm payload_sha256 and seal_file_sha256", "seal_sha256 = SHA-256(json.dumps(seal without seal_sha256, indent=1, sort_keys=True))"],
                                       "receipt_field": "window_seals_sha256 = SHA-256(canonical({window_id: seal_sha256})); audit event window_seals_complete carries the same value",
                                       "verified": ["verify_execute_handoff at finalize", "immediately before the truth gate opens"],
-                                      "finalize_inputs": "truth-query context (cone centre, radius, midpoints, WCS) and P4 resources are parsed from the bytes that were hashed against the seal; bound files are chmod 0444"},
+                                      "finalize_inputs": "truth-query context (per-exposure cones since revision 9, midpoints, WCS) and P4 resources are parsed from the bytes that were hashed against the seal; bound files are chmod 0444"},
             "adjudication": {"record": "adjudication/ADJUDICATION-RECORD.json (read-only, self-hashed)", "command": "run_discovery_benchmark.py adjudicate seal (--labels J | --none)",
                              "binds": ["execute receipt file SHA-256", "freeze", "selection", "window_ids", "algorithmic_seals_sha256", "window_seals_sha256", "candidate-id set"],
                              "vocabulary": "metrics.ADJUDICATION_LABELS (single definition in adjudication.py); absent candidate == undecided; labels for candidates absent from the sealed payloads are rejected",
@@ -243,8 +257,34 @@ def main() -> None:
                                            "not_covered": "MemoryError propagates (host condition)",
                                            "distinct_outcomes_unchanged": ["acquisition reason (missing | archive_unavailable | access_denied | invalid_product)", "status_not_1 (including absent STATUS)", "shape_mismatch", "wcs_incompatible"],
                                            "min_usable_products": FROZEN.arm_b.min_usable_products},
-            "unchanged": "Arm-B numerics, packet photometry, stationary thresholds, extraction, linking, scoring, acceptance, selection, acquisition order",
+            "unchanged": "as of revision 8: Arm-B numerics, packet photometry, stationary thresholds, extraction, linking, scoring, acceptance, selection, acquisition order",
             "residual": "a native-code crash while decompressing a corrupt tile-compressed product cannot be caught in Python; both arms run in one per-window worker process, so such a crash fails the window for both arms (P4 resources are likewise per window)",
+        },
+        "governance_v9": {
+            "design": {"windows": SelectionRule().n_windows, "exposures_per_window": SelectionRule().window_exposures,
+                       "galactic_targets": list(SelectionRule().galactic_targets), "metadata_domain": [SelectionRule().date_start_utc, SelectionRule().date_end_utc],
+                       "development_only_domain": ["2022-01-01", "2023-12-31"]},
+            "exact_selection": {"method_id": roster.METHOD_ID, "solver": "scipy.optimize.milp (HiGHS), mip_rel_gap 0", "time_limit_seconds_per_solve": roster.SOLVE_TIME_LIMIT_SECONDS,
+                                "hard_constraints": ["exact galactic targets", "max one window per field", "max one window per Palomar night", "all frozen eligibility filters and exclusions"],
+                                "objective": ["1: maximum number of distinct (galactic, seeing, depth, cadence) cells",
+                                              "2: lexicographically smallest ascending list of priority ranks, priority = (SHA-256(seed|window_key), window_key)"],
+                                "infeasibility": "exact-quota programme infeasible AND maximum-cardinality programme certifies fewer than n_windows under the quota caps",
+                                "failure": "any other solver status, unverifiable witness or contradiction -> SelectorFailure -> PRE_PIXEL_SELECTOR_FAILURE (retryable); never a shortfall"},
+            "metadata_completeness": {"certification_id": metadata.CERTIFICATION_ID, "format": metadata.RESPONSE_FORMAT, "maxrec": metadata.MAXREC,
+                                      "accept": "well-formed VOTable, one results RESOURCE with one TABLE, exactly one QUERY_STATUS = OK in the document, exact columns, TABLEDATA, complete rows, rows < MAXREC",
+                                      "reject": "OVERFLOW (not retried), ERROR, missing/repeated/unknown status, malformed or truncated body",
+                                      "persistence": "every non-empty body of any status written to metadata/raw/<sha256>.body before it is examined",
+                                      "on_failure": "PRE_PIXEL_METADATA_UNAVAILABLE; no partial pool reaches selection"},
+            "truth_footprint": {"rule": windows.CONE_RULE_ID, "geometry": "per exposure: centre of its own footprint, radius to the farthest full-image boundary position of its own sealed WCS",
+                                "query_margin_deg": truth_provider.FOOTPRINT_MARGIN_DEG, "sealed": "windows/<id>/geometry.json exposures[].truth_cone (inside the window execution seal)",
+                                "verified": "recomputed from the sealed WCS at finalize; without a covering cone the exposure is not queried or certified"},
+            "five_exposures": {"linker_min_members": FROZEN.linking.min_members, "arm_b_min_usable_products": FROZEN.arm_b.min_usable_products,
+                               "leave_one_out_min_reference_frames": FROZEN.registration.min_reference_frames, "thresholds_changed": False,
+                               "truth_requests_minimum": SelectionRule().n_windows * SelectionRule().window_exposures},
+            "capacity": "TilingConfig.max_detections_per_exposure is enforced by both arms through extraction.enforce_detection_ceiling (CapacityError -> CAPACITY_FAILURE)",
+            "reporting_only": ["arm_comparison.paired_shared_eligibility / eligible_only_in_a / eligible_only_in_b / union_end_to_end_yield", "p1_evidence_concentration"],
+            "carried_forward_evidence": {"items": ["development regression summary", "provider validation", "visual demo summary", "stationary predicate validation", "retrospective comparison", "power rationale (Rev-6 history)"],
+                                         "status": "produced with six-exposure development windows and, for truth, the first-exposure cone; historical context only, not validation of revision 9"},
         },
         "execution_authorised": False,
     }

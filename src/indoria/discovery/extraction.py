@@ -20,6 +20,7 @@ import numpy as np
 import sep
 
 from indoria.discovery.config import ExtractionConfig
+from indoria.errors import CapacityError
 from indoria.motion.extract import Detection, low_snr_covariance_factor
 
 SEP_OBJ_MERGED = 1
@@ -47,6 +48,13 @@ class ExtractionAccounting:
     def drop(self, reason: str, x: float, y: float, snr: float | None = None) -> None:
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
         self.dropped_objects.append({"reason": reason, "x": x, "y": y, "snr": snr})
+
+
+def enforce_detection_ceiling(count: int, exposure_id: str, ceiling: int) -> None:
+    """The frozen whole-quadrant per-exposure detection bound (``TilingConfig.max_detections_per_exposure``), shared by
+    both arms. Exceeding it is a typed capacity failure (sealed class ``CAPACITY_FAILURE``; a P4 violation)."""
+    if count > ceiling:
+        raise CapacityError(f"detection_capacity_exceeded:per_exposure: exposure {exposure_id} has {count} detections (ceiling {ceiling})")
 
 
 def classify_flags(object_flag: int, aperture_flag: int) -> tuple[bool, dict]:

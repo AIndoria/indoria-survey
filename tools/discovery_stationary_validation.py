@@ -130,7 +130,7 @@ def run_positive(out: Path, labels: list[str], rng) -> list[dict]:
             if len(pool) < 24:
                 continue
             for j in range(CHAINS_PER_BIN):
-                n = int(rng.integers(4, 7))
+                n = min(int(rng.integers(4, 7)), len(eids))  # a window may hold fewer than six exposures
                 pick = rng.choice(pool, size=n, replace=False)
                 ids = sorted(rng.choice(eids, size=n, replace=False).tolist(), key=eids.index)
                 sky = [[float(v) for v in e0.wcs.pixel_to_world_values(objs["x"][i], objs["y"][i])] for i in pick]

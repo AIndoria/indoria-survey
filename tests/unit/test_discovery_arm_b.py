@@ -31,7 +31,7 @@ def test_missing_or_status_zero_products_make_the_arm_unavailable_not_substitute
     paths = {}
     for k, e in enumerate(exposures):
         p = tmp_path / f"{e.exposure_id}.fits"
-        _write_diff(p, e, 200.0, status=0 if k < 3 else 1)
+        _write_diff(p, e, 200.0, status=0 if k < 2 else 1)
         paths[e.exposure_id] = p
     out = frontend_b.run_arm_b(exposures, paths)
     assert isinstance(out, dict) and out["available"] is False and out["status"] == "ARM_B_UNAVAILABLE"
@@ -108,16 +108,16 @@ def test_wcs_compatible_and_mismatch_fail_closed(tmp_path):
     assert frontend_b.load_difference(nowcs, exposures[0].image.shape, exposures[0].wcs)[1] == "wcs_incompatible"
 
 
-@pytest.mark.parametrize("n_missing,expected_status", [(0, "ok"), (1, "ok"), (2, "ok"), (3, "ARM_B_UNAVAILABLE")])
-def test_four_five_six_usable_products_are_evaluable_fewer_is_unavailable(tmp_path, n_missing, expected_status):
+@pytest.mark.parametrize("n_missing,expected_status", [(0, "ok"), (1, "ok"), (2, "ARM_B_UNAVAILABLE")])
+def test_four_or_five_usable_products_are_evaluable_fewer_is_unavailable(tmp_path, n_missing, expected_status):
     exposures, _ = make_window(n_stars=60, seed=6, movers=[(500.0, 400.0, 7.0, 3.0, 9000.0)])
     paths = _diff_files(tmp_path, exposures)
     for e in exposures[len(exposures) - n_missing:]:
         paths.pop(e.exposure_id)
     out = frontend_b.run_arm_b(exposures, paths)
     if expected_status == "ok":
-        assert out.arm == "B" and len(out.exposures) == 6 - n_missing
-        assert sorted(out.exposures) == sorted(e.exposure_id for e in exposures[: 6 - n_missing])
+        assert out.arm == "B" and len(out.exposures) == 5 - n_missing
+        assert sorted(out.exposures) == sorted(e.exposure_id for e in exposures[: 5 - n_missing])
     else:
         assert out["status"] == "ARM_B_UNAVAILABLE" and out["usable_exposure_ids"] == []
 

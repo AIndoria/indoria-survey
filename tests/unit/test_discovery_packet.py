@@ -76,7 +76,7 @@ def test_packet_has_native_zoom_blinks_reference_mask_context_and_psf_comparison
     assert row1["comparison_stars"], "similar-brightness same-exposure comparison stars are reported"
     assert all(0.5 * row1["candidate_native_morphology"]["aperture3_flux"] <= s["aperture3_flux"] <= 2.0 * row1["candidate_native_morphology"]["aperture3_flux"] for s in row1["comparison_stars"])
     from PIL import Image
-    assert Image.open(tmp_path / cand["candidate_id"] / "science-blink-row1.gif").n_frames == 6
+    assert Image.open(tmp_path / cand["candidate_id"] / "science-blink-row1.gif").n_frames == 5
     assert "advisory" in row1["note"] and "veto" not in json.dumps(summary).lower().replace("rejection rule", "")
 
 

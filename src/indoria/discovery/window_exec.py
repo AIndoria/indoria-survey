@@ -64,13 +64,13 @@ def _failed_payload(arm, wid, sha, exc, software_error, failure_class: str | Non
 
 
 def _geometry_json(prepared) -> dict:
-    g = truth_geometry(prepared)
+    g = {x["exposure_id"]: x for x in truth_geometry(prepared)["exposures"]}
     exposures = []
     for e in sorted(prepared, key=lambda x: (x.midpoint_tai_mjd, x.exposure_id)):
-        exposures.append({"exposure_id": e.exposure_id, "midpoint_tai_mjd": e.midpoint_tai_mjd, "midpoint_utc": next(
-            x["midpoint_utc"] for x in g["exposures"] if x["exposure_id"] == e.exposure_id),
-            "shape": list(e.image.shape), "wcs_header": e.wcs.to_header_string(relax=True)})
-    return {"center": g["center"], "radius_deg": g["radius_deg"], "exposures": exposures}
+        x = g[e.exposure_id]
+        exposures.append({"exposure_id": e.exposure_id, "midpoint_tai_mjd": e.midpoint_tai_mjd, "midpoint_utc": x["midpoint_utc"],
+                          "shape": list(e.image.shape), "wcs_header": e.wcs.to_header_string(relax=True), "truth_cone": x["truth_cone"]})
+    return {"exposures": exposures}
 
 
 def _resources(t_compute0: float, acquisition_wall: float) -> dict:

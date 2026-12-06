@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
-from discovery_synthetic import make_window, seal_empty_adjudication, write_fits_products
+from discovery_synthetic import make_window, seal_empty_adjudication, votable, write_fits_products
 
-from indoria.discovery import execution, finalization, metadata, review
+from indoria.discovery import execution, finalization, review
 from indoria.discovery.config import FROZEN
 from indoria.discovery.selection import SelectionRule
 
@@ -29,8 +28,7 @@ def _fixture(tmp_path, *, with_diff=True):
     if not with_diff:
         for p in products.glob("*scimrefdiffimg*"):
             p.unlink()
-    header = ",".join(metadata.COLUMNS)
-    body = (header + "\n" + "\n".join(",".join(r[c] for c in metadata.COLUMNS) for r in rows)).encode()
+    body = votable(rows)
     return exposures, products, body
 
 
@@ -85,7 +83,7 @@ def test_complete_chain_runs_offline_and_every_stage_leaves_evidence(executed):
     for rel in ("metadata/pool.json", "metadata/log.json", "selection/selection-manifest.json", "audit.jsonl", "acceptance-result.json",
                 "EXECUTION-RECEIPT.json", "FILE-HASHES.json"):
         assert (out / rel).exists(), rel
-    assert len(list((out / "metadata" / "raw").glob("*.csv"))) == 1
+    assert len(list((out / "metadata" / "raw").glob("*.body"))) == 1
     sealed = sorted(p.name for p in (out / "sealed").iterdir())
     assert len([n for n in sealed if n.endswith(".sealed.json")]) == 2 and len([n for n in sealed if n.endswith(".seal.json")]) == 2
 
@@ -93,7 +91,7 @@ def test_complete_chain_runs_offline_and_every_stage_leaves_evidence(executed):
 def test_truth_opens_only_after_every_arm_is_sealed_and_is_audited(executed):
     out, receipt, _ = executed
     audit = json.loads((out / "acceptance-result.json").read_text())["truth_audit"]
-    assert audit["truth_calls_before_seals"] == 0 and audit["opened_after_all_seals"] is True and audit["truth_queries"] == 6  # one per exposure (rev 6)
+    assert audit["truth_calls_before_seals"] == 0 and audit["opened_after_all_seals"] is True and audit["truth_queries"] == 5  # one per exposure
     events = [json.loads(x) for x in (out / "audit.jsonl").read_text().splitlines()]
     kinds = [e["kind"] for e in events]
     assert kinds.index("truth_gate_opening") > max(i for i, k in enumerate(kinds) if k == "arm_seal_verified")

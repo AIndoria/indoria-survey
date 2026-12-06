@@ -50,10 +50,10 @@ def render(shape, sources, rng, *, background=200.0, noise=8.0, sigma=1.1, trans
 
 
 def make_window(
-    *, shape=(1600, 1792), n_stars=120, movers=(), seed=7, minutes=(0, 8, 16, 24, 32, 40),
+    *, shape=(1600, 1792), n_stars=120, movers=(), seed=7, minutes=(0, 8, 16, 24, 32),
     flicker=False, extra_static=(), star_jitter_px=(), bulk_shift_arcsec=(),
 ):
-    """Six exposures. ``movers``: iterable of (x0, y0, vx_px_per_min, vy_px_per_min, flux)."""
+    """Five exposures (revision 9) by default. ``movers``: iterable of (x0, y0, vx_px_per_min, vy_px_per_min, flux)."""
     rng = np.random.default_rng(seed)
     stars = [
         (rng.uniform(20, shape[1] - 20), rng.uniform(20, shape[0] - 20), rng.uniform(3000, 30000))
@@ -127,3 +127,18 @@ def seal_empty_adjudication(out, freeze_path, **kw):
     if (out / adjudication.RECORD_PATH).exists():
         return None
     return adjudication.seal_adjudication(out, {}, freeze_path=freeze_path, **kw)
+
+
+def votable(rows, *, statuses=("OK",), columns=None, message=""):
+    """A synthetic IRSA-style TAP VOTable result. ``rows``: dicts (or comma-separated strings) in ``metadata.COLUMNS`` order."""
+    from xml.sax.saxutils import escape
+
+    from indoria.discovery import metadata
+
+    columns = list(columns or metadata.COLUMNS)
+    cells = [r.split(",") if isinstance(r, str) else [r[c] for c in columns] for r in rows]
+    infos = "".join(f'<INFO name="QUERY_STATUS" value="{v}">{escape(message)}</INFO>' for v in statuses)
+    fields = "".join(f'<FIELD name="{c}" datatype="char" arraysize="*"/>' for c in columns)
+    data = "".join("<TR>" + "".join(f"<TD>{escape(str(v))}</TD>" for v in row) + "</TR>" for row in cells)
+    return ('<?xml version="1.0" encoding="utf-8"?><VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">'
+            f'<RESOURCE type="results">{infos}<TABLE>{fields}<DATA><TABLEDATA>{data}</TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>').encode()

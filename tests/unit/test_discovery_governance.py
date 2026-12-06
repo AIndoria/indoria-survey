@@ -742,11 +742,11 @@ def _wcs_edit(d):
 
 
 def _move_center(d):
-    d["center"][0] += 0.5
+    d["exposures"][-1]["truth_cone"]["center"][0] += 0.5
 
 
 def _grow_radius(d):
-    d["radius_deg"] += 0.5
+    d["exposures"][-1]["truth_cone"]["radius_deg"] += 0.5
 
 
 def _shift_midpoint(d):

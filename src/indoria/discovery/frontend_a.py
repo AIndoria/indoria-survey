@@ -1,6 +1,6 @@
 """Arm A: local leave-one-out differencing front end over a complete quadrant.
 
-Input is the six prepared same-window science/mask exposures. No truth, catalog or candidate
+Input is the prepared same-window science/mask exposures (five in the revision-9 benchmark; at least four). No truth, catalog or candidate
 outcome enters this module. Output is the sealed detection table and tracklet list.
 """
 
@@ -21,7 +21,7 @@ from indoria.discovery.differencing import (
     leave_one_out,
     warp,
 )
-from indoria.discovery.extraction import ExtractionAccounting, extract_difference_detections, renumber
+from indoria.discovery.extraction import ExtractionAccounting, enforce_detection_ceiling, extract_difference_detections, renumber
 from indoria.discovery.registration import measure_registration
 from indoria.discovery.tiling import Tile, coverage_report, plan_tiles
 from indoria.motion.extract import Detection
@@ -153,8 +153,7 @@ def run_arm_a(prepared, cfg: FrozenBenchmarkConfig = FROZEN, *, link: bool = Tru
     detections: list[Detection] = []
     for exp in prepared:
         owned = renumber(per_exposure[exp.exposure_id], exp.exposure_id, sha)
-        if len(owned) > cfg.tiling.max_detections_per_exposure:
-            raise RuntimeError("detection_capacity_exceeded:per_exposure")
+        enforce_detection_ceiling(len(owned), exp.exposure_id, cfg.tiling.max_detections_per_exposure)
         total = accounting[exp.exposure_id]
         total.detections = len(owned)
         total.eligible = sum(d.eligible for d in owned)

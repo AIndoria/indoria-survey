@@ -108,4 +108,4 @@ def tile_coverage(ny: int, nx: int, tiles: list[VisualTile]) -> dict:
 
 def contact_layout(n: int, spec: VisualSpec = VISUAL) -> tuple[int, int]:
     cols = min(spec.contact_columns, max(n, 1))
-    return -(-n // cols), cols  # rows, cols  (six frames -> 2 x 3)
+    return -(-n // cols), cols  # rows, cols  (four to six frames -> 2 x 3; five leave one cell empty)

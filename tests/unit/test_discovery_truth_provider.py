@@ -13,8 +13,8 @@ from indoria.discovery.truth_provider import (
 )
 
 EXPOSURES = [{"exposure_id": f"e{k}", "midpoint_tai_mjd": 61000.0 + k * 0.006, "midpoint_utc": f"2022-03-0{1}T0{k}:00:00.000",
-              "footprint_ok": (lambda ra, dec: True)} for k in range(6)]
-GEOM = {"w": {"center": (150.0, 20.0), "radius_deg": 0.61, "exposures": EXPOSURES}}
+              "footprint_ok": (lambda ra, dec: True), "cone": {"center": (150.0, 20.0), "radius_deg": 0.61}} for k in range(6)]
+GEOM = {"w": {"exposures": EXPOSURES}}
 
 
 def row(name, num, ra, dec, cls="MB>Inner", v=19.0, err=0.2, **kw):

@@ -25,7 +25,7 @@ def test_well_registered_window_uses_the_0p2_floor():
     exposures, _ = make_window(n_stars=120, seed=21)
     m = _measure(exposures)
     assert m.scatter_arcsec < 0.2 and m.effective_arcsec == 0.2
-    assert len(m.per_exposure) == 5 and all(p["matches"] >= 20 for p in m.per_exposure)
+    assert len(m.per_exposure) == 4 and all(p["matches"] >= 20 for p in m.per_exposure)
 
 
 def test_registration_scatter_above_the_floor_is_passed_to_extraction():

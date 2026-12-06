@@ -35,4 +35,31 @@ def test_arm_comparison_never_substitutes_a_missing_arm():
     b = [_score("w1", {"o1": None, "o2": "t"})]
     c = metrics.compare_arms(a, b)
     assert c["windows_with_both_arms"] == 1 and c["windows_only_a"] == ["w2"]
-    assert (c["recovered_only_by_a"], c["recovered_only_by_b"], c["recovered_by_both"]) == (1, 1, 0)
+    u = c["union_end_to_end_yield"]
+    assert (u["recovered_only_by_a"], u["recovered_only_by_b"], u["recovered_by_both"]) == (1, 1, 0)
+    assert c["paired_shared_eligibility"]["eligible_objects"] == 2 and "not as a recovery failure" in u["definition"]
+
+
+def _objs(wid, *objs):
+    return {"window_id": wid, "candidates_total": 0, "candidates_unresolved": 0,
+            "objects": [{"key": k, "eligible": e, "recovered_by_candidate": r, "tier": t} for k, e, r, t in objs]}
+
+
+def test_arm_ineligibility_is_never_counted_as_a_recovery_failure_in_paired_statistics():
+    a = [_objs("w1", ("both", True, "t1", "bright"), ("aonly", True, None, "bright"), ("bonly", False, None, "bright"), ("none", False, None, "bright"))]
+    b = [_objs("w1", ("both", True, None, "bright"), ("aonly", False, None, "bright"), ("bonly", True, "u1", "bright"), ("none", False, None, "bright"))]
+    c = metrics.compare_arms(a, b)
+    assert c["paired_shared_eligibility"] == {"eligible_objects": 1, "recovered_by_both": 0, "recovered_only_by_a": 1, "recovered_only_by_b": 0, "recovered_by_neither": 0}
+    assert c["eligible_only_in_a"] == {"eligible_objects": 1, "recovered_by_a": 0}
+    assert c["eligible_only_in_b"] == {"eligible_objects": 1, "recovered_by_b": 1}
+    assert c["union_end_to_end_yield"]["eligible_objects"] == 3
+
+
+def test_p1_evidence_concentration_shows_repeated_identities_and_dominant_windows():
+    scores = [_objs("w1", ("x", True, "t", "bright"), ("y", True, None, "bright"), ("z", True, "t2", "faint"), ("q", False, None, "bright")),
+              _objs("w2", ("x", True, None, "bright")), _objs("w3", ("f", True, None, "faint"))]
+    r = metrics.p1_evidence_concentration(scores)
+    assert (r["eligible_bright_object_windows"], r["distinct_bright_identities"], r["distinct_bright_identities_recovered"]) == (3, 2, 1)
+    assert (r["windows_contributing"], r["scored_windows"], r["largest_single_window_contribution"]) == (2, 3, 2)
+    assert r["identities_contributing_in_more_than_one_window"] == 1 and r["largest_single_window_fraction"] == pytest.approx(2 / 3)
+    assert r["gate_input"] is False and metrics.p1_evidence_concentration([])["largest_single_window_fraction"] is None

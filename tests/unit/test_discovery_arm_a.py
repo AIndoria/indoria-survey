@@ -87,6 +87,6 @@ def test_resource_accounting_is_complete():
     r = run_arm_a(exposures)
     assert {"background_subtract", "scales", "tiles", "stationary", "link", "total"} <= set(r.timings)
     assert r.peak_rss_bytes > 0 and len(r.tiles) == 4
-    assert all(len(t["per_exposure"]) == 6 for t in r.tiles)
+    assert all(len(t["per_exposure"]) == 5 for t in r.tiles)
     assert set(r.accounting) == set(r.exposures)
     assert r.config_sha256 == FROZEN.sha256()

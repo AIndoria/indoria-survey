@@ -4,9 +4,11 @@ Frozen semantics
 ----------------
 * Source: IMCCE SkyBoT cone search, ``-observer I41`` (ZTF/Palomar), ``-objFilter 111`` (asteroids,
   planets, comets; numbered AND unnumbered), ``-output all``, J2000/ICRS, JSON.
-* One cone per exposure, at the exposure's midpoint UTC, centred on the quadrant footprint centre with
-  radius = footprint half-diagonal + 0.05 deg margin. The footprint is contained in every cone, so an
-  object inside the usable footprint at any exposure has a predicted position at that exposure.
+* One cone per exposure, at the exposure's midpoint UTC. Revision 9: centre and radius come from THAT
+  exposure's own sealed WCS (``windows.footprint_cone``: centre of its footprint, radius to the farthest
+  position on its full image boundary) plus a 0.05 deg margin, so every sky position that can count as
+  eligible in an exposure lies inside the cone that certifies it. An exposure without a demonstrably
+  covering cone is never queried and never certified.
   Predicted positions come directly from those per-epoch responses (complete per-exposure
   astrometry for the frozen 2 arcsec association). SkyBoT's per-row position error is retained.
 * No 20-object truncation: every row of every response is kept.
@@ -132,8 +134,8 @@ def certify_response(status, body: bytes) -> dict:
 
 
 class SkybotTruthProvider:
-    """``windows``: window_id -> {"exposures": [{"exposure_id","midpoint_utc","midpoint_tai_mjd","footprint_ok": callable(ra,dec)->bool}],
-    "center": (ra, dec), "radius_deg": float}. Built by the runner from the sealed window geometry
+    """``windows``: window_id -> {"exposures": [{"exposure_id","midpoint_utc","midpoint_tai_mjd","footprint_ok": callable(ra,dec)->bool,
+    "cone": {"center": (ra, dec), "radius_deg": float} or None}]}. Built by the runner from the sealed window geometry
     (WCS only; never from candidates).
 
     Revision 6 splits the provider into ``exposure_requests`` (query identity), ``fetch_exposure`` (frozen retry policy),
@@ -152,10 +154,12 @@ class SkybotTruthProvider:
         info = self.windows[window_id]
         out = []
         for n, ex in enumerate(info["exposures"], start=1):
-            params = skybot_all_classes_params(Time(ex["midpoint_utc"], format="isot", scale="utc"),
-                                               info["center"][0], info["center"][1], info["radius_deg"] + FOOTPRINT_MARGIN_DEG)
+            cone = ex.get("cone")
+            params = [] if cone is None else skybot_all_classes_params(
+                Time(ex["midpoint_utc"], format="isot", scale="utc"), cone["center"][0], cone["center"][1], cone["radius_deg"] + FOOTPRINT_MARGIN_DEG)
             out.append({"window_id": window_id, "exposure_id": ex["exposure_id"], "params": [list(p) for p in params],
-                        "query_key": query_key(window_id, ex["exposure_id"], params), "within_budget": n <= MAX_REQUESTS_PER_WINDOW})
+                        "query_key": query_key(window_id, ex["exposure_id"], params), "within_budget": n <= MAX_REQUESTS_PER_WINDOW,
+                        "coverage_guaranteed": cone is not None})
         return out
 
     def fetch_exposure(self, request: dict, on_attempt=None) -> dict:
@@ -203,6 +207,9 @@ class SkybotTruthProvider:
             ex = next(x for x in info["exposures"] if x["exposure_id"] == eid)
             times[eid] = ex["midpoint_tai_mjd"]
             res = results.get(eid)
+            if not req["coverage_guaranteed"]:
+                prov.failures.append({"label": eid, "error": f"footprint_coverage_not_guaranteed: {ex.get('cone_error')}"[:300]})
+                continue
             if not req["within_budget"]:
                 prov.failures.append({"label": eid, "error": "request_budget_exceeded"})
                 continue
@@ -235,13 +242,15 @@ class SkybotTruthProvider:
             inside[key] = {eid: bool(next(ex for ex in info["exposures"] if ex["exposure_id"] == eid)["footprint_ok"](*pos))
                            for eid, pos in rec["positions"].items()}
         complete = (not prov.failures) and len(info["exposures"]) > 0 and all(
-            (results.get(ex["exposure_id"]) or {}).get("cert", {}).get("certified") for ex in info["exposures"])
+            ex.get("cone") is not None and (results.get(ex["exposure_id"]) or {}).get("cert", {}).get("certified") for ex in info["exposures"])
         certificate = {
-            "provider": "skybot-imcce-allclasses-per-exposure-cone-v2", "url": SKYBOT_URL,
+            "provider": "skybot-imcce-allclasses-per-exposure-footprint-cone-v3", "url": SKYBOT_URL,
             "exposures_queried": len(info["exposures"]), "requests": prov.requests, "failures": prov.failures,
             "objects_total": len(objects),
             "objects_by_kind": {k: sum(1 for o in objects if o.kind == k) for k in ("numbered_asteroid", "provisional_asteroid", "comet")},
-            "planets_or_other_excluded": planets, "cone_radius_deg": info["radius_deg"] + FOOTPRINT_MARGIN_DEG,
+            "planets_or_other_excluded": planets,
+            "cones": {ex["exposure_id"]: ({"center": list(ex["cone"]["center"]), "query_radius_deg": ex["cone"]["radius_deg"] + FOOTPRINT_MARGIN_DEG}
+                                          if ex.get("cone") else None) for ex in info["exposures"]},
             "positional_error_arcsec_gt_2": sorted(o.key for o in objects if o.uncertainty_arcsec and o.uncertainty_arcsec > 2.0),
             "truncation": "none: all rows of every response are retained",
             "certification": "per exposure: HTTP 204 empty, or HTTP 200 JSON array whose every row is usable (certify_response)",
@@ -253,7 +262,7 @@ class SkybotTruthProvider:
         """One in-memory pass (development tools): every exposure fetched under the frozen policy, then assembled."""
         results = {}
         for req in self.exposure_requests(window_id):
-            if req["within_budget"]:
+            if req["within_budget"] and req["coverage_guaranteed"]:
                 results[req["exposure_id"]] = self.fetch_exposure(req)
         return self.assemble(window_id, results)
 

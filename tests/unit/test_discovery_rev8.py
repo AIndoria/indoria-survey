@@ -154,14 +154,14 @@ def test_a_missing_product_keeps_its_acquisition_reason_and_four_usable_products
     paths = {e.exposure_id: p for e, p in zip(exposures, sorted(products.glob(DIFFS)), strict=True)}
     assert FROZEN.arm_b.min_usable_products == 4
     ids = [e.exposure_id for e in exposures]
-    for eid in ids[:2]:
+    for eid in ids[:1]:
         paths[eid].write_bytes(b"not a FITS file")
+    one_bad = frontend_b.run_arm_b(exposures, paths)
+    assert not isinstance(one_bad, dict) and sorted(one_bad.exposures) == ids[1:]
+    paths[ids[1]].write_bytes(b"not a FITS file")
     two_bad = frontend_b.run_arm_b(exposures, paths)
-    assert not isinstance(two_bad, dict) and sorted(two_bad.exposures) == ids[2:]
-    paths[ids[2]].write_bytes(b"not a FITS file")
-    three_bad = frontend_b.run_arm_b(exposures, paths)
-    assert three_bad["status"] == "ARM_B_UNAVAILABLE" and three_bad["usable_exposures"] == 3
-    assert [three_bad["products"][i] for i in ids] == ["invalid_product"] * 3 + ["ok"] * 3
+    assert two_bad["status"] == "ARM_B_UNAVAILABLE" and two_bad["usable_exposures"] == 3
+    assert [two_bad["products"][i] for i in ids] == ["invalid_product"] * 2 + ["ok"] * 3
     del paths[ids[0]]
     gone = frontend_b.run_arm_b(exposures, paths, diff_reasons={ids[0]: "archive_unavailable"})
     assert gone["products"][ids[0]] == "archive_unavailable" and gone["products"][ids[1]] == "invalid_product"

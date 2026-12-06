@@ -79,6 +79,7 @@ from indoria.discovery.seal_io import ArmSeal, verify_seal
 from indoria.discovery.sealing import TruthGate
 from indoria.discovery.truth import WindowTruth
 from indoria.discovery.truth_provider import ArtificialObjectProvider, SkybotTruthProvider, certify_response
+from indoria.discovery.windows import FootprintCoverageError, footprint_test, verify_cone
 from indoria.discovery.window_exec import write_text
 
 RUN_STATES = ("PRE_TRUTH", "TRUTH_COLLECTION", "ACCEPTANCE_COMMITTED", "TERMINAL")
@@ -109,19 +110,23 @@ def _wcs(header_string: str) -> WCS:
 
 
 def truth_windows_from_geometry(out: Path, window_ids: list[str], geometry_by_window: dict | None = None) -> dict:
-    """``geometry_by_window`` carries geometry parsed from window-seal-verified bytes (production); without it the file is read (dev tools)."""
+    """``geometry_by_window`` carries geometry parsed from window-seal-verified bytes (production); without it the file is read (dev tools).
+
+    Revision 9: each exposure is queried with its own sealed cone, which is re-verified here against that exposure's sealed
+    WCS. An exposure whose coverage cannot be demonstrated carries ``cone: None``: it is never queried or certified."""
     windows = {}
     for wid in window_ids:
         g = geometry_by_window[wid] if geometry_by_window is not None else json.loads((Path(out) / "windows" / wid / "geometry.json").read_text())
         exps = []
         for e in g["exposures"]:
-            w, (ny, nx) = _wcs(e["wcs_header"]), e["shape"]
-
-            def ok(ra, dec, w=w, ny=ny, nx=nx):
-                x, y = w.world_to_pixel_values(ra, dec)
-                return bool(20 <= x < nx - 20 and 20 <= y < ny - 20)
-            exps.append({"exposure_id": e["exposure_id"], "midpoint_tai_mjd": e["midpoint_tai_mjd"], "midpoint_utc": e["midpoint_utc"], "footprint_ok": ok})
-        windows[wid] = {"center": tuple(g["center"]), "radius_deg": g["radius_deg"], "exposures": exps}
+            w, shape = _wcs(e["wcs_header"]), tuple(e["shape"])
+            try:
+                cone, cone_error = verify_cone(e.get("truth_cone") or {}, w, shape), None
+            except FootprintCoverageError as exc:
+                cone, cone_error = None, str(exc)[:300]
+            exps.append({"exposure_id": e["exposure_id"], "midpoint_tai_mjd": e["midpoint_tai_mjd"], "midpoint_utc": e["midpoint_utc"],
+                         "footprint_ok": footprint_test(w, shape), "cone": cone, "cone_error": cone_error})
+        windows[wid] = {"exposures": exps}
     return windows
 
 
@@ -181,7 +186,7 @@ class GovernedTruthCollector:
             if k in self._results:
                 results[req["exposure_id"]] = self._results[k]
                 continue
-            if not self.network or not req["within_budget"]:
+            if not self.network or not req["within_budget"] or not req["coverage_guaranteed"]:
                 continue
 
             def on_attempt(rec, req=req):
@@ -356,6 +361,7 @@ def evaluate_outputs(out: Path, selection_manifest: dict, skybot_transport, *, a
         "verdicts": verdicts, "scoring_summary": summaries,
         "operational": {a: metrics.operational_summary([p for (wid, arm), p in payloads.items() if arm == a]) for a in ARMS},
         "arm_comparison": metrics.compare_arms(arm_scores["A"], arm_scores["B"]),
+        "p1_evidence_concentration": {a: metrics.p1_evidence_concentration(arm_scores[a]) for a in ARMS},
         "adjudication_report": {a: metrics.adjudication_report(arm_scores[a], adjudications.get(a, {}),
                                                                objective={r.window_id: r.objective_stationary for r in arm_windows[a]}) for a in ARMS},
         "stratified_report": {a: metrics.stratified_report(selection_manifest, arm_scores[a]) for a in ARMS},

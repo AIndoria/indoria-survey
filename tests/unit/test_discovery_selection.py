@@ -10,7 +10,7 @@ def _meta(seed=0, fields=400):
         ra, dec = rng.uniform(0, 360), rng.uniform(-30, 60)
         night = f"2022-{1 + f % 12:02d}-{1 + (f * 7) % 27:02d}"
         base = 2459800.0 + f * 0.9
-        for k in range(6):
+        for k in range(5):
             exp += 1
             rows.append({"expid": str(exp), "field": str(f), "ccdid": "3", "qid": "2", "filtercode": "zr", "imgtypecode": "o",
                          "infobits": "0", "seeing": f"{rng.uniform(1.7, 3.5):.3f}", "maglimit": f"{rng.uniform(19.8, 20.8):.3f}",
@@ -19,8 +19,11 @@ def _meta(seed=0, fields=400):
     return rows
 
 
-def _loose():
-    return SelectionRule(max_abs_ecliptic_latitude_deg=90.0)
+DEV_DOMAIN = {"date_start_utc": "2022-01-01", "date_end_utc": "2023-12-31"}  # synthetic rows are dated in the development domain
+
+
+def _loose(**kw):
+    return SelectionRule(**{**DEV_DOMAIN, "max_abs_ecliptic_latitude_deg": 90.0, **kw})
 
 
 def test_selection_is_deterministic_and_seed_dependent():
@@ -37,7 +40,7 @@ def test_selection_covers_diversity_and_respects_exclusions_and_limits():
     rows = _meta(seed=3, fields=600)
     out = select_windows(rows, "s", _loose())
     gal = [w["strata"]["galactic"] for w in out["windows"]]
-    assert sorted(gal) == [0] * 8 + [1] * 8 + [2] * 8  # revision 6: exactly 8 / 8 / 8
+    assert sorted(gal) == [0] * 4 + [1] * 4 + [2] * 16  # revision 9: exactly 4 / 4 / 16
     assert len({w["field"] for w in out["windows"]}) == 24 and len({w["night"] for w in out["windows"]}) == 24
     assert len({tuple(sorted(w["strata"].items())) for w in out["windows"]}) >= 4
     banned = {e for w in out["windows"][:5] for e in w["exposure_ids"]}
@@ -47,7 +50,7 @@ def test_selection_covers_diversity_and_respects_exclusions_and_limits():
 
 def test_selection_filters_use_metadata_only_and_ecliptic_constraint_binds():
     rows = _meta(seed=5, fields=300)
-    strict = select_windows(rows, "s", SelectionRule(max_abs_ecliptic_latitude_deg=10.0, n_windows=12, galactic_targets=(4, 4, 4)))
+    strict = select_windows(rows, "s", _loose(max_abs_ecliptic_latitude_deg=10.0, n_windows=12, galactic_targets=(4, 4, 4)))
     assert all(abs(w["ecliptic_latitude_deg"]) <= 10.0 for w in strict["windows"])
     assert strict["uses_pixels"] is False and strict["uses_catalogs_or_truth"] is False
     bad = [dict(r, infobits="1") for r in rows]
@@ -61,23 +64,24 @@ def test_shortfall_stops_inconclusive_without_backfilling_another_stratum():
         rows = [r for r in rows if abs(__import__("indoria.discovery.selection", fromlist=["x"]).galactic_b_deg(float(r["ra"]), float(r["dec"]))) >= 10.0]
         out = select_windows(rows, "s", _loose())
     assert out["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and out["windows"] == [] and out["shortfall"] > 0
-    assert out["stratum_counts_selected"]["0"] < 8
+    assert out["selector"]["infeasibility_certificate"]["max_windows_per_stratum_alone"]["0"] == 0
 
 
-def test_frozen_rule_is_24_windows_8_8_8_and_any_shortfall_fails_before_pixels():
+def test_frozen_rule_is_24_windows_of_five_4_4_16_and_any_shortfall_fails_before_pixels():
     rule = SelectionRule()
-    assert rule.n_windows == 24 and rule.galactic_targets == (8, 8, 8) and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
+    assert rule.n_windows == 24 and rule.window_exposures == 5 and rule.galactic_targets == (4, 4, 16) and\
+        (rule.date_start_utc, rule.date_end_utc) == ("2024-01-01", "2025-12-31") and rule.max_abs_ecliptic_latitude_deg == 15.0 and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
     rows = _meta(seed=3, fields=600)
     full = select_windows(rows, "s", _loose())
-    assert full["status"] == "SELECTED" and full["stratum_counts_selected"] == {"0": 8, "1": 8, "2": 8}
-    # remove enough intermediate-latitude windows that only 7 remain: no backfill, no windows, INCONCLUSIVE before pixels
+    assert full["status"] == "SELECTED" and full["stratum_counts_selected"] == {"0": 4, "1": 4, "2": 16}
+    # remove enough intermediate-latitude windows that only 3 remain: no backfill, no windows, INCONCLUSIVE before pixels
     from indoria.discovery.selection import galactic_b_deg
 
     mid = sorted({r["field"] for r in rows if 10.0 <= abs(galactic_b_deg(float(r["ra"]), float(r["dec"]))) < 25.0}, key=int)
-    keep = set(mid[:7])
+    keep = set(mid[:3])
     rows2 = [r for r in rows if not (10.0 <= abs(galactic_b_deg(float(r["ra"]), float(r["dec"]))) < 25.0) or r["field"] in keep]
     short = select_windows(rows2, "s", _loose())
-    assert short["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and short["windows"] == [] and short["stratum_counts_selected"]["1"] <= 7
+    assert short["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and short["windows"] == [] and short["shortfall"] == 1 and short["selector"]["infeasibility_certificate"]["max_windows_per_stratum_alone"]["1"] == 3
     assert short["uses_pixels"] is False
 
 
@@ -97,7 +101,7 @@ def test_palomar_night_key_never_splits_a_night_at_the_jd_integer_rollover():
     # one-per-night: a window on each side of 12:00 UTC on the same Palomar night share one night key
     rows = []
     for k, start in enumerate(("2022-12-21T09:00:00", "2022-12-21T12:05:00")):
-        for i in range(6):
+        for i in range(5):
             t = Time(Time(start, scale="utc").jd + i * 8.0 / 1440.0, format="jd", scale="utc")
             rows.append({"expid": f"{k}{i}", "field": str(500 + k), "ccdid": "3", "qid": "2", "filtercode": "zr", "imgtypecode": "o", "infobits": "0",
                          "seeing": "2.0", "maglimit": "20.5", "obsjd": f"{t.jd:.6f}", "obsdate": t.iso[:19], "ra": "10.0", "dec": "5.0",
@@ -106,7 +110,7 @@ def test_palomar_night_key_never_splits_a_night_at_the_jd_integer_rollover():
 
     wins = build_candidate_windows(rows, _loose(), set(), set())
     assert len(wins) == 2 and {w["night"] for w in wins} == {"2022-12-20"}
-    picked = select_windows(rows, "s", SelectionRule(max_abs_ecliptic_latitude_deg=90.0, n_windows=1, galactic_targets=(0, 0, 1)))
+    picked = select_windows(rows, "s", _loose(n_windows=1, galactic_targets=(0, 0, 1)))
     assert picked["status"] == "SELECTED" and len(picked["windows"]) == 1
-    two = select_windows(rows, "s", SelectionRule(max_abs_ecliptic_latitude_deg=90.0, n_windows=2, galactic_targets=(0, 0, 2)))
+    two = select_windows(rows, "s", _loose(n_windows=2, galactic_targets=(0, 0, 2)))
     assert two["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE"  # same Palomar night: only one window allowed

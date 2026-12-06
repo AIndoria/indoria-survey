@@ -7,6 +7,14 @@ discovery or a measured false positive. No known-object position, identity,
 ephemeris, or benchmark stratum enters image preparation, extraction,
 stationary-source suppression, candidate formation, or linking.
 
+## Known issue: unmatched-tracklet metric
+
+`unmatched_tracklets` / `unmatched_tracklets_by_window` from `src/indoria/benchmark/score.py` is defective: a loop
+variable left over from an earlier loop means only the last window (in sorted order) can receive a count, and all other
+windows report zero. Do not use it, including the recorded zero in the governed Phase-03 score, as a baseline. The code
+and evidence are deliberately left unchanged so the historical run stays reproducible. Details: planning repository,
+`records/KNOWN-ISSUE-PHASE-03-UNMATCHED-TRACKLET-METRIC.md`.
+
 ## Object-aware campaign
 
 The authorized curation mode is `object_aware_v1` under plan digest

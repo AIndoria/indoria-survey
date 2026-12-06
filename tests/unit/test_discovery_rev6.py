@@ -166,7 +166,7 @@ def test_transient_difference_failure_affects_only_that_arm_b_exposure_and_never
     window_exec.execute_window(_window(body), "sel", tmp_path / "out", fetch)
     p = _payloads(tmp_path / "out")
     assert p["A"]["status"] == "EXECUTED" and p["A"]["candidates"]
-    assert p["B"]["status"] == "EXECUTED" and len(p["B"]["usable_exposure_ids"]) == 5
+    assert p["B"]["status"] == "EXECUTED" and len(p["B"]["usable_exposure_ids"]) == 4
     acq = json.loads((tmp_path / "out" / "windows" / "w-synthetic" / "acquired-products.json").read_text())
     assert acq["outcome"] == "ACQUIRED"
     d = next(v["difference"] for v in acq["products"].values() if v["difference"]["url"].endswith(diff[0]))
@@ -335,7 +335,7 @@ def test_external_checkpoint_is_truth_free_and_refused_after_truth_begins(pre_tr
 
 
 # =============================================================== 3. resumable truth collection ====
-def _incomplete(pre_truth, tmp_path, failing=frozenset({3, 4, 5}), name="run"):
+def _incomplete(pre_truth, tmp_path, failing=frozenset({2, 3, 4}), name="run"):
     out = _clone(pre_truth, tmp_path, name)
     seal_empty_adjudication(out, pre_truth["freeze"])
     sleeps = []
@@ -348,13 +348,13 @@ def test_incomplete_truth_is_resumable_not_terminal_and_successful_responses_are
     assert res["state"] == "TRUTH_INCOMPLETE_RESUMABLE" and res["terminal"] is False and len(res["missing"]) == 3
     assert sleeps == OPS.skybot_truth.schedule() * 3  # frozen per-exposure backoff for each uncertified exposure
     assert not (out / "acceptance-result.json").exists() and not (out / "EXECUTION-RECEIPT.json").exists()
-    assert len(_events(out, "truth_exposure_certified")) == 3 and len(_events(out, "truth_exposure_uncertified")) == 3
+    assert len(_events(out, "truth_exposure_certified")) == 2 and len(_events(out, "truth_exposure_uncertified")) == 3
     first = {e["query_key"] for e in _events(out, "truth_exposure_certified")}
     counter = Counting(_skybot(pre_truth["exposures"]))
     final = finalization.finalize(out, counter, freeze_path=pre_truth["freeze"], truth_sleep=lambda s: None)
     assert final["state"] == "FINALIZED" and counter.calls == 3  # only the three uncertified exposures
     keys = [e["query_key"] for e in _events(out, "truth_exposure_certified")]
-    assert len(keys) == len(set(keys)) == 6 and first <= set(keys)
+    assert len(keys) == len(set(keys)) == 5 and first <= set(keys)
     resumed_queries = [e for e in _events(out, "truth_query") if e["seq"] > _events(out, "truth_resume")[0]["seq"]]
     assert {e["query_key"] for e in resumed_queries}.isdisjoint(first)
     assert "truth_resume" in _kinds(out) and _kinds(out).count("truth_gate_opening") == 1
@@ -379,7 +379,7 @@ def test_partial_truth_survives_a_process_crash_mid_collection(pre_truth, tmp_pa
     assert len(_events(out, "truth_exposure_certified")) == 2 and finalization.run_state(out, governance.verify_audit_file(out / "audit.jsonl")[2]) == "TRUTH_COLLECTION"
     counter = Counting(good)
     final = finalization.finalize(out, counter, freeze_path=pre_truth["freeze"])
-    assert final["state"] == "FINALIZED" and counter.calls == 4
+    assert final["state"] == "FINALIZED" and counter.calls == 3
 
 
 @pytest.mark.parametrize("tamper", ["edit", "delete"])

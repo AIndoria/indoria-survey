@@ -140,26 +140,64 @@ def availability_report(payloads: dict) -> dict:
     return {"arm_windows": status, "arm_b_unavailable_product_reasons": reasons}
 
 
+def _paired(rows: list[tuple]) -> dict:
+    """rows: (window_id, object_key, recovered_a, recovered_b)."""
+    return {"eligible_objects": len(rows),
+            "recovered_by_both": sum(1 for r in rows if r[2] and r[3]),
+            "recovered_only_by_a": sum(1 for r in rows if r[2] and not r[3]),
+            "recovered_only_by_b": sum(1 for r in rows if r[3] and not r[2]),
+            "recovered_by_neither": sum(1 for r in rows if not r[2] and not r[3])}
+
+
 def compare_arms(scores_a: list[dict], scores_b: list[dict]) -> dict:
-    """Arm-by-arm recovery on windows where BOTH arms exist; arms are never substituted."""
+    """Arm comparison on windows where BOTH arms were scored; arms are never substituted. Reporting only (P1/P2 are
+    arm-specific). Eligibility is arm-specific (each arm's own usable exposures), so revision 9 separates:
+
+    * ``paired_shared_eligibility``: objects eligible in BOTH arms; the only population for paired recovery statistics;
+    * ``eligible_only_in_a`` / ``eligible_only_in_b``: eligible in one arm; the other arm is not scored on them;
+    * ``union_end_to_end_yield``: objects eligible in either arm, where an arm for which an object is ineligible simply
+      did not deliver it. This mixes availability with recovery and is NOT a recovery-failure comparison."""
     by_a = {w["window_id"]: w for w in scores_a}
     by_b = {w["window_id"]: w for w in scores_b}
     shared = sorted(set(by_a) & set(by_b))
-    rows = []
+    both, only_a, only_b, union = [], [], [], []
     for wid in shared:
         a = {o["key"]: bool(o["recovered_by_candidate"]) for o in by_a[wid]["objects"] if o["eligible"]}
         b = {o["key"]: bool(o["recovered_by_candidate"]) for o in by_b[wid]["objects"] if o["eligible"]}
-        for key in sorted(set(a) | set(b)):
-            rows.append((wid, key, a.get(key, False), b.get(key, False)))
+        both += [(wid, k, a[k], b[k]) for k in sorted(set(a) & set(b))]
+        only_a += [a[k] for k in sorted(set(a) - set(b))]
+        only_b += [b[k] for k in sorted(set(b) - set(a))]
+        union += [(wid, k, a.get(k, False), b.get(k, False)) for k in sorted(set(a) | set(b))]
     return {
         "windows_with_both_arms": len(shared), "windows_only_a": sorted(set(by_a) - set(by_b)),
-        "windows_only_b": sorted(set(by_b) - set(by_a)), "eligible_objects": len(rows),
-        "recovered_by_both": sum(1 for r in rows if r[2] and r[3]),
-        "recovered_only_by_a": sum(1 for r in rows if r[2] and not r[3]),
-        "recovered_only_by_b": sum(1 for r in rows if r[3] and not r[2]),
-        "recovered_by_neither": sum(1 for r in rows if not r[2] and not r[3]),
+        "windows_only_b": sorted(set(by_b) - set(by_a)),
+        "paired_shared_eligibility": _paired(both),
+        "eligible_only_in_a": {"eligible_objects": len(only_a), "recovered_by_a": sum(only_a)},
+        "eligible_only_in_b": {"eligible_objects": len(only_b), "recovered_by_b": sum(only_b)},
+        "union_end_to_end_yield": {**_paired(union), "definition": "union of arm-eligible objects; ineligibility in an arm counts as not "
+                                                                   "delivered by it, not as a recovery failure"},
         "candidates_a": sum(by_a[w]["candidates_total"] for w in shared),
         "candidates_b": sum(by_b[w]["candidates_total"] for w in shared),
         "unresolved_a": sum(by_a[w]["candidates_unresolved"] for w in shared),
         "unresolved_b": sum(by_b[w]["candidates_unresolved"] for w in shared),
     }
+
+
+def p1_evidence_concentration(window_scores: list[dict]) -> dict:
+    """Dependence structure of the P1 evidence (the same eligible bright object-window rows P1 counts). Reporting only:
+    P1 treats rows as independent; repeated identities and concentration in few windows weaken that."""
+    per_window = {w["window_id"]: [o for o in w["objects"] if o["tier"] == "bright" and o["eligible"]] for w in window_scores}
+    rows = [o for v in per_window.values() for o in v]
+    windows_by_key: dict[str, int] = {}
+    for o in rows:
+        windows_by_key[o["key"]] = windows_by_key.get(o["key"], 0) + 1
+    counts = {w: len(v) for w, v in per_window.items() if v}
+    largest = max(counts.values(), default=0)
+    return {"eligible_bright_object_windows": len(rows),
+            "distinct_bright_identities": len(windows_by_key),
+            "distinct_bright_identities_recovered": len({o["key"] for o in rows if o["recovered_by_candidate"]}),
+            "identities_contributing_in_more_than_one_window": sum(1 for v in windows_by_key.values() if v > 1),
+            "windows_contributing": len(counts), "scored_windows": len(window_scores),
+            "largest_single_window_contribution": largest,
+            "largest_single_window_fraction": (largest / len(rows)) if rows else None,
+            "gate_input": False}

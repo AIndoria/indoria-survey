@@ -31,7 +31,10 @@ Revision-6/7 lifecycle and crash semantics of ``execute`` (revision 7: ONE canon
   ``MetadataUnavailable`` -> ``PRE-PIXEL-ATTEMPT.json`` state ``PRE_PIXEL_METADATA_UNAVAILABLE`` and ledger
   ``attempt_pre_pixel_ended``; a crash here leaves the attempt PRE_PIXEL. Either way the SAME attempt ID may execute
   again (fresh output directory, same frozen code and rules) because no benchmark pixel was requested;
-* selection shortfall -> terminal ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
+* revision 9: ``roster.SelectorFailure`` (the exact selector could not certify an answer) -> ``PRE_PIXEL_SELECTOR_FAILURE``,
+  no selection manifest, attempt stays PRE_PIXEL; it is never recorded as a shortfall;
+* selection shortfall (certified infeasibility over a certified-complete metadata pool) -> terminal
+  ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
 * ``pixels_opened``: the ledger event ``attempt_pixels_opened`` is durably appended (fsync), then the audit event
   ``pixels_opening``, BEFORE the first window worker starts; the ledger event records every selected window, exposure
   and field-night. From then on the attempt is SPENT and the FREEZE's prospective sample is consumed: a crash before the
@@ -49,6 +52,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -83,7 +87,7 @@ from indoria.discovery.governance import (  # noqa: F401
 from indoria.discovery.operations import OPS
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, TruthSeparationError, seal_arm_output, verify_seal
-from indoria.discovery.selection import SelectionRule, select_windows
+from indoria.discovery.selection import SelectionRule, SelectorFailure, select_windows
 from indoria.discovery.visual_spec import VISUAL
 from indoria.discovery.window_exec import ARMS, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
 
@@ -101,6 +105,16 @@ WINDOW_BOUND_FILES = ("geometry.json", "worker-result.json", "acquired-products.
 
 def _receipt_path(out: Path) -> Path:
     return Path(out) / "EXECUTE-RECEIPT.json"
+
+
+def write_bytes_durably(path: Path, body: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(body)
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.chmod(0o444)
+    os.replace(tmp, path)
 
 
 def visual_record_digest(record: dict) -> str:
@@ -165,9 +179,11 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                 attempt_ledger_id=ledger.ledger_id if ledger is not None else None)
     raw_dir = out / "metadata" / "raw"
 
-    def store(digest, body):
+    def store(digest, body):  # revision 9: every non-empty response, before it is parsed (error and overflow bodies included)
         raw_dir.mkdir(parents=True, exist_ok=True)
-        (raw_dir / f"{digest}.csv").write_bytes(body)
+        path = raw_dir / f"{digest}.body"
+        if not path.exists():  # content-addressed: an identical repeated response is the same file
+            write_bytes_durably(path, body)
 
     try:
         parsed, log = metadata.fetch_metadata(rule, metadata_transport, store, sleep=metadata_sleep)
@@ -178,10 +194,16 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     pool = metadata.canonical_pool(parsed.rows)
     pool_sha = metadata.sha256_json(pool)
     write_text(out / "metadata" / "pool.json", canonical(pool))
-    write_text(out / "metadata" / "log.json", canonical({"chunks": log, "rejected": parsed.rejected, "duplicates": parsed.duplicates, "pool_sha256": pool_sha}))
-    audit.event("metadata_pool", pool_sha256=pool_sha, rows=len(pool))
-    selection = select_windows(pool, freeze_sha, rule, excluded_exposure_ids=set(exposure_exclusions["exposure_ids"]),
-                               excluded_fields_nights={tuple(x) for x in exposure_exclusions["field_nights"]})
+    write_text(out / "metadata" / "log.json", canonical({"chunks": log, "rejected": parsed.rejected, "duplicates": parsed.duplicates, "pool_sha256": pool_sha,
+                                                          "completeness": {"method": metadata.CERTIFICATION_ID, "certified_chunks": len(log),
+                                                                           "certified_rows": sum(c["certified_rows"] for c in log)}}))
+    audit.event("metadata_pool", pool_sha256=pool_sha, rows=len(pool), certified_chunks=len(log))
+    try:
+        selection = select_windows(pool, freeze_sha, rule, excluded_exposure_ids=set(exposure_exclusions["exposure_ids"]),
+                                   excluded_fields_nights={tuple(x) for x in exposure_exclusions["field_nights"]})
+    except SelectorFailure as exc:  # the optimiser could not certify an answer: NOT a scientific shortfall, nothing is selected
+        audit.event("selector_failure", reason=str(exc)[:300])
+        return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_SELECTOR_FAILURE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
     selection["metadata_pool_sha256"] = pool_sha
     selection["exclusion_manifest_sha256"] = exposure_exclusions["sha256"]
     sel_sha = write_text(out / "selection" / "selection-manifest.json", canonical(selection), readonly=True)
