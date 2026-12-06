@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 
 import pytest
@@ -164,6 +165,31 @@ def test_one_uncertified_chunk_means_no_pool_at_all():
     with pytest.raises(metadata.MetadataUnavailable) as err:
         metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=lambda s: None)
     assert [c["certified"] for c in err.value.log] == [True, False]
+
+
+@pytest.mark.parametrize("order", [(9, 10), (10, 9)])
+def test_duplicates_keep_the_smallest_numeric_pid_in_either_order_and_across_chunks(order):
+    rows = [csv_row(pid, obsjd=2459800.6) for pid in order]
+    r = metadata.parse_metadata(votable(rows))
+    assert [x["pid"] for x in r.rows] == ["9"] and r.duplicates == [{"dropped": "10", "kept": "9"}]
+    bodies = iter([votable([rows[0]]), votable([rows[1]])])
+    result, _ = metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, next(bodies, votable([]))), lambda d, b: None)
+    assert [x["pid"] for x in result.rows] == ["9"] and result.duplicates == [{"dropped": "10", "kept": "9"}]
+
+
+def test_duplicate_resolution_is_order_independent_when_a_pid_also_repeats_on_another_product():
+    rows = [csv_row(10, obsjd=2459800.6), csv_row(9, obsjd=2459800.6), csv_row(10, obsjd=2459800.7), csv_row(11, obsjd=2459800.7)]
+    outcomes = set()
+    for order in itertools.permutations(rows):
+        r = metadata.parse_metadata(votable(list(order)))
+        outcomes.add((tuple((x["pid"], x["obsjd"]) for x in metadata.canonical_pool(r.rows)), tuple((d["dropped"], d["kept"]) for d in r.duplicates)))
+    assert outcomes == {((("9", "2459800.6000000"), ("10", "2459800.7000000")), (("10", "9"), ("11", "10")))}
+
+
+@pytest.mark.parametrize("field, value", [("maglimit", "NaN"), ("maglimit", "inf"), ("seeing", "nan"), ("obsjd", "inf")])
+def test_non_finite_numeric_values_are_rejected_rows(field, value):
+    r = metadata.parse_metadata(votable([csv_row(1, **{field: value}), csv_row(2, obsjd=2459800.6)]))
+    assert [x["pid"] for x in r.rows] == ["2"] and r.rejected[0]["reason"] == "non-finite numeric value"
 
 
 def test_exposure_exclusion_manifest_digest_is_stable(tmp_path):

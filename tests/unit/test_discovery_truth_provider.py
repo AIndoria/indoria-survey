@@ -8,6 +8,7 @@ import pytest
 from indoria.discovery.truth_provider import (
     ArtificialObjectProvider,
     SkybotTruthProvider,
+    certify_response,
     classify,
     skybot_all_classes_params,
 )
@@ -121,3 +122,48 @@ def test_provider_module_never_imports_discovery_front_end_code():
     tree = ast.parse(Path(tp.__file__).read_text())
     names = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
     assert not {m for m in names if m.startswith("indoria.discovery") and m not in ("indoria.discovery.truth", "indoria.discovery.operations")}
+
+
+# ------------------------------------------------------------------ identity must be unambiguous ----
+def _incomplete_truth(tmp_path, rows):
+    """Full path (fetch -> certify -> assemble) with ``rows`` returned for the first exposure only."""
+    prov, _ = provider(tmp_path, lambda k: rows if k == 0 else None)
+    truth = prov.query("w")
+    assert truth.coverage_complete is False and truth.coverage_certificate["coverage_complete"] is False
+    return truth
+
+
+@pytest.mark.parametrize("number", [0, -3, "0", "-1", "abc", "5.0", 1.5, True])
+def test_an_invalid_object_number_never_becomes_an_identity(tmp_path, number):
+    truth = _incomplete_truth(tmp_path, [row("2020 A1", number, 150.0, 20.0), row("2020 B2", number, 150.2, 20.1)])
+    assert truth.objects == ()
+
+
+@pytest.mark.parametrize("name", ["", "   ", None, "-", "None", 7])
+def test_rows_without_a_usable_designation_cannot_collapse_into_one_object(tmp_path, name):
+    truth = _incomplete_truth(tmp_path, [row(name, None, 150.0, 20.0), row(name, "", 150.2, 20.1)])
+    assert truth.objects == ()
+    absent = row("x", None, 150.0, 20.0)
+    del absent["Name"]
+    for bad in (absent, row("C/", None, 150.0, 20.0, cls="Comet"), row(name, None, 150.0, 20.0, cls="Comet")):
+        assert not certify_response(200, json.dumps([bad]).encode())["certified"]
+
+
+@pytest.mark.parametrize("first, second", [
+    (row("2020 A1", 5, 150.0, 20.0), row("2020 A1", 5, 150.2, 20.1)),
+    (row("2020 A1", 5, 150.0, 20.0), row("other", "5", 150.0, 20.0)),
+    (row("2020 C3", None, 150.0, 20.0), row("2020 C3 ", None, 150.0, 20.0, v=18.0)),
+    (row("121P", None, 150.0, 20.0, cls="Comet"), row("121P", None, 150.3, 20.0, cls="Comet")),
+])
+def test_differing_rows_for_one_identity_leave_the_exposure_uncertified_and_choose_neither(tmp_path, first, second):
+    truth = _incomplete_truth(tmp_path, [first, second, row("2021 Z9", None, 150.1, 20.0)])
+    assert [o.key for o in truth.objects] == ["prov:2021 Z9"]
+    assert any("conflicting_rows_for_identity" in f.get("error", "") for f in truth.coverage_certificate["failures"])
+
+
+def test_rows_identical_in_every_field_are_one_object_and_are_counted(tmp_path):
+    same = row("2020 A1", 5, 150.0, 20.0)
+    prov, _ = provider(tmp_path, lambda k: [same, dict(same)])
+    truth = prov.query("w")
+    assert truth.coverage_complete is True and [o.key for o in truth.objects] == ["num:5"]
+    assert len(truth.objects[0].positions) == len(EXPOSURES) and truth.coverage_certificate["exact_duplicate_rows_collapsed"] == len(EXPOSURES)

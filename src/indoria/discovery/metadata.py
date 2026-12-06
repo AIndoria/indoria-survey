@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
@@ -127,20 +128,22 @@ def certify_votable(body: bytes, *, maxrec: int = MAXREC) -> list[dict]:
     return rows
 
 
-def parse_metadata(body: bytes, *, into: ParseResult | None = None, seen: dict | None = None) -> ParseResult:
-    """Certify ``body`` (``UncertifiedResponse`` otherwise, with ``into`` untouched), then canonicalise its rows."""
-    return _canonicalise(certify_votable(body), into=into, seen=seen)
+def parse_metadata(body: bytes) -> ParseResult:
+    """Certify ``body`` (``UncertifiedResponse`` otherwise), canonicalise its rows and resolve duplicates."""
+    return resolve_duplicates(_canonicalise(certify_votable(body)))
 
 
-def _canonicalise(raw_rows: list[dict], *, into: ParseResult | None = None, seen: dict | None = None) -> ParseResult:
+def _canonicalise(raw_rows: list[dict], *, into: ParseResult | None = None) -> ParseResult:
+    """Append the valid rows, canonicalised, to ``into``; duplicates are resolved only once all rows are present."""
     out = into or ParseResult()
-    seen = seen if seen is not None else {}
     for raw in raw_rows:
         try:
             row = {c: raw[c].strip() for c in COLUMNS}
             if any(v == "" for v in row.values()):
                 raise ValueError("empty required value")
             typed = {c: NUMERIC[c](row[c]) if c in NUMERIC else row[c] for c in COLUMNS}
+            if any(isinstance(v, float) and not math.isfinite(v) for v in typed.values()):  # "nan" would pass the quality filters
+                raise ValueError("non-finite numeric value")
             if len(row["filefracday"]) != 14 or not row["filefracday"].isdigit():
                 raise ValueError("malformed filefracday")
             if not (0 <= typed["ra"] < 360 and -90 <= typed["dec"] <= 90) or typed["seeing"] <= 0:
@@ -154,18 +157,27 @@ def _canonicalise(raw_rows: list[dict], *, into: ParseResult | None = None, seen
                      "seeing": f"{typed['seeing']:.6f}", "maglimit": f"{typed['maglimit']:.6f}",
                      "obsjd": f"{typed['obsjd']:.7f}", "obsdate": row["obsdate"], "ra": f"{typed['ra']:.7f}",
                      "dec": f"{typed['dec']:.7f}", "filefracday": row["filefracday"]}
-        key = (canonical["field"], canonical["ccdid"], canonical["qid"], canonical["obsjd"])
-        kept = seen.get(key) or seen.get(("pid", canonical["pid"]))
-        if kept is not None:
-            winner = min(kept["pid"], canonical["pid"])  # deterministic: smallest pid wins
-            out.duplicates.append({"dropped": max(kept["pid"], canonical["pid"]), "kept": winner})
-            if canonical["pid"] < kept["pid"]:
-                out.rows[out.rows.index(kept)] = canonical
-                seen[key] = seen[("pid", canonical["pid"])] = canonical
-            continue
-        seen[key] = seen[("pid", canonical["pid"])] = canonical
         out.rows.append(canonical)
     return out
+
+
+def resolve_duplicates(result: ParseResult) -> ParseResult:
+    """One row per (field, ccdid, qid, obsjd) and per ``pid``, independent of input order: rows are taken in ascending
+    NUMERIC ``pid`` order (equal pids by their canonical column values) and a row is dropped if an already kept row
+    holds its (field, ccdid, qid, obsjd) or, failing that, its ``pid``."""
+    by_key: dict[tuple, dict] = {}
+    by_pid: dict[str, dict] = {}
+    kept_rows = []
+    for row in sorted(result.rows, key=lambda r: (int(r["pid"]), tuple(r[c] for c in COLUMNS))):
+        key = (row["field"], row["ccdid"], row["qid"], row["obsjd"])
+        kept = by_key.get(key) or by_pid.get(row["pid"])
+        if kept is not None:
+            result.duplicates.append({"dropped": row["pid"], "kept": kept["pid"]})
+            continue
+        by_key[key] = by_pid[row["pid"]] = row
+        kept_rows.append(row)
+    result.rows = kept_rows
+    return result
 
 
 def canonical_pool(rows: list[dict]) -> list[dict]:
@@ -199,7 +211,7 @@ def fetch_metadata(rule, transport, raw_store, *, policy=None, sleep=None) -> tu
 
     policy = policy or ops.OPS.irsa_tap_metadata
     sleep = sleep or time.sleep
-    result, seen, log = ParseResult(), {}, []
+    result, log = ParseResult(), []
     for jd0, jd1 in jd_chunks(rule):
         adql = build_adql(rule, jd0, jd1)
         attempts, certified = [], None
@@ -238,5 +250,5 @@ def fetch_metadata(rule, transport, raw_store, *, policy=None, sleep=None) -> tu
         if certified is None:
             raise MetadataUnavailable(f"metadata chunk {jd0} not certified complete after {len(attempts)} attempt(s) "
                                       f"(last status {last['status']}: {last.get('error', '')})"[:300], log)
-        _canonicalise(certified, into=result, seen=seen)
-    return result, log
+        _canonicalise(certified, into=result)
+    return resolve_duplicates(result), log

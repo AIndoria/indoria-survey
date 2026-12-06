@@ -19,9 +19,14 @@ Frozen semantics
   non-200/204 status sets it False. A provider returning normally never implies completeness.
   Revision 6: certification is per exposure (``certify_response``, pure); requests run under the frozen
   ``operations.OPS.skybot_truth`` policy; governed finalize persists and resumes per exposure (finalization.py).
-* Objects are classified ``numbered_asteroid`` (Num present), ``provisional_asteroid`` (no Num),
-  ``comet`` (Class contains "comet" or designation starts C/ P/ D/ X/ I/). Planets are retained as
-  context but are not scored as movers (``kind`` rejects them; they are listed in the certificate).
+* Objects are classified ``numbered_asteroid`` (``Num`` is a positive integer), ``provisional_asteroid``
+  (``Num`` absent, null or blank, with a usable ``Name``), ``comet`` (Class contains "comet" or designation starts
+  C/ P/ D/ X/ I/ A/; identified by a usable ``Name``). Planets are retained as context but are not scored as movers
+  (``kind`` rejects them; they are listed in the certificate).
+* Identity (revision 9, amendment 1): an exposure is never certified if a row has no stable supported identity (a
+  present but zero, negative or malformed ``Num``; a name-based identity without a usable ``Name``) or if differing
+  rows resolve to one identity. Conflicting identities contribute no position. Rows identical in every field are one
+  row; their number is recorded.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +48,7 @@ SKYBOT_URL = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 FOOTPRINT_MARGIN_DEG = 0.05
 MAX_REQUESTS_PER_WINDOW = 12
 COMET_PREFIXES = ("C/", "P/", "D/", "X/", "I/", "A/")
+PLACEHOLDER_NAMES = ("none", "null", "nan", "n/a", "unknown")
 
 
 def skybot_all_classes_params(epoch_utc: Time, ra: float, dec: float, radius_deg: float) -> list[tuple[str, str]]:
@@ -67,16 +74,38 @@ def _parse_dec(item: dict) -> float:
     return sign * (abs(float(parts[0])) + float(parts[1]) / 60 + float(parts[2]) / 3600)
 
 
-def classify(item: dict) -> tuple[str, str, str]:
-    """(kind, key, designation)."""
+def _object_number(item: dict) -> int | None:
+    """The positive object number, ``None`` if the row carries none; a present but invalid value raises."""
     num = item.get("Num")
-    name = str(item.get("Name", "")).strip()
+    if num is None or (isinstance(num, str) and not num.strip()):
+        return None
+    if isinstance(num, str) and re.fullmatch(r"[0-9]+", num.strip()):
+        num = int(num.strip())
+    if isinstance(num, bool) or not isinstance(num, int) or num <= 0:
+        raise ValueError(f"invalid object number {item.get('Num')!r}")
+    return num
+
+
+def _usable_designation(name: str) -> str:
+    """``name`` (stripped) if it can identify an object, else raise."""
+    body = next((name[len(p):] for p in COMET_PREFIXES if name.startswith(p)), name)
+    if not any(c.isalnum() for c in body) or name.casefold() in PLACEHOLDER_NAMES:
+        raise ValueError(f"no usable designation: {name!r}")
+    return name
+
+
+def classify(item: dict) -> tuple[str, str, str]:
+    """(kind, key, designation). Raises ``ValueError`` when no stable supported identity can be established."""
+    raw_name = item.get("Name")
+    name = raw_name.strip() if isinstance(raw_name, str) else ""
     cls = str(item.get("Class", "")).lower()
-    numbered = isinstance(num, int) and num > 0 or (isinstance(num, str) and num.strip().isdigit())
     if "comet" in cls or name.startswith(COMET_PREFIXES):
+        name = _usable_designation(name)
         return "comet", f"comet:{name}", name
-    if numbered:
-        return "numbered_asteroid", f"num:{int(num)}", str(int(num))
+    number = _object_number(item)
+    if number is not None:
+        return "numbered_asteroid", f"num:{number}", str(number)
+    name = _usable_designation(name)
     return "provisional_asteroid", f"prov:{name}", name
 
 
@@ -96,8 +125,10 @@ def certify_response(status, body: bytes) -> dict:
     """Pure, deterministic certification of one exposure's response (revision 6).
 
     Certified iff HTTP 204 with an empty body, or HTTP 200 whose body is a JSON array in which every row is either a
-    planet/satellite/star context row or a minor-body row with a valid position. Returns {"certified", "reason",
-    "objects": [(key, kind, designation, ra, dec, vmag, err)], "context": [...], "row_failures": [...]}."""
+    planet/satellite/star context row or a minor-body row with a valid position and a stable identity (``classify``),
+    and no two differing rows share an identity. Rows identical in every field count once. Returns {"certified",
+    "reason", "objects": [(key, kind, designation, ra, dec, vmag, err)], "context": [...], "row_failures": [...],
+    "duplicate_rows_collapsed"}; an identity with conflicting rows appears in no object."""
     if status == 204 and not body:
         return {"certified": True, "reason": "http_204_empty", "objects": [], "context": [], "row_failures": []}
     if status != 200:
@@ -109,6 +140,9 @@ def certify_response(status, body: bytes) -> dict:
     except (ValueError, TypeError) as err:
         return {"certified": False, "reason": f"unparsable_response:{err}"[:300], "objects": [], "context": [], "row_failures": []}
     objects, context, failures = [], [], []
+    seen: dict[str, str] = {}  # identity -> canonical text of its first row
+    conflicting: set[str] = set()
+    duplicates = 0
     for item in rows:
         try:
             if not isinstance(item, dict):
@@ -121,16 +155,28 @@ def certify_response(status, body: bytes) -> dict:
             if not (math.isfinite(ra) and math.isfinite(dec) and 0 <= ra < 360 and -90 <= dec <= 90):
                 raise ValueError("position out of range")
             kind, key, designation = classify(item)
+            text = json.dumps(item, sort_keys=True)
         except Exception as err:  # a row we cannot use makes the exposure uncertified
             failures.append({"error": f"unusable_row:{err}", "row": str(item)[:200]})
             continue
+        if key in seen:
+            if seen[key] == text:
+                duplicates += 1
+            else:
+                conflicting.add(key)
+                failures.append({"error": f"conflicting_rows_for_identity:{key}"[:300], "row": str(item)[:200]})
+            continue
+        seen[key] = text
         v, e = item.get("VMag (mag)"), item.get("Err (arcsec)")
         vmag = float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None
         err = float(e) if isinstance(e, (int, float)) and math.isfinite(float(e)) else None
         objects.append((key, kind, designation, ra, dec, vmag, err))
+    objects = [o for o in objects if o[0] not in conflicting]  # never choose between conflicting positions
     if failures:
-        return {"certified": False, "reason": "unusable_rows", "objects": objects, "context": context, "row_failures": failures}
-    return {"certified": True, "reason": "http_200_complete", "objects": objects, "context": context, "row_failures": []}
+        return {"certified": False, "reason": "unusable_rows", "objects": objects, "context": context, "row_failures": failures,
+                "duplicate_rows_collapsed": duplicates}
+    return {"certified": True, "reason": "http_200_complete", "objects": objects, "context": context, "row_failures": [],
+            "duplicate_rows_collapsed": duplicates}
 
 
 class SkybotTruthProvider:
@@ -244,7 +290,7 @@ class SkybotTruthProvider:
         complete = (not prov.failures) and len(info["exposures"]) > 0 and all(
             ex.get("cone") is not None and (results.get(ex["exposure_id"]) or {}).get("cert", {}).get("certified") for ex in info["exposures"])
         certificate = {
-            "provider": "skybot-imcce-allclasses-per-exposure-footprint-cone-v3", "url": SKYBOT_URL,
+            "provider": "skybot-imcce-allclasses-per-exposure-footprint-cone-v4", "url": SKYBOT_URL,
             "exposures_queried": len(info["exposures"]), "requests": prov.requests, "failures": prov.failures,
             "objects_total": len(objects),
             "objects_by_kind": {k: sum(1 for o in objects if o.kind == k) for k in ("numbered_asteroid", "provisional_asteroid", "comet")},
@@ -253,7 +299,9 @@ class SkybotTruthProvider:
                                           if ex.get("cone") else None) for ex in info["exposures"]},
             "positional_error_arcsec_gt_2": sorted(o.key for o in objects if o.uncertainty_arcsec and o.uncertainty_arcsec > 2.0),
             "truncation": "none: all rows of every response are retained",
-            "certification": "per exposure: HTTP 204 empty, or HTTP 200 JSON array whose every row is usable (certify_response)",
+            "exact_duplicate_rows_collapsed": sum((results.get(ex["exposure_id"]) or {}).get("cert", {}).get("duplicate_rows_collapsed", 0)
+                                                  for ex in info["exposures"]),
+            "certification": "per exposure: HTTP 204 empty, or HTTP 200 JSON array whose every row is usable and unambiguously identified (certify_response)",
             "coverage_complete": bool(complete),
         }
         return WindowTruth(window_id, tuple(objects), times, inside, ("skybot-imcce",), bool(complete), certificate)
