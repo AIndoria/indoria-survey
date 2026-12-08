@@ -29,7 +29,8 @@ source on the candidate's least-squares fitted track has moved at least ``AP_R +
 (the packet's fixed aperture radius plus that exposure's seeing FWHM) from the row's own-epoch position:
 ``track_speed_px_min * |t_epoch - t_own| >= clearance``. A static source never moves, so genuine chains (whose fitted track
 passes between *different* static sources) are unaffected whenever the fitted track is fast enough for the epochs to clear.
-Packets without the ``cleared_*`` fields are read with the v1 rule.
+Packets without the ``cleared_*`` fields are read with the v1 rule. If fewer rows than ``static_rows_required`` have at least ``min_other_epochs`` cleared
+epochs (a slow fitted track), the predicate can never return True, so the result is ``NOT_EVALUABLE`` / ``insufficient_cleared_epochs``, not a definite False.
 
 One-way semantics (acceptance P2): an objective stationary chain among the unresolved candidates hard-fails P2 whatever
 any human label says; a human ``stationary_chain`` label adds a hard failure; a human label can never weaken the
@@ -122,9 +123,15 @@ def evaluate(summary_rows: list[dict], rule: StationaryRule = RULE) -> dict:
     verdicts = [(r["row"], *row_is_static(r, rule)) for r in measured]
     m, s = len(measured), sum(1 for _, ok, _ in verdicts if ok)
     needed = max(rule.min_static_rows, math.ceil(rule.min_static_fraction * m)) if m else None
+    v2 = any("cleared_epochs_measured" in r for r in measured)
+    decidable = sum(1 for r in measured if (r.get("cleared_epochs_measured") or 0) >= rule.min_other_epochs) if v2 else None
+    rows = [{"row": r, "static": ok, "reason": why} for r, ok, why in verdicts]
+    if v2 and m >= rule.min_measured_rows and decidable < needed:  # the predicate can never establish stationarity: not evidence of "not stationary"
+        return {"status": "NOT_EVALUABLE", "objective_stationary_chain": None, "reason": "insufficient_cleared_epochs", "measured_rows": m,
+                "decidable_rows": decidable, "static_rows": s, "static_rows_required": needed, "rows": rows}
     flagged = bool(m >= rule.min_measured_rows and s >= needed)
-    return {"status": "EVALUATED", "objective_stationary_chain": flagged, "measured_rows": m, "static_rows": s, "static_rows_required": needed,
-            "rows": [{"row": r, "static": ok, "reason": why} for r, ok, why in verdicts]}
+    return {"status": "EVALUATED", "objective_stationary_chain": flagged, "measured_rows": m, "decidable_rows": decidable, "static_rows": s,
+            "static_rows_required": needed, "rows": rows}
 
 
 def not_evaluable(reason: str) -> dict:

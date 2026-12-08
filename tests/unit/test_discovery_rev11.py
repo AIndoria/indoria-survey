@@ -27,13 +27,16 @@ def _v1(rows):
 def test_rev10_arm_b_slow_bright_mover_is_stationary_under_v1_but_not_v2():
     assert stationary.evaluate(_v1(REV10_ARM_B_628F5790))["objective_stationary_chain"] is True  # the Rev-10 finding, unchanged reading
     ev = stationary.evaluate(REV10_ARM_B_628F5790)
-    assert ev["objective_stationary_chain"] is False and ev["static_rows"] == 0
+    assert ev["objective_stationary_chain"] is None and ev["status"] == "NOT_EVALUABLE" and ev["reason"] == "insufficient_cleared_epochs"
+    assert ev["static_rows"] == 0 and ev["decidable_rows"] == 0 and ev["measured_rows"] == 5 and ev["static_rows_required"] == 4
     assert {r["reason"] for r in ev["rows"]} == {"too_few_cleared_epochs"}
 
 
-def test_rev10_arm_a_candidate_stays_non_stationary():
+def test_rev10_arm_a_candidate_is_not_evaluable_under_v2():
     assert stationary.evaluate(_v1(REV10_ARM_A_CA020D37))["objective_stationary_chain"] is False
-    assert stationary.evaluate(REV10_ARM_A_CA020D37)["objective_stationary_chain"] is False
+    ev = stationary.evaluate(REV10_ARM_A_CA020D37)  # geometry cannot decide: not evaluable rather than a definite False
+    assert ev["objective_stationary_chain"] is None and ev["status"] == "NOT_EVALUABLE" and ev["reason"] == "insufficient_cleared_epochs"
+    assert ev["static_rows"] == 0 and ev["decidable_rows"] == 0
 
 
 def _row(r, n_cleared, k, own, other):
@@ -81,3 +84,43 @@ def test_packet_rows_carry_clearance_and_a_constructed_static_chain_is_still_fla
     rows = build_candidate_packet(exposures, result, cand, tmp_path)["rows"]
     assert all("cleared_epochs_measured" in r and r["track_speed_px_min"] > 0 for r in rows)
     assert stationary.evaluate(rows)["objective_stationary_chain"] is True
+
+
+SLOW_MINUTES = (0, 2, 4, 6, 20)  # Rev-10-like cadence: four exposures within ~6 minutes, a fifth at ~20
+SLOW_TRACK = (800.0, 700.0, 0.30, 0.15)
+
+
+def _slow_candidate_rows(tmp_path, **window_kw):
+    exposures, _ = make_window(n_stars=40, seed=11, minutes=SLOW_MINUTES, **window_kw)
+    ordered = sorted(exposures, key=lambda e: e.midpoint_tai_mjd)
+    ref = ordered[0]
+    x0, y0, vx, vy = SLOW_TRACK
+    sky = [[float(v) for v in ref.wcs.pixel_to_world_values(x0 + vx * t, y0 + vy * t)] for t in SLOW_MINUTES]
+    cand = {"candidate_id": "slowtrack", "member_detection_ids": [], "member_sky_icrs_deg": sky,
+            "member_exposure_ids": [e.exposure_id for e in ordered]}
+    return build_candidate_packet(exposures, run_arm_a(exposures), cand, tmp_path)["rows"]
+
+
+def test_slow_mover_packet_is_stationary_under_v1_and_cleared_epoch_counts_match_rev10(tmp_path):
+    rows = _slow_candidate_rows(tmp_path, movers=[(800, 700, 0.30, 0.15, 60000.0)])
+    assert stationary.evaluate(_v1(rows))["static_rows"] >= 4  # v1 mistakes the mover's own persisting light for a static source
+    ev = stationary.evaluate(rows)
+    assert [r["cleared_epochs_measured"] for r in rows] == [1, 1, 0, 0, 2]
+    assert ev["static_rows"] == 0 and ev["objective_stationary_chain"] is not True
+
+
+def test_slow_static_chain_is_flagged_by_v1_and_not_evaluable_under_v2(tmp_path):
+    x0, y0, vx, vy = SLOW_TRACK
+    rows = _slow_candidate_rows(tmp_path, movers=[], extra_static=[(x0 + vx * t, y0 + vy * t, 12000.0) for t in SLOW_MINUTES])
+    assert stationary.evaluate(_v1(rows))["objective_stationary_chain"] is True
+    ev = stationary.evaluate(rows)
+    assert ev["objective_stationary_chain"] is None and ev["status"] == "NOT_EVALUABLE" and ev["reason"] == "insufficient_cleared_epochs"
+
+
+def test_not_evaluable_never_replaces_true_and_v1_rows_have_no_decidable_count():
+    rows = [_row(r, 4, 4, 100.0, 98.0) for r in range(1, 6)]
+    ev = stationary.evaluate(rows)
+    assert ev["status"] == "EVALUATED" and ev["objective_stationary_chain"] is True and ev["decidable_rows"] == 5
+    assert stationary.evaluate(_v1(rows))["decidable_rows"] is None
+    few = stationary.evaluate(rows[:2])  # fewer than min_measured_rows: unchanged EVALUATED False
+    assert few["status"] == "EVALUATED" and few["objective_stationary_chain"] is False
