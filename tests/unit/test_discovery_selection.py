@@ -70,7 +70,7 @@ def test_shortfall_stops_inconclusive_without_backfilling_another_stratum():
 def test_frozen_rule_is_24_windows_of_five_4_4_16_and_any_shortfall_fails_before_pixels():
     rule = SelectionRule()
     assert rule.n_windows == 24 and rule.window_exposures == 5 and rule.galactic_targets == (4, 4, 16) and\
-        (rule.date_start_utc, rule.date_end_utc) == ("2024-01-01", "2025-12-31") and rule.max_abs_ecliptic_latitude_deg == 15.0 and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
+        (rule.date_start_utc, rule.date_end_utc) == ("2020-02-02", "2021-12-30") and rule.max_abs_ecliptic_latitude_deg == 15.0 and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
     rows = _meta(seed=3, fields=600)
     full = select_windows(rows, "s", _loose())
     assert full["status"] == "SELECTED" and full["stratum_counts_selected"] == {"0": 4, "1": 4, "2": 16}

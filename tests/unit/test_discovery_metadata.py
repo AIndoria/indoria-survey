@@ -26,8 +26,8 @@ def test_adql_pins_endpoint_columns_and_constraints():
 
 
 def test_chunks_cover_the_frozen_date_range_exactly_once():
-    chunks = metadata.jd_chunks(SelectionRule())  # revision 9: 2024-01-01 .. 2025-12-31 (formatting only; nothing is queried)
-    assert chunks[0][0] == pytest.approx(2460310.5) and chunks[-1][1] == pytest.approx(2461041.5)
+    chunks = metadata.jd_chunks(SelectionRule())  # revision 10: 2020-02-02 .. 2021-12-30 (formatting only; nothing is queried)
+    assert chunks[0][0] == pytest.approx(2458881.5) and chunks[-1][1] == pytest.approx(2459579.5)
     assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:], strict=False))
 
 

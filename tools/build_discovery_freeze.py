@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 9) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 10; includes the revision-9 amendment-1 repairs) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -86,7 +86,7 @@ def main() -> None:
     consumed, ledgers_checked = consumed_prior_samples(json.loads(args.supersedes), json.loads(Path(args.exclusions).read_text()))
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v9",
+        "schema": "indoria-discovery-preexecution-freeze-v10",
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -263,7 +263,7 @@ def main() -> None:
         "governance_v9": {
             "design": {"windows": SelectionRule().n_windows, "exposures_per_window": SelectionRule().window_exposures,
                        "galactic_targets": list(SelectionRule().galactic_targets), "metadata_domain": [SelectionRule().date_start_utc, SelectionRule().date_end_utc],
-                       "development_only_domain": ["2022-01-01", "2023-12-31"]},
+                       "development_only_domains": [["2022-01-01", "2023-12-31"], ["2024-01-01", "2025-12-31"]]},
             "exact_selection": {"method_id": roster.METHOD_ID, "solver": "scipy.optimize.milp (HiGHS), mip_rel_gap 0", "time_limit_seconds_per_solve": roster.SOLVE_TIME_LIMIT_SECONDS,
                                 "hard_constraints": ["exact galactic targets", "max one window per field", "max one window per Palomar night", "all frozen eligibility filters and exclusions"],
                                 "objective": ["1: maximum number of distinct (galactic, seeing, depth, cadence) cells",
@@ -285,6 +285,44 @@ def main() -> None:
             "reporting_only": ["arm_comparison.paired_shared_eligibility / eligible_only_in_a / eligible_only_in_b / union_end_to_end_yield", "p1_evidence_concentration"],
             "carried_forward_evidence": {"items": ["development regression summary", "provider validation", "visual demo summary", "stationary predicate validation", "retrospective comparison", "power rationale (Rev-6 history)"],
                                          "status": "produced with six-exposure development windows and, for truth, the first-exposure cone; historical context only, not validation of revision 9"},
+        },
+        "governance_v9_amendment_1": {
+            "truth_identity": {"provider_id": "skybot-imcce-allclasses-per-exposure-footprint-cone-v4",
+                               "numbered": "Num absent/null/blank -> unnumbered; a present Num must be a positive integer (JSON int or ASCII digits); zero, negative, boolean, fractional or non-digit Num uncertifies the exposure",
+                               "name_based": "unnumbered rows and comets need a usable Name (a letter or digit beyond any comet prefix; not none/null/nan/n/a/unknown)",
+                               "duplicates": "rows equal in every field count once (exact_duplicate_rows_collapsed); any difference under one identity uncertifies the exposure and contributes no position"},
+            "metadata_duplicates": "resolved once after all chunks, ascending NUMERIC pid, independent of input order; non-finite numeric values (NaN, inf) are rejected rows",
+        },
+        "governance_v10": {
+            "reason": "revision 9 amendment 1 ended in a certified selection shortfall (0 / 0 / 50 candidates by Galactic stratum, at most 7 selectable) before any pixel was opened; 2022-2023 and 2024-2025 metadata are exposed and development-only",
+            "design_unchanged": ["24 windows", "five exposures", "4 / 4 / 16 Galactic allocation", "|beta| <= 15 deg", "one window per field and per Palomar night", "quality/filter/CCD/quadrant requirements",
+                                 "selected adjacent gaps 2-40 min", "selected span 20-120 min", "exposure exclusion manifest V6", "P1/P2/P3/P4/P5 thresholds and gates", "roster architecture (exact 4/4/16, diversity, seeded tie-break)"],
+            "metadata_domain": {"utc_dates": [SelectionRule().date_start_utc, SelectionRule().date_end_utc],
+                                "chosen_from": "provenance records only; the metadata availability of this interval was not queried or inspected",
+                                "provenance_inventory_planning_commit": "af6b4f68fe25dfa782c7a674d8b32eb004e134f6",
+                                "inventory_path": "reports/evidence/phase07/metadata-interval-provenance-inventory/INVENTORY.md",
+                                "margins": "Phase-05 population ended at UTC < 2020-02-01 and the 2022 development domain begins 2022-01-01 UTC; the night key changes at 19:47 UTC, so these dates are nights 2020-02-01 .. 2021-12-29 and exactly one unqueried night key lies between each pair of domains (tested)",
+                                "survey_phase": "the interval spans the ZTF-I to ZTF-II transition around December 2020; no phase quota and no phase-dependent selection; composition is reported only",
+                                "development_only": ["2022-2023", "2024-2025"]},
+            "window_construction": {
+                "rule_id": SELECTION_RULE_ID,
+                "unit": "one candidate window per (field, CCD, quadrant, Palomar night) group",
+                "eligible_rows": "all frozen row filters (filter, image type, infobits, seeing, maglimit, UTC date domain) and the exposure exclusion manifest are applied FIRST; an excluded exposure leaves its group; a group on an excluded (field, night) is dropped",
+                "order": "eligible rows sorted by (obsjd as an exact integer in 1e-7 day, numeric expid)",
+                "tuple": "the lexicographically earliest index tuple i1 < ... < i5 (lexicographic in the sorted order, i.e. earliest first exposure, then earliest second, ...) such that every adjacent SELECTED gap is in [2, 40] min and the selected span t[i5]-t[i1] is in [20, 120] min, limits inclusive; the selected rows need not be adjacent in the group",
+                "arithmetic": "exact integers (1 unit = 1e-7 s; limits converted exactly); no floating-point comparison decides a boundary",
+                "algorithm": "selection.earliest_feasible_tuple: for each start in ascending order a backward pass marks, per tuple position, the indices that can still complete a valid tuple (bisect over sorted feasible times); a forward greedy walk takes the smallest feasible index at each position; exact, no backtracking, no enumeration of combinations; the first feasible start is the earliest first element; verified against the brute-force definition on random groups",
+                "one_per_group": "one deterministic cadence opportunity per group; later feasible tuples in a long stare are not enumerated",
+                "inputs_not_used": ["truth", "pixels", "detections", "candidate counts", "known-object density", "roster diversity", "downstream outcomes"],
+                "window_key": "field:ccdid:qid:first_expid (unchanged form)",
+                "window_fields_added": ["group_eligible_exposures", "tuple_positions_in_group"]},
+            "roster": "revision-9 roster.select_roster unchanged; its items are now the constructed windows (one per group)",
+            "reporting_only": {"selection_manifest_keys": ["composition_of_selected_windows", "composition_of_candidate_windows"],
+                               "content": "windows by calendar year, month and survey-phase context (boundary 2020-12-01, a label only), distinct fields and nights, Galactic/seeing/depth/cadence strata, median seeing/maglimit/gap, span range",
+                               "p1_evidence_concentration": "unchanged, reporting only",
+                               "no_new_thresholds": True},
+            "interpretation_limits": ["a prospective PASS supports the already-defined aggregate benchmark claim for the selected roster",
+                                      "it does not establish equal performance by Galactic stratum or between ZTF survey phases, a population-wide survey recovery rate, or formal independence of object-window appearances"],
         },
         "execution_authorised": False,
     }

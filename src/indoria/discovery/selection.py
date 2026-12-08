@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN, Decimal
 
 import numpy as np
 from astropy import units as u
@@ -18,7 +19,9 @@ from astropy.time import Time
 
 from indoria.discovery.roster import METHOD_ID, Item, SelectorFailure, select_roster
 
-SELECTION_RULE_ID = "indoria-fresh-window-selection-v4"
+SELECTION_RULE_ID = "indoria-fresh-window-selection-v5"
+# Reporting context only (never a selection input): the ZTF-I to ZTF-II transition is "around December 2020".
+REPORTING_PHASE_BOUNDARY = "2020-12-01"
 # Palomar (ZTF, MPC I41) geodetic east longitude. The observing-night key is the local-mean-solar-time calendar date of
 # the evening on which a night starts: key = floor(JD_utc + PALOMAR_EAST_LONGITUDE_DEG / 360), rendered as the UTC
 # calendar date of that JD integer (JD n is 12:00 UTC of that date). The key changes at local mean noon
@@ -30,9 +33,12 @@ PALOMAR_EAST_LONGITUDE_DEG = -116.8650
 @dataclass(frozen=True)
 class SelectionRule:
     filtercode: str = "zr"
-    # revision 9: the prospective metadata domain. 2022-2023 availability was observed by revision 8 and is development-only.
-    date_start_utc: str = "2024-01-01"
-    date_end_utc: str = "2025-12-31"
+    # revision 10: the prospective metadata domain, chosen from provenance records only (planning commit af6b4f68fe25dfa782c7a674d8b32eb004e134f6).
+    # 2022-2023 (revision 8) and 2024-2025 (revision 9A1) metadata were queried and are development-only. UTC dates; the selection
+    # night key changes at 19:47 UTC, so these dates are nights 2020-02-01 .. 2021-12-29: one unqueried night remains on each side of the
+    # Phase-05 population (UTC < 2020-02-01) and of the 2022-01-01 development domain.
+    date_start_utc: str = "2020-02-02"
+    date_end_utc: str = "2021-12-30"
     require_infobits_zero: bool = True
     seeing_arcsec_min: float = 1.5
     seeing_arcsec_max: float = 4.0
@@ -71,9 +77,81 @@ def ecliptic_beta_deg(ra: float, dec: float) -> float:
     return float(SkyCoord(ra * u.deg, dec * u.deg).barycentrictrueecliptic.lat.deg)
 
 
+TICKS_PER_DAY = 10 ** 7  # canonical pool ``obsjd`` has exactly seven decimals
+SECONDS_PER_DAY = 86400
+# Cadence arithmetic is exact: a time is an integer number of 1e-7 day, scaled by 86400 so that one unit is 1e-7 s
+# and every frozen limit (minutes) is an integer in that unit. No floating-point comparison decides a boundary.
+UNITS_PER_MINUTE = 60 * TICKS_PER_DAY
+
+
+def jd_units(obsjd) -> int:
+    """Exact integer time (1e-7 s) of a decimal ``obsjd`` string; more than seven decimals are rounded half-even once."""
+    ticks = int(Decimal(str(obsjd)).scaleb(7).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+    return ticks * SECONDS_PER_DAY
+
+
+def _limit(minutes: float) -> int:
+    return int((Decimal(str(minutes)) * UNITS_PER_MINUTE).to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
+def earliest_feasible_tuple(units: list[int], k: int, gap_min: int, gap_max: int, span_min: int, span_max: int) -> list[int] | None:
+    """Revision 10: the lexicographically earliest index tuple ``i1 < ... < ik`` over times sorted ascending, such that every
+    adjacent SELECTED gap is in ``[gap_min, gap_max]`` and the selected span ``t[ik] - t[i1]`` is in ``[span_min, span_max]``
+    (all integers in one unit; limits inclusive). Lexicographic order is the order of the index vector, which is the order of
+    ``(obsjd, expid)`` because the rows are sorted by it. ``None`` if no tuple exists.
+
+    Exact and polynomial, no enumeration of combinations. For each start ``s`` in ascending order (the first feasible start is
+    the lexicographically smallest first element) a backward pass marks, for each position ``c`` in the tuple, the indices that
+    can occupy it and still complete a valid tuple (``F[k]``: indices whose span from ``s`` is in range; ``F[c]``: indices having
+    a successor in ``F[c+1]`` within the gap limits); then a forward greedy walk takes, at every step, the smallest feasible
+    index. The sets are exact, so the greedy walk never backtracks."""
+    from bisect import bisect_left, bisect_right
+
+    n = len(units)
+    if k < 2 or any(units[i] > units[i + 1] for i in range(n - 1)):
+        raise ValueError("units must be ascending and k >= 2")
+    for s in range(n - k + 1):
+        if units[-1] - units[s] < span_min:
+            return None  # later starts only shrink the available span
+        stop = bisect_right(units, units[s] + span_max)
+        top = [j for j in range(s + 1, stop) if units[j] - units[s] >= span_min]
+        sets = {k: top}
+        for c in range(k - 1, 1, -1):
+            nxt = [units[m] for m in sets[c + 1]]
+            cur = []
+            for j in range(s + 1, stop):
+                pos = bisect_left(nxt, units[j] + gap_min)
+                if pos < len(nxt) and nxt[pos] <= units[j] + gap_max:
+                    cur.append(j)
+            sets[c] = cur
+        chain, prev, ok = [s], s, True
+        for c in range(2, k + 1):
+            pick = next((j for j in sets[c] if j > prev and gap_min <= units[j] - units[prev] <= gap_max), None)
+            if pick is None:
+                ok = False
+                break
+            chain.append(pick)
+            prev = pick
+        if ok:
+            return chain
+    return None
+
+
+def _month_phase(night: str) -> tuple[str, str, str]:
+    """Reporting-only labels for a Palomar night key: calendar year, year-month, survey-phase context (never a selection input)."""
+    return night[:4], night[:7], ("before_" if night < REPORTING_PHASE_BOUNDARY else "from_") + REPORTING_PHASE_BOUNDARY
+
+
 def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_exposure_ids: set[str],
                             excluded_fields_nights: set[tuple[str, str]]) -> list[dict]:
-    """Group metadata rows into windows of ``window_exposures`` consecutive exposures."""
+    """Revision 10: one candidate window per (field, CCD, quadrant, Palomar night) group.
+
+    Row eligibility (filter, image type, infobits, seeing, maglimit, UTC date domain) and the exposure exclusions are applied
+    first: an excluded exposure is removed from its group (it can no longer be selected) and a group on an excluded
+    (field, night) is dropped. The eligible rows are sorted by ``(obsjd, expid)`` and ``earliest_feasible_tuple`` picks the
+    group's single window: the lexicographically earliest ``window_exposures`` rows whose adjacent selected gaps and selected
+    span meet the frozen limits. The selected rows need not be adjacent in the group. Metadata only; the choice never depends
+    on pixels, catalogs, truth, detections, other windows or the roster."""
     groups: dict[tuple, list[dict]] = {}
     for r in rows:
         if r["filtercode"] != rule.filtercode or r["imgtypecode"] != "o":
@@ -87,41 +165,43 @@ def build_candidate_windows(rows: list[dict], rule: SelectionRule, excluded_expo
         date = r.get("obsdate", "")[:10] or Time(float(r["obsjd"]), format="jd", scale="utc").iso[:10]
         if not rule.date_start_utc <= date <= rule.date_end_utc:
             continue
+        if r["expid"] in excluded_exposure_ids:
+            continue
         night = palomar_night_key(float(r["obsjd"]))  # Palomar local-noon boundary (v3); never splits one night
         groups.setdefault((r["field"], r["ccdid"], r["qid"], night), []).append(r)
+    gap_lo, gap_hi, span_lo, span_hi = (_limit(rule.gap_minutes_min), _limit(rule.gap_minutes_max),
+                                        _limit(rule.span_minutes_min), _limit(rule.span_minutes_max))
     windows = []
     for (field, ccd, qid, night), items in sorted(groups.items()):
-        if (field, night) in excluded_fields_nights:
+        if (field, night) in excluded_fields_nights or len(items) < rule.window_exposures:
             continue
-        items.sort(key=lambda r: (float(r["obsjd"]), r["expid"]))
-        for start in range(0, len(items) - rule.window_exposures + 1):
-            chunk = items[start : start + rule.window_exposures]
-            if any(c["expid"] in excluded_exposure_ids for c in chunk):
-                continue
-            jd = [float(c["obsjd"]) for c in chunk]
-            gaps = [(b - a) * 1440 for a, b in zip(jd, jd[1:], strict=False)]
-            span = (jd[-1] - jd[0]) * 1440
-            if not (all(rule.gap_minutes_min <= g <= rule.gap_minutes_max for g in gaps)
-                    and rule.span_minutes_min <= span <= rule.span_minutes_max):
-                continue
-            ra, dec = float(chunk[0]["ra"]), float(chunk[0]["dec"])
-            beta = ecliptic_beta_deg(ra, dec)
-            if abs(beta) > rule.max_abs_ecliptic_latitude_deg:
-                continue
-            b = galactic_b_deg(ra, dec)
-            seeing = float(np.median([float(c["seeing"]) for c in chunk]))
-            maglim = float(np.median([float(c["maglimit"]) for c in chunk]))
-            cadence = float(np.median(gaps))
-            bin_index = sum(abs(b) >= edge for edge in rule.galactic_bins_deg)
-            windows.append({
-                "window_key": f"{field}:{ccd}:{qid}:{chunk[0]['expid']}", "field": field, "ccdid": ccd, "qid": qid, "rows": chunk,
-                "night": night, "exposure_ids": [c["expid"] for c in chunk], "filefracday": [c["filefracday"] for c in chunk],
-                "abs_galactic_latitude_deg": round(abs(b), 3), "ecliptic_latitude_deg": round(beta, 3),
-                "median_seeing_arcsec": round(seeing, 3), "median_maglimit": round(maglim, 3),
-                "median_gap_minutes": round(cadence, 3), "span_minutes": round(span, 3),
-                "strata": {"galactic": bin_index, "seeing": int(seeing > rule.seeing_split_arcsec),
-                           "depth": int(maglim >= rule.maglimit_split), "cadence": int(cadence > rule.cadence_split_min)},
-            })
+        items.sort(key=lambda r: (jd_units(r["obsjd"]), int(r["expid"])))
+        units = [jd_units(r["obsjd"]) for r in items]
+        picked = earliest_feasible_tuple(units, rule.window_exposures, gap_lo, gap_hi, span_lo, span_hi)
+        if picked is None:
+            continue
+        chunk = [items[i] for i in picked]
+        gaps = [(units[b] - units[a]) / UNITS_PER_MINUTE for a, b in zip(picked, picked[1:], strict=False)]
+        span = (units[picked[-1]] - units[picked[0]]) / UNITS_PER_MINUTE
+        ra, dec = float(chunk[0]["ra"]), float(chunk[0]["dec"])
+        beta = ecliptic_beta_deg(ra, dec)
+        if abs(beta) > rule.max_abs_ecliptic_latitude_deg:
+            continue
+        b = galactic_b_deg(ra, dec)
+        seeing = float(np.median([float(c["seeing"]) for c in chunk]))
+        maglim = float(np.median([float(c["maglimit"]) for c in chunk]))
+        cadence = float(np.median(gaps))
+        bin_index = sum(abs(b) >= edge for edge in rule.galactic_bins_deg)
+        windows.append({
+            "window_key": f"{field}:{ccd}:{qid}:{chunk[0]['expid']}", "field": field, "ccdid": ccd, "qid": qid, "rows": chunk,
+            "night": night, "exposure_ids": [c["expid"] for c in chunk], "filefracday": [c["filefracday"] for c in chunk],
+            "group_eligible_exposures": len(items), "tuple_positions_in_group": picked,
+            "abs_galactic_latitude_deg": round(abs(b), 3), "ecliptic_latitude_deg": round(beta, 3),
+            "median_seeing_arcsec": round(seeing, 3), "median_maglimit": round(maglim, 3),
+            "median_gap_minutes": round(cadence, 3), "span_minutes": round(span, 3),
+            "strata": {"galactic": bin_index, "seeing": int(seeing > rule.seeing_split_arcsec),
+                       "depth": int(maglim >= rule.maglimit_split), "cadence": int(cadence > rule.cadence_split_min)},
+        })
     return windows
 
 
@@ -130,9 +210,34 @@ def secondary_cell(window: dict) -> tuple[int, int, int]:
     return (s["seeing"], s["depth"], s["cadence"])
 
 
+def _tally(values) -> dict:
+    out: dict[str, int] = {}
+    for v in values:
+        out[str(v)] = out.get(str(v), 0) + 1
+    return dict(sorted(out.items()))
+
+
+def composition(windows: list[dict]) -> dict:
+    """Revision 10 reporting only (no gate, no selection input): where in time and in the metadata strata the windows lie."""
+    years, months, phases = zip(*(_month_phase(w["night"]) for w in windows)) if windows else ((), (), ())
+    return {
+        "reporting_only": True, "survey_phase_boundary": REPORTING_PHASE_BOUNDARY, "windows": len(windows),
+        "by_calendar_year": _tally(years), "by_month": _tally(months), "by_survey_phase_context": _tally(phases),
+        "distinct_fields": len({w["field"] for w in windows}), "distinct_nights": len({w["night"] for w in windows}),
+        "by_galactic_stratum": _tally(w["strata"]["galactic"] for w in windows),
+        "by_seeing_stratum": _tally(w["strata"]["seeing"] for w in windows),
+        "by_depth_stratum": _tally(w["strata"]["depth"] for w in windows),
+        "by_cadence_stratum": _tally(w["strata"]["cadence"] for w in windows),
+        "median_seeing_arcsec": round(float(np.median([w["median_seeing_arcsec"] for w in windows])), 3) if windows else None,
+        "median_maglimit": round(float(np.median([w["median_maglimit"] for w in windows])), 3) if windows else None,
+        "median_gap_minutes": round(float(np.median([w["median_gap_minutes"] for w in windows])), 3) if windows else None,
+        "span_minutes_range": [min(w["span_minutes"] for w in windows), max(w["span_minutes"] for w in windows)] if windows else None,
+    }
+
+
 def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionRule(), *,
                    excluded_exposure_ids: set[str] = frozenset(), excluded_fields_nights: set = frozenset()) -> dict:
-    """Revision 9: exact deterministic selection (``roster.select_roster``).
+    """Revision 10 (roster architecture unchanged from revision 9): exact deterministic selection (``roster.select_roster``) over one candidate window per group.
 
     Hard constraints: the exact Galactic-stratum targets, ``max_windows_per_field`` and ``max_windows_per_night``, over
     the eligible candidate windows. Among all rosters satisfying them: maximise the number of distinct (Galactic stratum,
@@ -169,8 +274,11 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
         "stratum_counts_available": {str(g): sum(1 for w in candidates if w["strata"]["galactic"] == g) for g in strata},
         "windows": [{**w, "window_id": hashlib.sha256(("|".join(w["exposure_ids"]) + f"|{w['field']}|{w['ccdid']}|{w['qid']}").encode()).hexdigest()}
                     for w in chosen],
+        "composition_of_selected_windows": composition(chosen),
+        "composition_of_candidate_windows": composition(candidates),
         "uses_pixels": False, "uses_catalogs_or_truth": False,
     }
 
 
-__all__ = ["SelectionRule", "SelectorFailure", "select_windows", "build_candidate_windows", "secondary_cell", "math"]
+__all__ = ["SelectionRule", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+           "secondary_cell", "math"]
