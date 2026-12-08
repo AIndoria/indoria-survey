@@ -123,8 +123,9 @@ EXECUTE_SCRIPT = textwrap.dedent("""
     import json, sys
     from pathlib import Path
     cfg = json.load(open(sys.argv[1]))
-    from indoria.discovery import execution
+    from indoria.discovery import execution, governance
     from indoria.discovery.selection import SelectionRule
+    governance.LEDGER_ROOT = Path(cfg["ledger_root"])  # the fresh interpreter must not read the real account ledgers
     body = open(cfg["body"], "rb").read()
     rule = SelectionRule(**cfg["rule"])
     rule = SelectionRule(date_start_utc=rule.date_start_utc, date_end_utc=rule.date_end_utc, n_windows=rule.n_windows,
@@ -142,7 +143,7 @@ def execute_in_fresh_interpreter(tmp: Path, name: str, *, blind_review: bool, re
     out = tmp / name
     (tmp / f"{name}.body").write_bytes(body)
     cfg = {"out": str(out), "freeze": str(freeze), "products": str(products), "body": str(tmp / f"{name}.body"), "repo": str(repo), "blind_review": blind_review,
-           "exclusions": NO_EXCLUSIONS, "rule": {"date_start_utc": RULE.date_start_utc, "date_end_utc": RULE.date_end_utc, "n_windows": RULE.n_windows,
+           "exclusions": NO_EXCLUSIONS, "ledger_root": str(governance.LEDGER_ROOT), "rule": {"date_start_utc": RULE.date_start_utc, "date_end_utc": RULE.date_end_utc, "n_windows": RULE.n_windows,
                                                  "galactic_targets": list(RULE.galactic_targets)}}
     (tmp / f"{name}.json").write_text(json.dumps(cfg))
     (tmp / "run_exec.py").write_text(EXECUTE_SCRIPT)

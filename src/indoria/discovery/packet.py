@@ -22,6 +22,7 @@ from PIL import Image, ImageDraw
 from indoria.discovery.config import FROZEN, FrozenBenchmarkConfig
 from indoria.discovery.differencing import background_subtract, leave_one_out, warp
 from indoria.discovery.frontend_a import window_scales
+from indoria.discovery import stationary
 from indoria.discovery.frontend_b import load_difference
 from indoria.discovery.visual import framed, save_gif, stretch_bounds, to_grey
 
@@ -216,6 +217,13 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
             })
             cut_raw[(r, k)], cut_diff[(r, k)], cut_bad[(r, k)] = aligned[k], np.where(diffs[k][1], np.nan, diffs[k][0]), bads[k]
     measured = [x for x in rows if "raw_snr" in x]
+    # stationary-diagnostic clearance (v2): the candidate's fitted track speed (reference-frame px/min) and, per exposure, the
+    # separation (aperture radius + seeing FWHM) a track-following source must exceed before it can no longer explain the
+    # signal measured at another member's fixed position
+    t_min = {e.exposure_id: e.midpoint_tai_mjd * 1440.0 for e in prepared}
+    track_xy = [tuple(float(v) for v in ref.wcs.world_to_pixel_values(ra, dec)) for ra, dec in members]
+    speed_px = stationary.fit_track_speed(track_xy, [t_min[x] for x in candidate["member_exposure_ids"]])
+    clear_px = {e.exposure_id: AP_R + stationary.RULE.clearance_seeing_fwhm_multiplier * e.seeing_fwhm_px for e in prepared}
     # descriptive per-row contrasts (reporting only, no threshold)
     summary_rows = []
     for r in sorted({x["row"] for x in measured}):
@@ -235,6 +243,7 @@ def build_candidate_packet(prepared, result, candidate: dict, out_dir: Path, cfg
             # zero-point differences between exposures do not masquerade as a transient excess or deficit
             "own_epoch_scaled_raw_flux": (own["raw_flux"] / own["photometric_scale"]) if own["raw_flux"] is not None and own["photometric_scale"] > 0 else None,
             "median_other_epoch_scaled_raw_flux": float(np.median(oscaled)) if oscaled else None,
+            **stationary.clearance_fields(others, t_min[own["exposure"]], t_min, speed_px, clear_px),
         })
     evidence = _evidence_products(prepared, sub, candidate, row_sets, out_dir)
     if cut_raw:
