@@ -120,20 +120,17 @@ def test_roster_consumes_one_constructed_window_per_group_and_reports_compositio
             exp += 1
             rows.append(_row(exp, f, m, base=2458900.0 + f, ra=ra, dec=dec, seeing=f"{1.6 + (f % 7) * 0.3:.2f}", maglimit=f"{19.6 + (f % 6) * 0.2:.2f}"))
     out = select_windows(rows, "seed", RULE)
-    assert out["candidate_windows"] == 120 and out["status"] == "SELECTED" and out["stratum_counts_selected"] == {"0": 4, "1": 4, "2": 16}
-    assert len({w["field"] for w in out["windows"]}) == len({w["night"] for w in out["windows"]}) == 24
+    assert out["candidate_windows"] == 120 and out["status"] == "SELECTED" and out["stratum_counts_selected"] == {"0": 7, "1": 7, "2": 28}
+    assert len({w["field"] for w in out["windows"]}) == len({w["night"] for w in out["windows"]}) == 42
     assert all(w["tuple_positions_in_group"] == [0, 2, 4, 6, 20] for w in out["windows"])
     comp = out["composition_of_selected_windows"]
-    assert comp["reporting_only"] is True and comp["windows"] == 24 and sum(comp["by_calendar_year"].values()) == 24
-    assert sum(comp["by_survey_phase_context"].values()) == 24 and set(comp["by_survey_phase_context"]) <= {"before_" + REPORTING_PHASE_BOUNDARY, "from_" + REPORTING_PHASE_BOUNDARY}
+    assert comp["reporting_only"] is True and comp["windows"] == 42 and sum(comp["by_calendar_year"].values()) == 42
+    assert sum(comp["by_survey_phase_context"].values()) == 42 and set(comp["by_survey_phase_context"]) <= {"before_" + REPORTING_PHASE_BOUNDARY, "from_" + REPORTING_PHASE_BOUNDARY}
     shifted = select_windows(rows, "seed", RULE.__class__(**{**RULE.__dict__, "date_end_utc": "2020-12-30"}))
     assert [w["window_id"] for w in shifted["windows"]] == [w["window_id"] for w in out["windows"]]  # reporting labels are not a selection input
 
 
 def test_new_metadata_domain_leaves_one_unqueried_night_on_each_side_of_the_exposed_domains():
-    rule = SelectionRule()
-    assert (rule.date_start_utc, rule.date_end_utc) == ("2020-02-02", "2021-12-30")
-
     def keys(start, end_exclusive):  # night keys of every possible observing hour (02:00-14:00 UTC) in [start, end_exclusive)
         t0, t1 = Time(start + "T00:00:00", scale="utc").jd, Time(end_exclusive + "T00:00:00", scale="utc").jd
         return {palomar_night_key(t0 + d + h / 24.0) for d in range(int(t1 - t0)) for h in range(2, 15)}
@@ -149,6 +146,6 @@ def test_new_metadata_domain_leaves_one_unqueried_night_on_each_side_of_the_expo
 
 
 def test_metadata_chunks_cover_exactly_the_new_domain():
-    chunks = metadata.jd_chunks(SelectionRule())
+    chunks = metadata.jd_chunks(SelectionRule(date_start_utc="2020-02-02", date_end_utc="2021-12-30"))
     assert chunks[0][0] == pytest.approx(Time("2020-02-02T00:00:00").jd) and chunks[-1][1] == pytest.approx(Time("2021-12-31T00:00:00").jd)
     assert len(chunks) == 24 and all(a[1] == b[0] for a, b in zip(chunks, chunks[1:], strict=False))

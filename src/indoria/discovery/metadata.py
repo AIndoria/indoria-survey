@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 
 from astropy.time import Time
 
+from indoria.discovery.selection import require_domain
+
 TAP_URL = "https://irsa.ipac.caltech.edu/TAP/sync"
 TABLE = "ztf.ztf_current_meta_sci"
 COLUMNS = ("pid", "expid", "field", "ccdid", "qid", "filtercode", "imgtypecode", "infobits", "seeing", "maglimit",
@@ -54,6 +56,7 @@ def query_params(adql: str) -> list[tuple[str, str]]:
 
 
 def jd_chunks(rule) -> list[tuple[float, float]]:
+    require_domain(rule)
     start = Time(rule.date_start_utc + "T00:00:00", scale="utc").jd
     end = Time(rule.date_end_utc + "T00:00:00", scale="utc").jd + 1.0
     chunks, cur = [], start

@@ -1,7 +1,8 @@
 """Pre-truth governed execution of the prospective benchmark (the ``execute`` half of the state machine).
 
 metadata -> canonical pool -> deterministic selection -> selection seal -> per-window worker (product acquisition,
-Arm A, Arm B or typed unavailable record, candidate packets, arm seals) -> verification that every arm record is sealed
+Arm A, Arm B or typed unavailable record, candidate packets, arm seals) -> (revision 11) one deferred pass, after a frozen
+cool-down, over exactly the windows whose first acquisition ended ACQUISITION_UNAVAILABLE -> verification that every arm record is sealed
 -> blind visual products -> STOP with an immutable execute receipt. Every scientific parameter comes from the frozen
 package or frozen code; nothing is supplied interactively. One process per window.
 
@@ -18,7 +19,8 @@ Execute -> review -> finalize handoff (verified by ``verify_execute_handoff`` at
   (event count and chain head immediately before the stop event).
 * every window gets a read-only ``windows/<id>/WINDOW-EXECUTION-SEAL.json`` written after its worker finished: it binds the
   window id, selection SHA, configuration SHA, the SHA-256 (or recorded absence) of ``geometry.json``, ``worker-result.json``
-  and ``acquired-products.json``, both arm payload hashes and arm seal-file hashes, and carries a self-hash. The receipt holds
+  and ``acquired-products.json`` (plus ``acquired-products.first-pass.json`` for a deferred window, revision 11), both arm
+  payload hashes and arm seal-file hashes, and carries a self-hash. The receipt holds
   ``window_seals_sha256``, the hash of the map window -> seal self-hash; finalize re-verifies all of it (and parses the
   truth-query context and P4 resources from the very bytes it hashed) at the handoff and again immediately before truth.
 * the audit event ``execute_stopped_before_truth`` carries the receipt file SHA-256, so the receipt is part of the hash chain.
@@ -55,6 +57,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from indoria.discovery import metadata
@@ -87,9 +90,9 @@ from indoria.discovery.governance import (  # noqa: F401
 from indoria.discovery.operations import OPS
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, TruthSeparationError, seal_arm_output, verify_seal
-from indoria.discovery.selection import SelectionRule, SelectorFailure, select_windows
+from indoria.discovery.selection import SelectionRule, SelectorFailure, require_domain, select_windows
 from indoria.discovery.visual_spec import VISUAL
-from indoria.discovery.window_exec import ARMS, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
+from indoria.discovery.window_exec import ARMS, FIRST_PASS_RECORD, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
 
 FINALIZE_STAGE_KINDS = ("adjudication_sealed", "finalize_start", "finalize_refused", "review_gate")
 # events finalize itself appends during truth collection / evaluation / terminalization (revision 6: truth is resumable)
@@ -97,10 +100,10 @@ TRUTH_STAGE_KINDS = (*TRUTH_EVENT_KINDS, "arm_seal_verified", "arm_seal_FAILED",
                      "terminalization_recovery")
 POST_EXECUTE_KINDS = (*FINALIZE_STAGE_KINDS, *TRUTH_STAGE_KINDS)
 WINDOW_SEAL_NAME = "WINDOW-EXECUTION-SEAL.json"
-WINDOW_SEAL_SCHEMA = "indoria-window-execution-seal-v1"
+WINDOW_SEAL_SCHEMA = "indoria-window-execution-seal-v2"
 # every non-arm window file that finalize consumes (truth-query context from geometry; P4 resources from worker-result)
 # or that the exploratory/visual stages read; a null hash records legitimate absence (e.g. no geometry for a failed window)
-WINDOW_BOUND_FILES = ("geometry.json", "worker-result.json", "acquired-products.json")
+WINDOW_BOUND_FILES = ("geometry.json", "worker-result.json", "acquired-products.json", FIRST_PASS_RECORD)
 
 
 def _receipt_path(out: Path) -> Path:
@@ -138,7 +141,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                 python: str = sys.executable, blind_review: bool = True, repo_root: Path | None = None,
                 enforce_identity: bool | None = None, attempt: dict | None = None, metadata_sleep=None,
                 offline_fault_plan: Path | None = None, worker_timeout_seconds: float | None = None,
-                offline_worker_hang_seconds: float = 0.0) -> dict:
+                offline_worker_hang_seconds: float = 0.0, offline_cooldown_sleep=None) -> dict:
     """Steps 1-5 of the governed sequence; ends BEFORE any truth query (see the module docstring for crash semantics).
 
     Runtime identity (git HEAD, configuration, runner, every pinned module, operational policy, runtime environment, no
@@ -151,10 +154,11 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     identity_enforced = (not offline) if enforce_identity is None else enforce_identity
     if rule is not None and not offline:
         raise AuthorisationError("selection rule overrides are only permitted in offline fixture mode")
-    if (attempt is not None or offline_fault_plan is not None or offline_worker_hang_seconds) and not offline:
+    if (attempt is not None or offline_fault_plan is not None or offline_worker_hang_seconds or offline_cooldown_sleep is not None) and not offline:
         raise AuthorisationError("attempt overrides and fault injection are only permitted in offline fixture mode")
     auth = json.loads(Path(authorisation_path).read_text()) if (authorisation_path is not None and not offline) else None
     rule = rule or SelectionRule()
+    require_domain(rule)  # an undeclared domain refuses before the ledger, the output directory or any metadata work
     out = Path(out)
     ledger, attempt_id, purpose, replays = ledger_for_execute(auth, attempt, out, freeze_sha)
     if not offline and ledger is None:
@@ -225,7 +229,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     audit.event("pixels_opening", selection_sha256=sel_sha, execution_attempt_id=attempt_id)
     receipt = execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=offline_fixture_root, python=python,
                                        blind_review=blind_review, offline_fault_plan=offline_fault_plan, worker_timeout_seconds=worker_timeout_seconds,
-                                       offline_worker_hang_seconds=offline_worker_hang_seconds,
+                                       offline_worker_hang_seconds=offline_worker_hang_seconds, offline_cooldown_sleep=offline_cooldown_sleep,
                                        receipt_fields={"mode": "offline_fixture" if offline else "production", "freeze_sha256": freeze_sha,
                                                        "code_commit": package["code"]["commit"], "metadata_pool_sha256": pool_sha, "selection_sha256": sel_sha,
                                                        "identity_enforced": identity_enforced, "execution_attempt_id": attempt_id, "try_number": try_number,
@@ -299,15 +303,21 @@ def _seal_missing_arms(out: Path, wid: str, sel_sha: str, exc: Exception, failur
 
 def execute_selected_windows(out: Path, selection: dict, sel_sha: str, audit: Audit, *, offline_fixture_root: Path | None, python: str,
                              blind_review: bool, receipt_fields: dict, offline_fault_plan: Path | None = None,
-                             worker_timeout_seconds: float | None = None, offline_worker_hang_seconds: float = 0.0) -> dict:
+                             worker_timeout_seconds: float | None = None, offline_worker_hang_seconds: float = 0.0,
+                             offline_cooldown_sleep=None) -> dict:
     """Workers (one process per window, frozen parent timeout) -> arm seals -> seal verification -> blind visual stage ->
     immutable receipt -> stop before truth."""
     offline = offline_fixture_root is not None
     timeout = OPS.window_worker_timeout_seconds if worker_timeout_seconds is None else worker_timeout_seconds
     if worker_timeout_seconds is not None and not offline:
         raise AuthorisationError("the worker timeout is frozen in production")
-    for w in selection["windows"]:
-        cmd = [python, "-m", "indoria.discovery.window_worker", "--out", str(out), "--window-id", w["window_id"]]
+    if offline_cooldown_sleep is not None and not offline:
+        raise AuthorisationError("the deferred-pass cool-down is frozen in production")
+    # offline fixtures never wait in real time; production sleeps the frozen cool-down
+    cooldown_sleep = offline_cooldown_sleep or ((lambda seconds: None) if offline else time.sleep)
+
+    def run_worker(window_id: str, acquisition_pass: str) -> None:
+        cmd = [python, "-m", "indoria.discovery.window_worker", "--out", str(out), "--window-id", window_id, "--acquisition-pass", acquisition_pass]
         if offline:
             cmd += ["--offline-fixture-root", str(offline_fixture_root)]
             if offline_fault_plan is not None:
@@ -320,11 +330,34 @@ def execute_selected_windows(out: Path, selection: dict, sel_sha: str, audit: Au
         except subprocess.TimeoutExpired as exc:  # subprocess.run kills the child before raising
             returncode, timed_out = None, True
             stderr = (exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
-        audit.event("window_worker", window_id=w["window_id"], returncode=returncode, timed_out=timed_out, timeout_seconds=timeout)
+        audit.event("window_worker", window_id=window_id, returncode=returncode, timed_out=timed_out, timeout_seconds=timeout,
+                    acquisition_pass=acquisition_pass)
         if timed_out:
-            _seal_missing_arms(out, w["window_id"], sel_sha, TimeoutError(f"worker exceeded the frozen parent timeout of {timeout} s"), "WORKER_TIMEOUT")
+            _seal_missing_arms(out, window_id, sel_sha, TimeoutError(f"worker exceeded the frozen parent timeout of {timeout} s"), "WORKER_TIMEOUT")
         elif returncode != 0:
-            _seal_missing_arms(out, w["window_id"], sel_sha, RuntimeError(f"worker exit {returncode}: {stderr[-300:]}"), "WORKER_CRASH")
+            _seal_missing_arms(out, window_id, sel_sha, RuntimeError(f"worker exit {returncode}: {stderr[-300:]}"), "WORKER_CRASH")
+
+    # ---- first sweep over the whole roster, in roster order
+    for w in selection["windows"]:
+        run_worker(w["window_id"], "first")
+    # a deferred window is one with a first-pass record and no sealed arm (a crash or timeout above sealed its arms and is final)
+    deferred = [w["window_id"] for w in selection["windows"]
+                if (out / "windows" / w["window_id"] / FIRST_PASS_RECORD).exists()
+                and not any((out / "sealed" / f"{w['window_id']}.{arm}.seal.json").exists() for arm in ARMS)]
+    audit.event("acquisition_first_sweep_complete", windows=len(selection["windows"]), deferred_window_ids=deferred)
+    # ---- one deferred pass over exactly those windows: no reselection, no replacement
+    if deferred:
+        audit.event("deferred_pass_cooldown", seconds=OPS.deferred_pass_cooldown_seconds, waited_in_real_time=not offline)
+        cooldown_sleep(OPS.deferred_pass_cooldown_seconds)
+        for window_id in deferred:
+            run_worker(window_id, "deferred")
+    passes = {}
+    for window_id in deferred:
+        wdir = out / "windows" / window_id
+        first = json.loads((wdir / FIRST_PASS_RECORD).read_text())
+        second = wdir / "acquired-products.json"
+        passes[window_id] = {"first": first["outcome"], "deferred": json.loads(second.read_text())["outcome"] if second.exists() else None}
+    receipt_fields = {**receipt_fields, "deferred_acquisition": {"cooldown_seconds": OPS.deferred_pass_cooldown_seconds, "windows": passes}}
     sealed_hashes = verify_all_seals(out, selection, audit)
     audit.event("algorithmic_sealing_complete", seals=len(sealed_hashes))
     window_seal_hashes = seal_windows(out, selection, sel_sha, sealed_hashes)

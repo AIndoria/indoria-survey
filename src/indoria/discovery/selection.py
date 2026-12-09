@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass
+from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal
 
 import numpy as np
@@ -33,12 +34,11 @@ PALOMAR_EAST_LONGITUDE_DEG = -116.8650
 @dataclass(frozen=True)
 class SelectionRule:
     filtercode: str = "zr"
-    # revision 10: the prospective metadata domain, chosen from provenance records only (planning commit af6b4f68fe25dfa782c7a674d8b32eb004e134f6).
-    # 2022-2023 (revision 8) and 2024-2025 (revision 9A1) metadata were queried and are development-only. UTC dates; the selection
-    # night key changes at 19:47 UTC, so these dates are nights 2020-02-01 .. 2021-12-29: one unqueried night remains on each side of the
-    # Phase-05 population (UTC < 2020-02-01) and of the 2022-01-01 development domain.
-    date_start_utc: str = "2020-02-02"
-    date_end_utc: str = "2021-12-30"
+    # revision 11: the prospective UTC date bounds are NOT YET DECLARED. They must be chosen from provenance and observing seasons and
+    # written here before the first metadata query; until then every query and selection refuses (``require_domain``).
+    # 2020-02-02 .. 2021-12-30 (revision 10, consumed), 2022-2023 and 2024-2025 are exposed and development-only.
+    date_start_utc: str = ""
+    date_end_utc: str = ""
     require_infobits_zero: bool = True
     seeing_arcsec_min: float = 1.5
     seeing_arcsec_max: float = 4.0
@@ -49,14 +49,27 @@ class SelectionRule:
     gap_minutes_max: float = 40.0
     span_minutes_min: float = 20.0
     span_minutes_max: float = 120.0
-    n_windows: int = 24  # revision 6 count, retained by revision 9 (not re-validated by a five-exposure power calculation)
+    n_windows: int = 42  # revision 11: sized from the consumed revision-10 bright yield (development evidence)
     galactic_bins_deg: tuple = (10.0, 25.0)  # |b| < 10 crowded, 10-25 intermediate, >= 25 uncrowded
-    galactic_targets: tuple = (4, 4, 16)  # revision 9
+    galactic_targets: tuple = (7, 7, 28)  # revision 11: same 1:1:4 mixture as revisions 9-10
     seeing_split_arcsec: float = 2.4
     maglimit_split: float = 20.3
     cadence_split_min: float = 8.0
     max_windows_per_field: int = 1
     max_windows_per_night: int = 1
+
+
+class SelectionDomainUnset(ValueError):
+    """The prospective metadata domain has not been declared (or is malformed): nothing may be queried or selected."""
+
+
+def require_domain(rule: SelectionRule) -> None:
+    try:
+        start, end = date.fromisoformat(rule.date_start_utc), date.fromisoformat(rule.date_end_utc)
+    except ValueError:
+        raise SelectionDomainUnset(f"metadata domain is not declared: {rule.date_start_utc!r} .. {rule.date_end_utc!r}") from None
+    if start > end:
+        raise SelectionDomainUnset(f"metadata domain is empty: {rule.date_start_utc} .. {rule.date_end_utc}")
 
 
 def palomar_night_key(obsjd: float) -> str:
@@ -244,6 +257,7 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     seeing, depth, cadence) cells, then take the roster whose ascending list of seeded priority ranks
     ``(SHA-256(seed|window_key), window_key)`` is lexicographically smallest. ``roster.SelectorFailure`` (the optimiser
     could not certify an answer) propagates: it is never reported as a shortfall."""
+    require_domain(rule)
     candidates = build_candidate_windows(rows, rule, set(excluded_exposure_ids), set(excluded_fields_nights))
     ranked = sorted(candidates, key=lambda w: (_hash_rank(seed, w["window_key"]), w["window_key"]))
     if len({w["window_key"] for w in ranked}) != len(ranked):
@@ -280,5 +294,5 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     }
 
 
-__all__ = ["SelectionRule", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+__all__ = ["SelectionRule", "SelectionDomainUnset", "require_domain", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
            "secondary_cell", "math"]

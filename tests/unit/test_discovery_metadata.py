@@ -8,6 +8,8 @@ from discovery_synthetic import votable
 from indoria.discovery import exclusions, metadata, operations
 from indoria.discovery.selection import SelectionRule
 
+RULE = SelectionRule(date_start_utc="2020-02-02", date_end_utc="2021-12-30")  # a fixed past domain for formatting tests; nothing is queried
+
 
 def csv_row(pid, expid=None, field=100, ccd=7, qid=1, seeing=2.1, maglimit=20.4, obsjd=2459800.5, ra=150.0, dec=10.0,
             ffd="20220614012345", infobits=0, date="2022-06-14 00:30:00+00"):
@@ -15,7 +17,7 @@ def csv_row(pid, expid=None, field=100, ccd=7, qid=1, seeing=2.1, maglimit=20.4,
 
 
 def test_adql_pins_endpoint_columns_and_constraints():
-    rule = SelectionRule()
+    rule = RULE
     q = metadata.build_adql(rule, 2459580.5, 2459610.5)
     for token in ("ztf.ztf_current_meta_sci", "filtercode='zr'", "imgtypecode='o'", "infobits=0", "ccdid IN (6,7,10,11)", "qid=1",
                   "seeing BETWEEN 1.5 AND 4.0", "maglimit>=19.5", "dec BETWEEN -39.0 AND 39.0", "ORDER BY obsjd, pid"):
@@ -26,7 +28,7 @@ def test_adql_pins_endpoint_columns_and_constraints():
 
 
 def test_chunks_cover_the_frozen_date_range_exactly_once():
-    chunks = metadata.jd_chunks(SelectionRule())  # revision 10: 2020-02-02 .. 2021-12-30 (formatting only; nothing is queried)
+    chunks = metadata.jd_chunks(RULE)  # formatting only; nothing is queried
     assert chunks[0][0] == pytest.approx(2458881.5) and chunks[-1][1] == pytest.approx(2459579.5)
     assert all(a[1] == b[0] for a, b in zip(chunks, chunks[1:], strict=False))
 
@@ -48,8 +50,8 @@ def test_fetch_retains_every_raw_response_and_hashes_the_canonical_pool():
         calls.append(dict(params)["QUERY"])
         return 200, votable([csv_row(len(calls), obsjd=2459800.5 + len(calls))])
 
-    result, log = metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: stored.__setitem__(d, b))
-    assert len(calls) == len(log) == len(metadata.jd_chunks(SelectionRule())) and len(stored) == len(log)
+    result, log = metadata.fetch_metadata(RULE, transport, lambda d, b: stored.__setitem__(d, b))
+    assert len(calls) == len(log) == len(metadata.jd_chunks(RULE)) and len(stored) == len(log)
     assert all(hashlib.sha256(stored[x["sha256"]]).hexdigest() == x["sha256"] for x in log)
     pool = metadata.canonical_pool(result.rows)
     assert metadata.sha256_json(pool) == metadata.sha256_json(metadata.canonical_pool(list(reversed(result.rows))))
@@ -63,7 +65,7 @@ def test_http_failure_stops_before_selection_after_the_frozen_backoff_schedule()
         return 503, b""
 
     with pytest.raises(metadata.MetadataUnavailable) as err:
-        metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=sleeps.append)
+        metadata.fetch_metadata(RULE, transport, lambda d, b: None, sleep=sleeps.append)
     policy = operations.OPS.irsa_tap_metadata
     assert len(calls) == policy.max_attempts and sleeps == policy.schedule() == [10.0, 20.0, 40.0, 80.0, 160.0]
     chunk = err.value.log[0]
@@ -83,7 +85,7 @@ def test_metadata_retries_transient_failures_deterministically_and_records_every
             return plan[0][i], b""
         return 200, votable([csv_row(i, obsjd=2459800.5 + i)])
 
-    result, log = metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=sleeps.append)
+    result, log = metadata.fetch_metadata(RULE, transport, lambda d, b: None, sleep=sleeps.append)
     first = log[0]["attempts"]
     assert [a["status"] for a in first] == [503, None, 429, 200] and "error" in first[1]
     assert sleeps[:3] == [10.0, 20.0, 40.0] and all(len(c["attempts"]) == 1 for c in log[1:])
@@ -92,11 +94,11 @@ def test_metadata_retries_transient_failures_deterministically_and_records_every
 def test_a_200_tap_error_document_is_a_retryable_failed_attempt_and_non_retryable_status_stops():
     sleeps = []
     with pytest.raises(metadata.MetadataUnavailable):
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, votable([], statuses=("ERROR",), message="FATAL: no connection slots")), lambda d, b: None, sleep=sleeps.append)
+        metadata.fetch_metadata(RULE, lambda u, p: (200, votable([], statuses=("ERROR",), message="FATAL: no connection slots")), lambda d, b: None, sleep=sleeps.append)
     assert len(sleeps) == operations.OPS.irsa_tap_metadata.max_attempts - 1
     calls = []
     with pytest.raises(metadata.MetadataUnavailable):
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: calls.append(1) or (400, b""), lambda d, b: None, sleep=lambda s: None)
+        metadata.fetch_metadata(RULE, lambda u, p: calls.append(1) or (400, b""), lambda d, b: None, sleep=lambda s: None)
     assert len(calls) == 1
 
 
@@ -147,11 +149,11 @@ def test_every_non_empty_body_is_persisted_before_parsing_and_overflow_is_not_re
     stored, sleeps = {}, []
     over = votable([csv_row(1)], statuses=("OVERFLOW",))
     with pytest.raises(metadata.MetadataUnavailable) as err:
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, over), stored.__setitem__, sleep=sleeps.append)
+        metadata.fetch_metadata(RULE, lambda u, p: (200, over), stored.__setitem__, sleep=sleeps.append)
     assert list(stored.values()) == [over] and sleeps == [] and len(err.value.log) == 1 and err.value.log[0]["certified"] is False
     stored.clear()
     with pytest.raises(metadata.MetadataUnavailable):
-        metadata.fetch_metadata(SelectionRule(), lambda u, p: (400, b"bad query"), stored.__setitem__, sleep=sleeps.append)
+        metadata.fetch_metadata(RULE, lambda u, p: (400, b"bad query"), stored.__setitem__, sleep=sleeps.append)
     assert list(stored.values()) == [b"bad query"]
 
 
@@ -163,7 +165,7 @@ def test_one_uncertified_chunk_means_no_pool_at_all():
         return 200, (GOOD if len(calls) == 1 else GOOD[:-40])
 
     with pytest.raises(metadata.MetadataUnavailable) as err:
-        metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None, sleep=lambda s: None)
+        metadata.fetch_metadata(RULE, transport, lambda d, b: None, sleep=lambda s: None)
     assert [c["certified"] for c in err.value.log] == [True, False]
 
 
@@ -173,7 +175,7 @@ def test_duplicates_keep_the_smallest_numeric_pid_in_either_order_and_across_chu
     r = metadata.parse_metadata(votable(rows))
     assert [x["pid"] for x in r.rows] == ["9"] and r.duplicates == [{"dropped": "10", "kept": "9"}]
     bodies = iter([votable([rows[0]]), votable([rows[1]])])
-    result, _ = metadata.fetch_metadata(SelectionRule(), lambda u, p: (200, next(bodies, votable([]))), lambda d, b: None)
+    result, _ = metadata.fetch_metadata(RULE, lambda u, p: (200, next(bodies, votable([]))), lambda d, b: None)
     assert [x["pid"] for x in result.rows] == ["9"] and result.duplicates == [{"dropped": "10", "kept": "9"}]
 
 

@@ -26,7 +26,12 @@ from indoria.discovery import (
 )
 from indoria.discovery.config import FROZEN
 from indoria.discovery.operations import FAILURE_CLASSES, OPS, PRODUCT_OUTCOMES
-from indoria.discovery.selection import PALOMAR_EAST_LONGITUDE_DEG, SELECTION_RULE_ID, SelectionRule
+from indoria.discovery.selection import (
+    PALOMAR_EAST_LONGITUDE_DEG,
+    SELECTION_RULE_ID,
+    SelectionRule,
+    require_domain,
+)
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +84,7 @@ def main() -> None:
     ap.add_argument("--power", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    require_domain(SelectionRule())  # no freeze can be built while the prospective bounds are undeclared
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs", "uv.lock")
     if dirty:
         raise SystemExit(f"working tree has uncommitted code changes:\n{dirty}")

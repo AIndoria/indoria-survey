@@ -192,7 +192,7 @@ def test_execute_in_a_fresh_interpreter_loads_no_truth_scoring_acceptance_or_gat
 
 
 def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identity_first(world, tmp_path):
-    """tools/run_discovery_benchmark.py execute: real CLI entry (shortfall path: the default frozen rule finds nothing in the 2025 fixture)."""
+    """tools/run_discovery_benchmark.py execute: real CLI entry (shortfall path: the frozen rule with a fixture domain finds too little in the 2025 fixture)."""
     repo = make_repo(tmp_path)
     package = package_for(repo)
     from indoria.discovery import exclusions
@@ -215,8 +215,18 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
         governance.LEDGER_ROOT = Path({str(tmp_path / "ledgers")!r})
         governance.assert_imported_from_repo = lambda repo_root=None: None
         body = open({str(tmp_path / "body.csv")!r}, "rb").read()
-        tool.tap_transport = lambda url, params: (200, body)
-        rc = tool.main(["execute", "--freeze", {str(freeze)!r}, "--authorisation", {str(auth)!r}, "--exclusions", {str(tmp_path / "exclusions.json")!r}, "--out", {str(tmp_path / "cli-out")!r}])
+        calls = []
+        tool.tap_transport = lambda url, params: calls.append(1) or (200, body)
+        from functools import partial
+        from indoria.discovery import execution, selection
+        argv = ["execute", "--freeze", {str(freeze)!r}, "--authorisation", {str(auth)!r}, "--exclusions", {str(tmp_path / "exclusions.json")!r}, "--out", {str(tmp_path / "cli-out")!r}]
+        try:  # revision 11: authorised and identity-verified, but the frozen rule has no declared domain: no query, no ledger entry
+            tool.main(argv)
+            raise SystemExit("an undeclared domain was not refused")
+        except selection.SelectionDomainUnset:
+            assert not calls and not Path({str(tmp_path / "ledgers")!r}).exists() and not Path({str(tmp_path / "cli-out")!r}).exists()
+        execution.SelectionRule = partial(selection.SelectionRule, date_start_utc="2025-11-01", date_end_utc="2025-11-30")
+        rc = tool.main(argv)
         bad = [m for m in sys.modules if m.startswith("indoria.discovery.") and m.rsplit(".", 1)[-1] in {FORBIDDEN_LAST!r}]
         other = [m for m in sys.modules if "truth" in m or "skybot" in m.lower() or m.startswith("indoria.benchmark")]
         print(json.dumps({{"rc": rc, "bad": bad, "other": other}}))
@@ -799,7 +809,7 @@ def test_window_seal_aggregate_is_bound_by_the_receipt_and_the_audit_chain(world
     assert any(e["kind"] == "window_seals_complete" and e["window_seals_sha256"] == receipt["window_seals_sha256"] for e in map(json.loads, _audit_lines(world["out"])))
     w = _wdir(world["out"])
     seal = json.loads((w / "WINDOW-EXECUTION-SEAL.json").read_text())
-    assert seal["schema"] == "indoria-window-execution-seal-v1" and seal["window_id"] == w.name and seal["config_sha256"] == FROZEN.sha256()
+    assert seal["schema"] == "indoria-window-execution-seal-v2" and seal["window_id"] == w.name and seal["config_sha256"] == FROZEN.sha256()
     assert seal["selection_sha256"] == receipt["selection_sha256"] and set(seal["arm_seals"]) == {"A", "B"}
     assert all(seal["files"][n] for n in ("geometry.json", "worker-result.json", "acquired-products.json"))
     for name in ("geometry.json", "worker-result.json", "acquired-products.json", "WINDOW-EXECUTION-SEAL.json"):

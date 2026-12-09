@@ -14,6 +14,8 @@ from indoria.discovery.acquisition import VIRTUAL_CLOCK_KEY, VirtualClock, fixtu
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.window_exec import execute_window
 
+DEFERRED_FAULTS_KEY = "__deferred_pass__"
+
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
@@ -22,6 +24,7 @@ def main(argv=None) -> int:
     ap.add_argument("--offline-fixture-root")
     ap.add_argument("--offline-fault-plan")
     ap.add_argument("--offline-hang-seconds", type=float, default=0.0)
+    ap.add_argument("--acquisition-pass", choices=("first", "deferred"))
     args = ap.parse_args(argv)
     if (args.offline_fault_plan or args.offline_hang_seconds) and not args.offline_fixture_root:
         raise SystemExit("fault injection is only available in offline fixture mode")
@@ -35,6 +38,9 @@ def main(argv=None) -> int:
     clock = None
     if args.offline_fixture_root:
         plan = load_fault_plan(args.offline_fault_plan) or {}
+        deferred_plan = plan.pop(DEFERRED_FAULTS_KEY, None)  # offline test hook: different archive behaviour in the deferred pass
+        if args.acquisition_pass == "deferred" and deferred_plan is not None:
+            plan = deferred_plan
         if plan.pop(VIRTUAL_CLOCK_KEY, False):  # offline test hook: backoff sleeps and injected request time advance a virtual clock
             clock = VirtualClock()
             fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=plan, sleep=clock.sleep, clock=clock)
@@ -42,7 +48,7 @@ def main(argv=None) -> int:
             fetch = fixture_fetcher(Path(args.offline_fixture_root), faults=plan)
     else:
         fetch = http_fetcher()
-    execute_window(window, sha256_text(canonical(selection)), out, fetch, acquisition_clock=clock)
+    execute_window(window, sha256_text(canonical(selection)), out, fetch, acquisition_clock=clock, acquisition_pass=args.acquisition_pass)
     return 0
 
 

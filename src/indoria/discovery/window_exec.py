@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import resource
 import time
 import traceback
@@ -22,6 +23,7 @@ from indoria.images.preparation import prepare_exposure
 
 TYPED_FAILURES = (RegistrationError, AcquisitionError)
 ARMS = ("A", "B")
+FIRST_PASS_RECORD = "acquired-products.first-pass.json"  # written only for a window deferred to the second pass
 
 
 class ImmutableOutputError(RuntimeError):
@@ -81,8 +83,14 @@ def _resources(t_compute0: float, acquisition_wall: float) -> dict:
             "peak_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20}
 
 
+def _acquisition_summary(acq: dict) -> dict:
+    return {k: acq[k] for k in ("outcome", "failure_class", "decided_by", "wall_seconds", "required_phase_wall_seconds")}
+
+
 def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZEN, *, acquisition_budget_seconds: float | None = None,
-                   acquisition_clock=None) -> dict:
+                   acquisition_clock=None, acquisition_pass: str | None = None) -> dict:
+    """``acquisition_pass``: ``"first"`` leaves an ACQUISITION_UNAVAILABLE window unsealed for the deferred pass (revision 11);
+    ``"deferred"`` retries it and always seals; ``None`` seals after a single acquisition (development tools and tests)."""
     wid = window["window_id"]
     wdir = Path(out) / "windows" / wid
     sha = cfg.sha256()
@@ -91,9 +99,16 @@ def execute_window(window: dict, selection_sha: str, out: Path, fetch, cfg=FROZE
     budget = OPS.window_acquisition_budget_seconds if acquisition_budget_seconds is None else acquisition_budget_seconds
     acq = acquire_window(window["rows"], wdir / "products", fetch, budget_seconds=budget,
                          **({"clock": acquisition_clock} if acquisition_clock is not None else {}))
+    if acquisition_pass == "first" and acq["outcome"] == "ACQUISITION_UNAVAILABLE":
+        write_text(wdir / FIRST_PASS_RECORD, canonical(acq), readonly=True)
+        return {"window_id": wid, "deferred": True, "acquisition": _acquisition_summary(acq)}
+    first = None
+    if acquisition_pass == "deferred":  # refuses (FileNotFoundError) for any window the first sweep did not defer
+        first = _acquisition_summary(json.loads((wdir / FIRST_PASS_RECORD).read_text()))
     write_text(wdir / "acquired-products.json", canonical(acq))
-    result_record["acquisition"] = {"outcome": acq["outcome"], "failure_class": acq["failure_class"], "decided_by": acq["decided_by"],
-                                    "wall_seconds": acq["wall_seconds"], "required_phase_wall_seconds": acq["required_phase_wall_seconds"]}
+    result_record["acquisition"] = _acquisition_summary(acq)
+    if first is not None:
+        result_record["acquisition_passes"] = {"first": first, "deferred": _acquisition_summary(acq)}
     if acq["outcome"] != "ACQUIRED":
         # ACQUISITION_UNAVAILABLE (archive/network after the frozen policy) is an infrastructure state, never FAILED;
         # PRODUCT_ABSENT / INVALID_PRODUCT remain typed scientific/pipeline failures.

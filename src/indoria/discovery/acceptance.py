@@ -10,8 +10,8 @@ All statistics are exact and frozen:
   weaken the objective finding. Revision 7: the hard gate scans EVERY sealed candidate of every executed/scored window,
   not only the unresolved ones; a post-truth known-object association can never weaken or erase a pre-truth
   stationary-chain finding (the association is reported next to the stationary evidence). The unresolved burden, its
-  count and denominator, and the undecided rule (unresolved candidates only) are unchanged. With 24 executed windows the
-  largest passing aggregate unresolved count is 36 (k = 36: upper 1.981/window; k = 37: 2.028/window).
+  count and denominator, and the undecided rule (unresolved candidates only) are unchanged. With 42 executed windows
+  (revision 11) the largest passing aggregate unresolved count is 68 (k = 68: upper 1.981/window; k = 69: 2.007/window).
 * P3 (revision 6): an archive/network-unavailable window (``ACQUISITION_UNAVAILABLE``, after the frozen retry policy)
   makes P3 INCONCLUSIVE, never FAIL; every FAILED window (absent/invalid product, processing, software, capacity,
   worker timeout or crash) still makes P3 FAIL.
@@ -34,7 +34,7 @@ Z95 = 1.959963984540054
 BRIGHT_MIN_DENOMINATOR = 30
 P1_LOWER_BOUND = 0.50
 P2_MAX_UPPER_PER_WINDOW = 2.0
-BENCHMARK_WINDOWS = 24  # count from revision 6; revision 9: five exposures each, 4 / 4 / 16 Galactic-latitude strata
+BENCHMARK_WINDOWS = 42  # revision 11: five exposures each, 7 / 7 / 28 Galactic-latitude strata (24 in revisions 6-10)
 ARM_STATUSES = ("EXECUTED", "ARM_B_UNAVAILABLE", "ACQUISITION_UNAVAILABLE", "FAILED")
 CAPACITY_CLASSES = ("CAPACITY_FAILURE", "WORKER_TIMEOUT")
 LIMITS = {"window_wall_seconds": 3600, "window_peak_rss_gib": 8.0, "window_scratch_disk_gib": 4.0}

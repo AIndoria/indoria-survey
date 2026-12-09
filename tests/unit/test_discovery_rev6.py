@@ -475,7 +475,7 @@ def _labelled(windows, label="artifact_or_residual"):
 
 
 def test_p2_garwood_uses_the_actual_executed_window_count_with_24_windows():
-    assert acceptance.BENCHMARK_WINDOWS == 24
+    assert acceptance.BENCHMARK_WINDOWS == 42  # revision 11 count; the cases below exercise the rate rule at other counts
     def p2(k, executed, unavailable=0):
         ws = [_rec(f"w{i}", unresolved=[f"c{i}-{j}" for j in range(k // executed + (1 if i < k % executed else 0))]) for i in range(executed)]
         ws += [_rec(f"u{i}", status="ACQUISITION_UNAVAILABLE") for i in range(unavailable)]

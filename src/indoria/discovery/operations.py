@@ -1,5 +1,7 @@
 """Frozen operational policy (revision 6, amended in revision 7): network retry/backoff, availability taxonomy, process timeouts.
 
+Revision 11 adds one deferred acquisition pass (``deferred_pass_cooldown_seconds``); see ``execution``.
+
 None of these values is a scientific threshold. They decide how the governed run waits for, retries and classifies
 archive/network conditions, and how long a worker process may live. The detector configuration
 (``config.FrozenBenchmarkConfig``) is unchanged; this policy has its own canonical SHA-256, pinned by the freeze.
@@ -88,6 +90,10 @@ class OperationsPolicy:
     # parent-side worker timeout: above acquisition budget + the frozen P4 per-window wall limit (3600 s) + 600 s margin
     window_worker_timeout_seconds: float = 6600.0
     visual_worker_timeout_seconds: float = 3600.0
+    # revision 11: one deferred acquisition pass. After the whole roster has had its first sweep, wait at least this long, then
+    # retry exactly the windows that ended ACQUISITION_UNAVAILABLE (same window, same products, same policy and budget).
+    # Basis: the revision-10 503 episode lasted at least about an hour; the same products were all retrievable later that day.
+    deferred_pass_cooldown_seconds: float = 3600.0
     absent_statuses: tuple[int, ...] = ABSENT_STATUSES
     access_denied_statuses: tuple[int, ...] = ACCESS_DENIED_STATUSES
     # revision 7: required science/mask products of ALL exposures are acquired first; optional Arm-B difference products

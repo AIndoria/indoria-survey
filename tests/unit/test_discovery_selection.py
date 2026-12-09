@@ -33,15 +33,15 @@ def test_selection_is_deterministic_and_seed_dependent():
     c = select_windows(rows, "seed-2", _loose())
     assert [w["window_id"] for w in a["windows"]] == [w["window_id"] for w in b["windows"]]
     assert [w["window_id"] for w in a["windows"]] != [w["window_id"] for w in c["windows"]]
-    assert len(a["windows"]) == 24 and a["shortfall"] == 0 and a["status"] == "SELECTED"
+    assert len(a["windows"]) == 42 and a["shortfall"] == 0 and a["status"] == "SELECTED"
 
 
 def test_selection_covers_diversity_and_respects_exclusions_and_limits():
-    rows = _meta(seed=3, fields=600)
+    rows = _meta(seed=3, fields=900)
     out = select_windows(rows, "s", _loose())
     gal = [w["strata"]["galactic"] for w in out["windows"]]
-    assert sorted(gal) == [0] * 4 + [1] * 4 + [2] * 16  # revision 9: exactly 4 / 4 / 16
-    assert len({w["field"] for w in out["windows"]}) == 24 and len({w["night"] for w in out["windows"]}) == 24
+    assert sorted(gal) == [0] * 7 + [1] * 7 + [2] * 28  # revision 11: exactly 7 / 7 / 28
+    assert len({w["field"] for w in out["windows"]}) == 42 and len({w["night"] for w in out["windows"]}) == 42
     assert len({tuple(sorted(w["strata"].items())) for w in out["windows"]}) >= 4
     banned = {e for w in out["windows"][:5] for e in w["exposure_ids"]}
     again = select_windows(rows, "s", _loose(), excluded_exposure_ids=banned)
@@ -59,29 +59,28 @@ def test_selection_filters_use_metadata_only_and_ecliptic_constraint_binds():
 
 def test_shortfall_stops_inconclusive_without_backfilling_another_stratum():
     rows = _meta(seed=9, fields=40)
+    # make the shortfall certain: forbid every low-latitude window
+    rows = [r for r in rows if abs(__import__("indoria.discovery.selection", fromlist=["x"]).galactic_b_deg(float(r["ra"]), float(r["dec"]))) >= 10.0]
     out = select_windows(rows, "s", _loose())
-    if out["status"] == "SELECTED":  # make the shortfall certain: forbid every low-latitude window
-        rows = [r for r in rows if abs(__import__("indoria.discovery.selection", fromlist=["x"]).galactic_b_deg(float(r["ra"]), float(r["dec"]))) >= 10.0]
-        out = select_windows(rows, "s", _loose())
     assert out["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and out["windows"] == [] and out["shortfall"] > 0
     assert out["selector"]["infeasibility_certificate"]["max_windows_per_stratum_alone"]["0"] == 0
 
 
-def test_frozen_rule_is_24_windows_of_five_4_4_16_and_any_shortfall_fails_before_pixels():
+def test_frozen_rule_is_42_windows_of_five_7_7_28_and_any_shortfall_fails_before_pixels():
     rule = SelectionRule()
-    assert rule.n_windows == 24 and rule.window_exposures == 5 and rule.galactic_targets == (4, 4, 16) and\
-        (rule.date_start_utc, rule.date_end_utc) == ("2020-02-02", "2021-12-30") and rule.max_abs_ecliptic_latitude_deg == 15.0 and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
-    rows = _meta(seed=3, fields=600)
+    assert rule.n_windows == 42 and rule.window_exposures == 5 and rule.galactic_targets == (7, 7, 28) and\
+        (rule.date_start_utc, rule.date_end_utc) == ("", "") and rule.max_abs_ecliptic_latitude_deg == 15.0 and rule.max_windows_per_field == 1 and rule.max_windows_per_night == 1
+    rows = _meta(seed=3, fields=900)
     full = select_windows(rows, "s", _loose())
-    assert full["status"] == "SELECTED" and full["stratum_counts_selected"] == {"0": 4, "1": 4, "2": 16}
-    # remove enough intermediate-latitude windows that only 3 remain: no backfill, no windows, INCONCLUSIVE before pixels
+    assert full["status"] == "SELECTED" and full["stratum_counts_selected"] == {"0": 7, "1": 7, "2": 28}
+    # remove enough intermediate-latitude windows that only 6 are selectable: no backfill, no windows, INCONCLUSIVE before pixels
     from indoria.discovery.selection import galactic_b_deg
 
     mid = sorted({r["field"] for r in rows if 10.0 <= abs(galactic_b_deg(float(r["ra"]), float(r["dec"]))) < 25.0}, key=int)
-    keep = set(mid[:3])
+    keep = set(mid[:7])
     rows2 = [r for r in rows if not (10.0 <= abs(galactic_b_deg(float(r["ra"]), float(r["dec"]))) < 25.0) or r["field"] in keep]
     short = select_windows(rows2, "s", _loose())
-    assert short["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and short["windows"] == [] and short["shortfall"] == 1 and short["selector"]["infeasibility_certificate"]["max_windows_per_stratum_alone"]["1"] == 3
+    assert short["status"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and short["windows"] == [] and short["shortfall"] == 1 and short["selector"]["infeasibility_certificate"]["max_windows_per_stratum_alone"]["1"] == 6
     assert short["uses_pixels"] is False
 
 
