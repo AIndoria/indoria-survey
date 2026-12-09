@@ -1,5 +1,14 @@
 # Independent Audit Offline Experiments (2026-11-23)
 
+> **Context for readers of this branch**
+>
+> * This branch holds a **retrospective analysis of already-exposed data** (earlier development, Phase 03, Phase 05 and Phase 06 material that had been seen before the analysis).
+> * Its ablations and headline numbers (for example the recovery counts, "0 false positives" and speed-up factors) are **not prospective benchmark results**. They were tuned and read on data that was already known.
+> * **Do not compare them as equivalent evidence to the sealed results** in [`docs/results.md`](../../docs/results.md) on `main`. Only the sealed, governed runs recorded there carry benchmark weight.
+> * Absolute paths such as `/home/aindoria/...` in the scripts and logs reflect the **author's historical machine layout**. They are harmless and are not expected to exist elsewhere.
+> * Mentions of the private planning repository (for example `ROOT-CAUSE-REPORT.md` and the `indoria-survey-plans` paths) are **provenance references and may not resolve publicly**.
+> * No numerical result, script or log on this branch was altered when this note was added.
+
 Standalone, read-only offline experiments verifying and falsifying Indoria Survey claims on local ZTF FITS/catalog/truth assets and sealed Phase-06 Package-0 evidence.
 
 - **Parent code commit:** `e9e6f3c` (`feat/phase06-multi-corridor-amendment`); `main` (`cc606ea`) and all historical branches/evidence remain unmodified.
