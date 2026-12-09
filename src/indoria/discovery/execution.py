@@ -100,6 +100,7 @@ from indoria.discovery.selection import (
     SelectionRule,
     SelectorFailure,
     at_checkpoint,
+    verify_release_record,
     is_scheduled,
     require_domain,
     require_schedule,
@@ -155,7 +156,8 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                 python: str = sys.executable, blind_review: bool = True, repo_root: Path | None = None,
                 enforce_identity: bool | None = None, attempt: dict | None = None, metadata_sleep=None,
                 offline_fault_plan: Path | None = None, worker_timeout_seconds: float | None = None,
-                offline_worker_hang_seconds: float = 0.0, offline_cooldown_sleep=None, offline_today: date | None = None) -> dict:
+                offline_worker_hang_seconds: float = 0.0, offline_cooldown_sleep=None, offline_today: date | None = None,
+                release_record: dict | None = None) -> dict:
     """Steps 1-5 of the governed sequence; ends BEFORE any truth query (see the module docstring for crash semantics).
 
     Runtime identity (git HEAD, configuration, runner, every pinned module, operational policy, runtime environment, no
@@ -189,9 +191,12 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     if scheduled:
         index = len(ledger.checkpoint_shortfalls()) if ledger is not None else 0
         schedule = rule
-        rule = at_checkpoint(schedule, index, offline_today or datetime.now(UTC).date())  # refuses with nothing recorded
+        today = offline_today or datetime.now(UTC).date()
+        rule = at_checkpoint(schedule, index, today)  # refuses with nothing recorded
+        release = verify_release_record(release_record, rule.date_end_utc, schedule.checkpoint_not_before_utc[index], today)  # likewise
         checkpoint = {"index": index + 1, "of": len(schedule.checkpoint_ends_utc), "cumulative_start_utc": rule.date_start_utc,
-                      "cumulative_end_utc": rule.date_end_utc, "final": index + 1 == len(schedule.checkpoint_ends_utc)}
+                      "cumulative_end_utc": rule.date_end_utc, "final": index + 1 == len(schedule.checkpoint_ends_utc),
+                      "release_record": release}
     assert_fresh_output_dir(out)
     out.mkdir(parents=True, exist_ok=True)
     try_number = (ledger.tries(attempt_id) + 1) if ledger is not None else 1

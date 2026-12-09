@@ -38,7 +38,7 @@ def test_frozen_calendar_schedule():
     rule = SelectionRule()
     assert (rule.date_start_utc, rule.date_end_utc) == ("2026-01-02", "")
     assert rule.checkpoint_ends_utc == ("2026-12-31", "2027-12-31", "2028-12-31", "2029-12-31")
-    assert rule.checkpoint_not_before_utc == ("2027-01-01", "2028-01-01", "2029-01-01", "2030-01-01")
+    assert rule.checkpoint_not_before_utc == ("2028-07-03", "2029-07-03", "2030-07-04", "2031-07-04")
     require_schedule(rule)
     for k, end in enumerate(rule.checkpoint_ends_utc):  # cumulative: the start never moves
         due = date.fromisoformat(rule.checkpoint_not_before_utc[k])
@@ -62,11 +62,13 @@ def test_a_schedule_without_a_fixed_end_cannot_be_queried_or_selected_directly(t
 
 # synthetic schedule: the fixture window lies after the first end and inside the second
 SCHEDULE = replace(RULE, date_end_utc="", checkpoint_ends_utc=("2025-11-10", "2025-11-30", "2025-12-31"),
-                   checkpoint_not_before_utc=("2025-11-11", "2025-12-01", "2026-01-01"))
+                   checkpoint_not_before_utc=("2025-11-11", "2025-12-01", "2026-01-01"), checkpoint_release_lag_days=0)
+RELEASE = {"source_url": "https://www.ztf.caltech.edu/ztf-public-releases.html", "release_identifier": "DR-synthetic", "retrieved_utc": "2025-11-11",
+           "document_sha256": "ab" * 32, "products": ["single_exposure_science_images", "single_exposure_metadata"], "coverage_through_utc": "2026-01-31"}
 ATTEMPT = {"execution_attempt_id": "rev11-checkpoint-attempt-01"}
 
 
-def _checkpoint_try(tmp_path, name, today, *, rule=SCHEDULE, attempt=ATTEMPT):
+def _checkpoint_try(tmp_path, name, today, *, rule=SCHEDULE, attempt=ATTEMPT, release=None):
     _, products, body = _fixture(tmp_path)
     queries = []
 
@@ -75,7 +77,8 @@ def _checkpoint_try(tmp_path, name, today, *, rule=SCHEDULE, attempt=ATTEMPT):
         return 200, body
 
     receipt = execution.run_execute(tmp_path / name, _freeze(tmp_path), None, metadata_transport=transport, exposure_exclusions=NO_EXCLUSIONS,
-                                    offline_fixture_root=products, rule=rule, attempt=attempt, offline_today=today)
+                                    offline_fixture_root=products, rule=rule, attempt=attempt, offline_today=today,
+                                    release_record=RELEASE | {"retrieved_utc": today.isoformat()} if release is None else (release or None))
     return receipt, queries
 
 
@@ -207,3 +210,30 @@ def test_cooldown_is_frozen_in_production():
     with pytest.raises(execution.AuthorisationError):
         execution.execute_selected_windows(Path("/nonexistent"), {"windows": []}, "s", None, offline_fixture_root=None, python="python",
                                            blind_review=False, receipt_fields={}, offline_cooldown_sleep=lambda s: None)
+
+
+def test_frozen_not_before_dates_are_550_days_after_each_year_end():
+    rule = SelectionRule()
+    assert rule.checkpoint_release_lag_days == 550
+    for end, first in zip(rule.checkpoint_ends_utc, rule.checkpoint_not_before_utc, strict=True):
+        assert date.fromisoformat(first) == date.fromisoformat(end) + timedelta(days=550)
+    assert rule.checkpoint_not_before_utc[0] == "2028-07-03"
+    with pytest.raises(SelectionDomainUnset):  # a date earlier than the lag cannot be frozen
+        require_schedule(replace(rule, checkpoint_not_before_utc=("2028-07-02",) + rule.checkpoint_not_before_utc[1:]))
+
+
+def test_reaching_the_date_without_an_official_release_record_queries_nothing(tmp_path):
+    good = RELEASE | {"retrieved_utc": "2025-11-11"}
+    bad_records = [None, {}, good | {"coverage_through_utc": "2025-11-09"}, good | {"source_url": "https://example.org/ztf"},
+                   good | {"source_url": "http://www.ztf.caltech.edu/x"}, good | {"retrieved_utc": "2025-11-10"},
+                   good | {"retrieved_utc": "2025-11-12"}, good | {"document_sha256": "xyz"}, good | {"products": ["single_exposure_metadata"]},
+                   good | {"release_identifier": " "}]
+    for k, record in enumerate(bad_records):
+        with pytest.raises(CheckpointNotAvailable):
+            _checkpoint_try(tmp_path, f"bad{k}", date(2025, 11, 11), release=record if record is not None else False)
+        assert not (tmp_path / f"bad{k}").exists()
+    assert not list(Path(governance.LEDGER_ROOT).rglob("*.jsonl"))
+    receipt, queries = _checkpoint_try(tmp_path, "ok", date(2025, 11, 11), release=good)
+    assert queries and receipt["calendar_checkpoint"]["release_record"]["release_identifier"] == "DR-synthetic"
+    tries = [e for e in _ledger(tmp_path).events() if e["kind"] == "attempt_try_started"]
+    assert tries[0]["calendar_checkpoint"]["release_record"]["document_sha256"] == "ab" * 32

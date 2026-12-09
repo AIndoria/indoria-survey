@@ -204,6 +204,9 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
     auth = tmp_path / "auth.json"
     auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True, "execution_attempt_id": "cli-test-attempt-0001"}))
     (tmp_path / "exclusions.json").write_text(json.dumps(manifest))
+    (tmp_path / "release.json").write_text(json.dumps({"source_url": "https://www.ztf.caltech.edu/ztf-public-releases.html", "release_identifier": "synthetic",
+                                                       "retrieved_utc": "2026-12-08", "document_sha256": "ab" * 32, "coverage_through_utc": "2026-12-31",
+                                                       "products": ["single_exposure_science_images", "single_exposure_metadata"]}))
     (tmp_path / "body.csv").write_bytes(world["body"])
     script = textwrap.dedent(f"""
         import json, sys
@@ -219,7 +222,7 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
         tool.tap_transport = lambda url, params: calls.append(1) or (200, body)
         from functools import partial
         from indoria.discovery import execution, selection
-        argv = ["execute", "--freeze", {str(freeze)!r}, "--authorisation", {str(auth)!r}, "--exclusions", {str(tmp_path / "exclusions.json")!r}, "--out", {str(tmp_path / "cli-out")!r}]
+        argv = ["execute", "--freeze", {str(freeze)!r}, "--authorisation", {str(auth)!r}, "--exclusions", {str(tmp_path / "exclusions.json")!r}, "--out", {str(tmp_path / "cli-out")!r}, "--release-record", {str(tmp_path / "release.json")!r}]
         from datetime import datetime
         class Clock(datetime):  # a fixed day before the first checkpoint is due
             @classmethod

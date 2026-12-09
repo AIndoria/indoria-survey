@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
 import numpy as np
@@ -40,7 +40,11 @@ class SelectionRule:
     date_start_utc: str = "2026-01-02"
     date_end_utc: str = ""  # empty: set per checkpoint. A non-empty value is a single fixed domain (development and offline fixtures)
     checkpoint_ends_utc: tuple = ("2026-12-31", "2027-12-31", "2028-12-31", "2029-12-31")
-    checkpoint_not_before_utc: tuple = ("2027-01-01", "2028-01-01", "2029-01-01", "2030-01-01")  # first UTC day a checkpoint may be queried
+    # first UTC day a checkpoint may be queried: its year end + checkpoint_release_lag_days (the archive's 550-day proprietary release
+    # lag). Reaching the date is necessary, not sufficient: an official release record establishing coverage through the year end is
+    # also required (``verify_release_record``). Post-2026 observing is not assumed; a year without qualifying data adds nothing.
+    checkpoint_not_before_utc: tuple = ("2028-07-03", "2029-07-03", "2030-07-04", "2031-07-04")
+    checkpoint_release_lag_days: int = 550
     require_infobits_zero: bool = True
     seeing_arcsec_min: float = 1.5
     seeing_arcsec_max: float = 4.0
@@ -85,8 +89,10 @@ def require_schedule(rule: SelectionRule) -> None:
         raise SelectionDomainUnset("no checkpoint schedule is declared")
     for end, first_day in zip(ends, not_before, strict=True):
         require_domain(replace(rule, date_end_utc=end))
-        if not date.fromisoformat(first_day) > date.fromisoformat(end):
-            raise SelectionDomainUnset(f"checkpoint {end} may be queried on {first_day}, before it has ended")
+        earliest = date.fromisoformat(end) + timedelta(days=rule.checkpoint_release_lag_days)
+        if not date.fromisoformat(first_day) > date.fromisoformat(end) or date.fromisoformat(first_day) < earliest:
+            raise SelectionDomainUnset(f"checkpoint {end} may be queried on {first_day}, before it has ended and "
+                                       f"{rule.checkpoint_release_lag_days} days have passed (earliest {earliest.isoformat()})")
     if list(ends) != sorted(set(ends)):
         raise SelectionDomainUnset(f"checkpoint ends are not strictly increasing: {ends}")
 
@@ -104,6 +110,39 @@ def at_checkpoint(rule: SelectionRule, index: int, today: date) -> SelectionRule
         raise CheckpointNotAvailable(f"checkpoint {rule.checkpoint_ends_utc[index]} may not be queried before "
                                      f"{rule.checkpoint_not_before_utc[index]} UTC (today {today.isoformat()})")
     return replace(rule, date_end_utc=rule.checkpoint_ends_utc[index])
+
+
+RELEASE_RECORD_FIELDS = ("source_url", "release_identifier", "retrieved_utc", "document_sha256", "products", "coverage_through_utc")
+RELEASE_PRODUCTS = ("single_exposure_science_images", "single_exposure_metadata")
+
+
+def verify_release_record(record, cumulative_end_utc: str, not_before_utc: str, today: date) -> dict:
+    """An official ZTF/IRSA release record, supplied by the operator for one checkpoint, establishes archive coverage through the
+    checkpoint's year end for the single-exposure products. Reading release documentation is not a metadata query. The record is
+    checked for form (an https source, a retrieval date between the not-before date and today, a document digest, both products,
+    coverage on or after the year end) and is stored with the try; its authenticity is the operator's attestation and is auditable
+    from the digest. Returns the normalised record; raises ``CheckpointNotAvailable`` otherwise."""
+    if not isinstance(record, dict) or any(k not in record for k in RELEASE_RECORD_FIELDS):
+        raise CheckpointNotAvailable(f"an official release record with {RELEASE_RECORD_FIELDS} is required before this checkpoint may be queried")
+    try:
+        retrieved, coverage = date.fromisoformat(record["retrieved_utc"]), date.fromisoformat(record["coverage_through_utc"])
+    except (TypeError, ValueError):
+        raise CheckpointNotAvailable("release record dates must be ISO calendar dates") from None
+    url, digest = str(record["source_url"]), str(record["document_sha256"])
+    host = url.split("/")[2].lower() if url.startswith("https://") and len(url.split("/")) > 2 else ""
+    if not (host == "ztf.caltech.edu" or host.endswith(".ztf.caltech.edu") or host == "irsa.ipac.caltech.edu"):
+        raise CheckpointNotAvailable(f"release record source must be an https ztf.caltech.edu or irsa.ipac.caltech.edu page, not {url!r}")
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise CheckpointNotAvailable("release record document_sha256 must be a lowercase SHA-256 hex digest")
+    if not str(record["release_identifier"]).strip():
+        raise CheckpointNotAvailable("release record needs a release identifier")
+    if not set(RELEASE_PRODUCTS) <= set(record["products"]):
+        raise CheckpointNotAvailable(f"release record must cover {RELEASE_PRODUCTS}")
+    if not date.fromisoformat(not_before_utc) <= retrieved <= today:
+        raise CheckpointNotAvailable(f"release record must be retrieved between {not_before_utc} and today ({today.isoformat()})")
+    if coverage < date.fromisoformat(cumulative_end_utc):
+        raise CheckpointNotAvailable(f"release record covers only through {coverage.isoformat()}, before {cumulative_end_utc}")
+    return {k: record[k] for k in RELEASE_RECORD_FIELDS} | {"products": sorted(record["products"])}
 
 
 def palomar_night_key(obsjd: float) -> str:
@@ -328,5 +367,5 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     }
 
 
-__all__ = ["SelectionRule", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+__all__ = ["SelectionRule", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "verify_release_record", "RELEASE_RECORD_FIELDS", "RELEASE_PRODUCTS", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
            "secondary_cell", "math"]
