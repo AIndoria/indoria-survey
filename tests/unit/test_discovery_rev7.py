@@ -252,6 +252,7 @@ def test_non_stationary_matched_candidates_and_the_unresolved_burden_are_unchang
                 rec.candidate_ids = [*unresolved, f"k{i}-a", f"k{i}-b"]
                 rec.objective_stationary.update({f"k{i}-a": False, f"k{i}-b": None})
                 rec.adjudications[f"k{i}-a"] = "plausible_real_mover"
+                rec.adjudications[f"k{i}-b"] = "artifact_or_residual"  # revision 11: an objective abstention needs a resolved disposition
             ws.append(rec)
         return ws
     before = acceptance.p2(acceptance.ArmEvidence("A", windows(False), 24, True))
@@ -261,7 +262,8 @@ def test_non_stationary_matched_candidates_and_the_unresolved_burden_are_unchang
         assert before["detail"][key] == after["detail"][key], key
     assert after["detail"]["unresolved_candidates"] == 36 and after["detail"]["executed_windows"] == 24
     assert after["detail"]["candidates_scanned_for_stationary"] == 36 + 48 and after["detail"]["stationary_chains"] == 0
-    assert after["detail"]["objective_not_evaluable"] == []  # NOT_EVALUABLE on a matched candidate is reported, never undecided burden
+    assert after["detail"]["objective_not_evaluable"] == sorted(f"w{i}:k{i}-b" for i in range(24))  # revision 11: matched ones are reported
+    assert after["detail"]["not_evaluable_without_human_disposition"] == []
 
 
 def test_end_to_end_a_human_stationary_label_on_the_truth_matched_mover_fails_p2(pre_truth, tmp_path):

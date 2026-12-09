@@ -374,7 +374,8 @@ class AttemptLedger:
     The first event is ``ledger_genesis`` {ledger_rule, ledger_id, freeze_sha256}; every later event carries the same
     ``freeze_sha256``; opening a ledger whose genesis or events name another freeze or identity refuses.
 
-    Events: ``attempt_try_started``, ``attempt_pre_pixel_ended``, ``attempt_selection_shortfall``, ``attempt_pixels_opened``
+    Events: ``attempt_try_started``, ``attempt_pre_pixel_ended``, ``checkpoint_shortfall`` (revision 11: a certified shortfall at a
+    predeclared calendar checkpoint; the attempt stays PRE_PIXEL), ``attempt_selection_shortfall``, ``attempt_pixels_opened``
     (with the selected window, exposure and field-night identities), ``attempt_execute_completed``, ``attempt_aborted_spent``,
     ``attempt_finalized``. ``pixels_opened`` becomes true for an attempt at the moment ``attempt_pixels_opened`` is durably
     appended; execute appends it before the first benchmark product request is issued."""
@@ -406,6 +407,10 @@ class AttemptLedger:
 
     def head(self) -> dict:
         return {"ledger_id": self.ledger_id, "events": self.audit.n, "chain_head": self.audit.prev}
+
+    def checkpoint_shortfalls(self) -> list[dict]:
+        """Revision 11: the non-terminal and terminal calendar-checkpoint shortfalls of this FREEZE, any attempt, in order."""
+        return [e for e in self.events() if e["kind"] == "checkpoint_shortfall"]
 
     def state(self, attempt_id: str) -> str:
         kinds = [e["kind"] for e in self.events(attempt_id)]

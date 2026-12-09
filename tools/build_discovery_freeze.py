@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Assemble the pre-execution freeze package (revision 10; includes the revision-9 amendment-1 repairs) for the prospective discovery benchmark.
+"""Assemble the pre-execution freeze package (revision 11; includes the revision-9 amendment-1 repairs) for the prospective discovery benchmark.
 
 Reads only repository state, the frozen configuration, the committed selection rule and the
 development-regression summary. It opens no science pixels, candidates or truth for fresh windows.
@@ -30,7 +30,7 @@ from indoria.discovery.selection import (
     PALOMAR_EAST_LONGITUDE_DEG,
     SELECTION_RULE_ID,
     SelectionRule,
-    require_domain,
+    require_schedule,
 )
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
 
@@ -84,7 +84,7 @@ def main() -> None:
     ap.add_argument("--power", required=True)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
-    require_domain(SelectionRule())  # no freeze can be built while the prospective bounds are undeclared
+    require_schedule(SelectionRule())  # no freeze can be built without a well-formed predeclared checkpoint schedule
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs", "uv.lock")
     if dirty:
         raise SystemExit(f"working tree has uncommitted code changes:\n{dirty}")
@@ -92,7 +92,7 @@ def main() -> None:
     consumed, ledgers_checked = consumed_prior_samples(json.loads(args.supersedes), json.loads(Path(args.exclusions).read_text()))
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
-        "schema": "indoria-discovery-preexecution-freeze-v10",
+        "schema": "indoria-discovery-preexecution-freeze-v11",
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -123,7 +123,7 @@ def main() -> None:
                                               "palomar_east_longitude_deg": PALOMAR_EAST_LONGITUDE_DEG, "replaces": "floor(JD) (12:00 UTC boundary inside winter nights)"},
                       "power_rationale_sha256": sha(Path(args.power)),
                       "selector_method_id": roster.METHOD_ID,
-                      "shortfall_behaviour": "SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened, only when the exact selector certifies infeasibility over a certified-complete pool; no cross-stratum backfill; one window per field and per Palomar night retained"},
+                      "shortfall_behaviour": "a certified shortfall (exact selector, certified-complete cumulative pool) at a non-final calendar checkpoint waits for the next one (governance_v11.calendar_attempt); at the final checkpoint it is the terminal SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill; one window per field and per Palomar night retained"},
         "production_runner": {"entry_point": "tools/run_discovery_benchmark.py", "entry_point_sha256": sha(ROOT / "tools/run_discovery_benchmark.py"),
                               "modules": {p.name: sha(p) for p in sorted((ROOT / "src/indoria/discovery").glob("*.py"))},
                               "authorisation": "requires an authorisation record naming this exact package SHA-256 and the frozen code commit",
@@ -176,8 +176,8 @@ def main() -> None:
         },
         "governance_v5": {
             "window_execution_seal": {"file": "windows/<window_id>/WINDOW-EXECUTION-SEAL.json (read-only, self-hashed; written by execute after the window worker finished)",
-                                      "schema": "indoria-window-execution-seal-v1",
-                                      "binds": ["window_id", "selection_sha256", "config_sha256", "sha256 or recorded absence of geometry.json, worker-result.json, acquired-products.json",
+                                      "schema": "indoria-window-execution-seal-v2",
+                                      "binds": ["window_id", "selection_sha256", "config_sha256", "sha256 or recorded absence of geometry.json, worker-result.json, acquired-products.json and, for a deferred window, acquired-products.first-pass.json",
                                                 "per-arm payload_sha256 and seal_file_sha256", "seal_sha256 = SHA-256(json.dumps(seal without seal_sha256, indent=1, sort_keys=True))"],
                                       "receipt_field": "window_seals_sha256 = SHA-256(canonical({window_id: seal_sha256})); audit event window_seals_complete carries the same value",
                                       "verified": ["verify_execute_handoff at finalize", "immediately before the truth gate opens"],
@@ -246,7 +246,7 @@ def main() -> None:
                 "residual": "a ledger deleted by hand, or execution under another account/host, is outside software enforcement; the procedural anchors are the committed authorisation record, the committed external checkpoint and the ledger head recorded in the execute receipt"},
             "p2_stationary_gate": {"scope": "every sealed candidate of every executed/scored window (WindowRecord.candidate_ids + sealed stationary evidence)",
                                    "fails_on": "objective_stationary_chain is True OR human label stationary_chain, regardless of any known-object association",
-                                   "unchanged": ["unresolved burden: post-truth unresolved set, Garwood count and executed-window denominator", "undecided rule (unresolved candidates only)", "P1 (no candidate is removed from P1)"],
+                                   "unchanged": ["unresolved burden: post-truth unresolved set, Garwood count and executed-window denominator", "undecided rule for unresolved candidates (extended by governance_v11.p2_objective_abstention)", "P1 (no candidate is removed from P1)"],
                                    "reporting": ["stationary_unresolved", "stationary_with_known_object_association", "candidates_scanned_for_stationary"]},
             "acquisition": {"order": OPS.acquisition_order, "phase_1": "science+mask of every selected exposure; decides ACQUIRED / ACQUISITION_UNAVAILABLE / FAILED",
                             "phase_2": "Arm-B difference products only if phase 1 ACQUIRED, within the remaining per-window budget; any failure or budget exhaustion here is per-exposure Arm-B unavailability only",
@@ -268,8 +268,8 @@ def main() -> None:
         },
         "governance_v9": {
             "design": {"windows": SelectionRule().n_windows, "exposures_per_window": SelectionRule().window_exposures,
-                       "galactic_targets": list(SelectionRule().galactic_targets), "metadata_domain": [SelectionRule().date_start_utc, SelectionRule().date_end_utc],
-                       "development_only_domains": [["2022-01-01", "2023-12-31"], ["2024-01-01", "2025-12-31"]]},
+                       "galactic_targets": list(SelectionRule().galactic_targets), "metadata_domain": "calendar checkpoints, see governance_v11.calendar_attempt",
+                       "development_only_domains": [["2020-02-02", "2021-12-30"], ["2022-01-01", "2023-12-31"], ["2024-01-01", "2025-12-31"]]},
             "exact_selection": {"method_id": roster.METHOD_ID, "solver": "scipy.optimize.milp (HiGHS), mip_rel_gap 0", "time_limit_seconds_per_solve": roster.SOLVE_TIME_LIMIT_SECONDS,
                                 "hard_constraints": ["exact galactic targets", "max one window per field", "max one window per Palomar night", "all frozen eligibility filters and exclusions"],
                                 "objective": ["1: maximum number of distinct (galactic, seeing, depth, cadence) cells",
@@ -289,7 +289,7 @@ def main() -> None:
                                "truth_requests_minimum": SelectionRule().n_windows * SelectionRule().window_exposures},
             "capacity": "TilingConfig.max_detections_per_exposure is enforced by both arms through extraction.enforce_detection_ceiling (CapacityError -> CAPACITY_FAILURE)",
             "reporting_only": ["arm_comparison.paired_shared_eligibility / eligible_only_in_a / eligible_only_in_b / union_end_to_end_yield", "p1_evidence_concentration"],
-            "carried_forward_evidence": {"items": ["development regression summary", "provider validation", "visual demo summary", "stationary predicate validation", "retrospective comparison", "power rationale (Rev-6 history)"],
+            "carried_forward_evidence": {"items": ["development regression summary", "provider validation", "visual demo summary", "retrospective comparison"],
                                          "status": "produced with six-exposure development windows and, for truth, the first-exposure cone; historical context only, not validation of revision 9"},
         },
         "governance_v9_amendment_1": {
@@ -300,16 +300,6 @@ def main() -> None:
             "metadata_duplicates": "resolved once after all chunks, ascending NUMERIC pid, independent of input order; non-finite numeric values (NaN, inf) are rejected rows",
         },
         "governance_v10": {
-            "reason": "revision 9 amendment 1 ended in a certified selection shortfall (0 / 0 / 50 candidates by Galactic stratum, at most 7 selectable) before any pixel was opened; 2022-2023 and 2024-2025 metadata are exposed and development-only",
-            "design_unchanged": ["24 windows", "five exposures", "4 / 4 / 16 Galactic allocation", "|beta| <= 15 deg", "one window per field and per Palomar night", "quality/filter/CCD/quadrant requirements",
-                                 "selected adjacent gaps 2-40 min", "selected span 20-120 min", "exposure exclusion manifest V6", "P1/P2/P3/P4/P5 thresholds and gates", "roster architecture (exact 4/4/16, diversity, seeded tie-break)"],
-            "metadata_domain": {"utc_dates": [SelectionRule().date_start_utc, SelectionRule().date_end_utc],
-                                "chosen_from": "provenance records only; the metadata availability of this interval was not queried or inspected",
-                                "provenance_inventory_planning_commit": "af6b4f68fe25dfa782c7a674d8b32eb004e134f6",
-                                "inventory_path": "reports/evidence/phase07/metadata-interval-provenance-inventory/INVENTORY.md",
-                                "margins": "Phase-05 population ended at UTC < 2020-02-01 and the 2022 development domain begins 2022-01-01 UTC; the night key changes at 19:47 UTC, so these dates are nights 2020-02-01 .. 2021-12-29 and exactly one unqueried night key lies between each pair of domains (tested)",
-                                "survey_phase": "the interval spans the ZTF-I to ZTF-II transition around December 2020; no phase quota and no phase-dependent selection; composition is reported only",
-                                "development_only": ["2022-2023", "2024-2025"]},
             "window_construction": {
                 "rule_id": SELECTION_RULE_ID,
                 "unit": "one candidate window per (field, CCD, quadrant, Palomar night) group",
@@ -329,6 +319,26 @@ def main() -> None:
                                "no_new_thresholds": True},
             "interpretation_limits": ["a prospective PASS supports the already-defined aggregate benchmark claim for the selected roster",
                                       "it does not establish equal performance by Galactic stratum or between ZTF survey phases, a population-wide survey recovery rate, or formal independence of object-window appearances"],
+        },
+        "governance_v11": {
+            "calendar_attempt": {
+                "cumulative_start_utc": SelectionRule().date_start_utc,
+                "checkpoint_ends_utc": list(SelectionRule().checkpoint_ends_utc),
+                "checkpoint_not_before_utc": list(SelectionRule().checkpoint_not_before_utc),
+                "start_basis": "the last exposed query ended before 2026-01-01 UTC; one unqueried night key (2025-12-31) separates the domains",
+                "checkpoint_choice": "the number of checkpoint_shortfall events in the freeze's canonical ledger; never an argument; refused (nothing recorded) before its not-before date",
+                "non_final_shortfall": "CHECKPOINT-RECEIPT.json, ledger event checkpoint_shortfall with the selector certificate; attempt stays PRE_PIXEL",
+                "first_filling_checkpoint": "its deterministic roster is sealed and the run proceeds to pixels; no later checkpoint is queried",
+                "final_shortfall": "terminal SELECTION_SHORTFALL_INCONCLUSIVE before pixels",
+                "invariant": ["seed (freeze SHA-256)", "quotas", "selector", "exclusions", "start date", "checkpoint dates"],
+                "claim": "the result applies to the first qualifying cumulative period",
+                "known_limit": "the archive releases proprietary-programme images about 550 days after acquisition and public ones after about 60 days, so a checkpoint sees the part of its years released by the day it is queried"},
+            "p2_objective_abstention": {"scope": "every sealed candidate with objective_stationary_chain None, whatever its truth association",
+                                        "stationary_chain": "P2 FAIL", "resolved_non_stationary": "no stationary failure from that candidate",
+                                        "undecided_or_missing": "P2 INCONCLUSIVE unless another condition already makes it FAIL",
+                                        "reporting": ["objective_not_evaluable", "not_evaluable_without_human_disposition"]},
+            "deferred_acquisition": {"cooldown_seconds": OPS.deferred_pass_cooldown_seconds,
+                                     "rule": "after the whole first sweep, one pass over exactly the ACQUISITION_UNAVAILABLE windows; same window, products and policy; no reselection or replacement"},
         },
         "execution_authorised": False,
     }

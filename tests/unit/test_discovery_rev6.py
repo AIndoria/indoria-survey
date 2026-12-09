@@ -499,7 +499,7 @@ def test_objective_stationary_evidence_cannot_be_overridden_and_human_stationary
     assert g["outcome"] == "FAIL" and g["detail"]["human_stationary_labels"] == 1 and g["detail"]["objective_stationary_chains"] == 0
     ws = [_rec("w1", unresolved=["n1"], labels={}, objective={"n1": None})] + [_rec(f"w{i}") for i in range(2, 25)]
     g = acceptance.p2(acceptance.ArmEvidence("A", ws, 24, True))  # not evaluable and undecided -> INCONCLUSIVE, never PASS
-    assert g["outcome"] == "INCONCLUSIVE" and g["detail"]["objective_not_evaluable"] == ["n1"]
+    assert g["outcome"] == "INCONCLUSIVE" and g["detail"]["objective_not_evaluable"] == ["w1:n1"]
     ws = [_rec("w1", unresolved=["m1"], labels={"m1": "plausible_real_mover"}, objective={"m1": False})] + [_rec(f"w{i}") for i in range(2, 25)]
     assert acceptance.p2(acceptance.ArmEvidence("A", ws, 24, True))["outcome"] == "PASS"
 

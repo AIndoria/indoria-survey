@@ -35,8 +35,13 @@ Revision-6/7 lifecycle and crash semantics of ``execute`` (revision 7: ONE canon
   again (fresh output directory, same frozen code and rules) because no benchmark pixel was requested;
 * revision 9: ``roster.SelectorFailure`` (the exact selector could not certify an answer) -> ``PRE_PIXEL_SELECTOR_FAILURE``,
   no selection manifest, attempt stays PRE_PIXEL; it is never recorded as a shortfall;
-* selection shortfall (certified infeasibility over a certified-complete metadata pool) -> terminal
-  ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
+* revision 11 calendar checkpoints: the frozen rule is a schedule of cumulative year ends. The checkpoint of a try is the number of
+  ``checkpoint_shortfall`` events in the freeze's ledger (never chosen by the operator); it refuses before its not-before date,
+  recording nothing. A certified shortfall at a non-final checkpoint writes ``CHECKPOINT-RECEIPT.json``, records
+  ``checkpoint_shortfall`` and leaves the attempt PRE_PIXEL for the next checkpoint; the first checkpoint that fills the roster
+  seals it and proceeds to pixels. Only a primary_prospective try advances the schedule;
+* selection shortfall at the final checkpoint (or on a fixed domain): certified infeasibility over a certified-complete metadata
+  pool -> terminal ``SELECTION_SHORTFALL_INCONCLUSIVE`` (ledger ``attempt_selection_shortfall``);
 * ``pixels_opened``: the ledger event ``attempt_pixels_opened`` is durably appended (fsync), then the audit event
   ``pixels_opening``, BEFORE the first window worker starts; the ledger event records every selected window, exposure
   and field-night. From then on the attempt is SPENT and the FREEZE's prospective sample is consumed: a crash before the
@@ -58,6 +63,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from indoria.discovery import metadata
@@ -90,7 +96,15 @@ from indoria.discovery.governance import (  # noqa: F401
 from indoria.discovery.operations import OPS
 from indoria.discovery.records import canonical, sha256_text
 from indoria.discovery.seal_io import ArmSeal, TruthSeparationError, seal_arm_output, verify_seal
-from indoria.discovery.selection import SelectionRule, SelectorFailure, require_domain, select_windows
+from indoria.discovery.selection import (
+    SelectionRule,
+    SelectorFailure,
+    at_checkpoint,
+    is_scheduled,
+    require_domain,
+    require_schedule,
+    select_windows,
+)
 from indoria.discovery.visual_spec import VISUAL
 from indoria.discovery.window_exec import ARMS, FIRST_PASS_RECORD, TYPED_FAILURES, _failed_payload, execute_window, write_text  # noqa: F401
 
@@ -141,7 +155,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                 python: str = sys.executable, blind_review: bool = True, repo_root: Path | None = None,
                 enforce_identity: bool | None = None, attempt: dict | None = None, metadata_sleep=None,
                 offline_fault_plan: Path | None = None, worker_timeout_seconds: float | None = None,
-                offline_worker_hang_seconds: float = 0.0, offline_cooldown_sleep=None) -> dict:
+                offline_worker_hang_seconds: float = 0.0, offline_cooldown_sleep=None, offline_today: date | None = None) -> dict:
     """Steps 1-5 of the governed sequence; ends BEFORE any truth query (see the module docstring for crash semantics).
 
     Runtime identity (git HEAD, configuration, runner, every pinned module, operational policy, runtime environment, no
@@ -154,11 +168,13 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     identity_enforced = (not offline) if enforce_identity is None else enforce_identity
     if rule is not None and not offline:
         raise AuthorisationError("selection rule overrides are only permitted in offline fixture mode")
-    if (attempt is not None or offline_fault_plan is not None or offline_worker_hang_seconds or offline_cooldown_sleep is not None) and not offline:
+    if (attempt is not None or offline_fault_plan is not None or offline_worker_hang_seconds or offline_cooldown_sleep is not None
+            or offline_today is not None) and not offline:
         raise AuthorisationError("attempt overrides and fault injection are only permitted in offline fixture mode")
     auth = json.loads(Path(authorisation_path).read_text()) if (authorisation_path is not None and not offline) else None
     rule = rule or SelectionRule()
-    require_domain(rule)  # an undeclared domain refuses before the ledger, the output directory or any metadata work
+    scheduled = is_scheduled(rule)
+    (require_schedule if scheduled else require_domain)(rule)  # refuses before the ledger, the output directory or any metadata work
     out = Path(out)
     ledger, attempt_id, purpose, replays = ledger_for_execute(auth, attempt, out, freeze_sha)
     if not offline and ledger is None:
@@ -169,18 +185,25 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     prior_state = ledger.check_execute_allowed(attempt_id, purpose, replays) if ledger is not None else None
     if purpose == "primary_prospective":
         assert_consumed_observations_excluded(package, freeze_sha, exposure_exclusions)
+    checkpoint = None
+    if scheduled:
+        index = len(ledger.checkpoint_shortfalls()) if ledger is not None else 0
+        schedule = rule
+        rule = at_checkpoint(schedule, index, offline_today or datetime.now(UTC).date())  # refuses with nothing recorded
+        checkpoint = {"index": index + 1, "of": len(schedule.checkpoint_ends_utc), "cumulative_start_utc": rule.date_start_utc,
+                      "cumulative_end_utc": rule.date_end_utc, "final": index + 1 == len(schedule.checkpoint_ends_utc)}
     assert_fresh_output_dir(out)
     out.mkdir(parents=True, exist_ok=True)
     try_number = (ledger.tries(attempt_id) + 1) if ledger is not None else 1
     if ledger is not None:
         ledger.append("attempt_try_started", attempt_id, freeze_sha256=freeze_sha, out=str(out.resolve()), try_number=try_number,
                       prior_state=prior_state, code_commit=package["code"]["commit"], mode="offline_fixture" if offline else "production",
-                      purpose=purpose, replays_consumed_attempts=replays)
+                      purpose=purpose, replays_consumed_attempts=replays, calendar_checkpoint=checkpoint)
     audit = Audit(out / "audit.jsonl")
     audit.event("start", freeze_sha256=freeze_sha, mode="offline_fixture" if offline else "production", blind_review_requested=blind_review,
                 identity_enforced=identity_enforced, code_commit=package["code"]["commit"], execution_attempt_id=attempt_id, try_number=try_number,
                 operations_policy_sha256=OPS.sha256(), purpose=purpose, prospective=purpose == "primary_prospective",
-                attempt_ledger_id=ledger.ledger_id if ledger is not None else None)
+                attempt_ledger_id=ledger.ledger_id if ledger is not None else None, calendar_checkpoint=checkpoint)
     raw_dir = out / "metadata" / "raw"
 
     def store(digest, body):  # revision 9: every non-empty response, before it is parsed (error and overflow bodies included)
@@ -210,12 +233,28 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
         return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_SELECTOR_FAILURE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
     selection["metadata_pool_sha256"] = pool_sha
     selection["exclusion_manifest_sha256"] = exposure_exclusions["sha256"]
+    selection["calendar_checkpoint"] = checkpoint
     sel_sha = write_text(out / "selection" / "selection-manifest.json", canonical(selection), readonly=True)
     audit.event("selection_sealed", selection_sha256=sel_sha, status=selection["status"])
+    # a replay never advances the schedule: only a primary try records a checkpoint shortfall
+    if selection["status"] != "SELECTED" and checkpoint is not None and purpose == "primary_prospective" and ledger is not None:
+        ledger.append("checkpoint_shortfall", attempt_id, selection_sha256=sel_sha, metadata_pool_sha256=pool_sha,
+                      certificate=selection["selector"]["infeasibility_certificate"], **checkpoint)
+        audit.event("checkpoint_shortfall", selection_sha256=sel_sha, **checkpoint)
+        if not checkpoint["final"]:
+            receipt = {"schema": "indoria-checkpoint-receipt-v1", "status": "CHECKPOINT_SHORTFALL_AWAITING_NEXT", "state": "AWAITING_CHECKPOINT",
+                       "freeze_sha256": freeze_sha, "selection_sha256": sel_sha, "metadata_pool_sha256": pool_sha, "calendar_checkpoint": checkpoint,
+                       "next_cumulative_end_utc": schedule.checkpoint_ends_utc[checkpoint["index"]],
+                       "next_not_before_utc": schedule.checkpoint_not_before_utc[checkpoint["index"]],
+                       "infeasibility_certificate": selection["selector"]["infeasibility_certificate"],
+                       "stratum_counts_available": selection["stratum_counts_available"], "pixels_opened": False,
+                       "execution_attempt_id": attempt_id, "purpose": purpose}
+            write_text(out / "CHECKPOINT-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
+            return receipt
     if selection["status"] != "SELECTED":
         receipt = {"status": "SELECTION_SHORTFALL_INCONCLUSIVE", "state": "TERMINAL_SHORTFALL", "freeze_sha256": freeze_sha, "selection_sha256": sel_sha,
                    "stratum_counts_selected": selection["stratum_counts_selected"], "stratum_counts_available": selection["stratum_counts_available"],
-                   "pixels_opened": False, "execution_attempt_id": attempt_id, "purpose": purpose}
+                   "pixels_opened": False, "execution_attempt_id": attempt_id, "purpose": purpose, "calendar_checkpoint": checkpoint}
         write_text(out / "EXECUTION-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
         if ledger is not None:
             ledger.append("attempt_selection_shortfall", attempt_id, selection_sha256=sel_sha)
@@ -225,7 +264,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
         ledger.append("attempt_pixels_opened", attempt_id, selection_sha256=sel_sha, out=str(out.resolve()), purpose=purpose,
                       window_ids=[w["window_id"] for w in selection["windows"]],
                       exposure_ids=sorted({str(e) for w in selection["windows"] for e in w["exposure_ids"]}),
-                      field_nights=sorted({(str(w["field"]), w["night"]) for w in selection["windows"]}))
+                      field_nights=sorted({(str(w["field"]), w["night"]) for w in selection["windows"]}), calendar_checkpoint=checkpoint)
     audit.event("pixels_opening", selection_sha256=sel_sha, execution_attempt_id=attempt_id)
     receipt = execute_selected_windows(out, selection, sel_sha, audit, offline_fixture_root=offline_fixture_root, python=python,
                                        blind_review=blind_review, offline_fault_plan=offline_fault_plan, worker_timeout_seconds=worker_timeout_seconds,
@@ -237,7 +276,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                                                        "attempt_ledger_head_at_pixels_opened": ledger.head() if ledger is not None else None,
                                                        "attempt_ledger": str(ledger.path) if ledger is not None else None,
                                                        "purpose": purpose, "prospective": purpose == "primary_prospective",
-                                                       "replays_consumed_attempts": replays})
+                                                       "replays_consumed_attempts": replays, "calendar_checkpoint": checkpoint})
     if ledger is not None:
         ledger.append("attempt_execute_completed", attempt_id, out=str(out.resolve()),
                       execute_receipt_sha256=hashlib.sha256(_receipt_path(out).read_bytes()).hexdigest())
@@ -269,6 +308,7 @@ def attempt_status(freeze_sha: str, attempt_id: str | None = None) -> dict:
     consumed = ledger.consumed_attempts()
     return {"ledger": str(ledger.path), "ledger_head": ledger.head(), "prospective_sample_consumed": bool(consumed), "consumed_by": consumed,
             "consumed_observations": ledger.consumed_observations(),
+            "checkpoint_shortfalls": [{k: e.get(k) for k in ("index", "cumulative_end_utc", "selection_sha256")} for e in ledger.checkpoint_shortfalls()],
             "attempts": {a: {"state": ledger.state(a), "tries": ledger.tries(a), "purpose": ledger.purpose(a)} for a in ids}}
 
 

@@ -10,6 +10,9 @@ State machine (a real fresh run):
 
     run_discovery_benchmark.py execute  --freeze F --authorisation A --exclusions E --out DIR [--no-blind-review]
         metadata, selection + seal, acquisition, Arm A/B, arm seals, seal verification, blind visual products; STOPS (no truth).
+        Revision 11: the metadata domain is the next predeclared calendar checkpoint (from the ledger and today's UTC date, never an
+        argument). A shortfall at a non-final checkpoint ends CHECKPOINT_SHORTFALL_AWAITING_NEXT; run the same attempt again, into a
+        fresh --out, once the next checkpoint is due. A checkpoint that is not yet due refuses and records nothing.
         The authorisation names execution_attempt_id and purpose (primary_prospective | engineering_replay); the attempt
         ledger is the canonical ledger of the freeze (never chosen by the authorisation). A pre-pixel metadata outage ends
         PRE_PIXEL_RETRYABLE (re-run the same attempt into a fresh --out); once any attempt opens pixels the freeze's prospective

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import ROUND_HALF_EVEN, Decimal
 
@@ -34,11 +34,13 @@ PALOMAR_EAST_LONGITUDE_DEG = -116.8650
 @dataclass(frozen=True)
 class SelectionRule:
     filtercode: str = "zr"
-    # revision 11: the prospective UTC date bounds are NOT YET DECLARED. They must be chosen from provenance and observing seasons and
-    # written here before the first metadata query; until then every query and selection refuses (``require_domain``).
-    # 2020-02-02 .. 2021-12-30 (revision 10, consumed), 2022-2023 and 2024-2025 are exposed and development-only.
-    date_start_utc: str = ""
-    date_end_utc: str = ""
+    # revision 11: one cumulative calendar attempt. The pool starts after the exposed 2025 data (one unqueried night key, 2025-12-31,
+    # lies between) and ends at the end of a completed calendar year, taken in the frozen order below; ``at_checkpoint`` fills
+    # ``date_end_utc``. 2020-02-02 .. 2021-12-30 (revision 10, consumed), 2022-2023 and 2024-2025 are exposed and development-only.
+    date_start_utc: str = "2026-01-02"
+    date_end_utc: str = ""  # empty: set per checkpoint. A non-empty value is a single fixed domain (development and offline fixtures)
+    checkpoint_ends_utc: tuple = ("2026-12-31", "2027-12-31", "2028-12-31", "2029-12-31")
+    checkpoint_not_before_utc: tuple = ("2027-01-01", "2028-01-01", "2029-01-01", "2030-01-01")  # first UTC day a checkpoint may be queried
     require_infobits_zero: bool = True
     seeing_arcsec_min: float = 1.5
     seeing_arcsec_max: float = 4.0
@@ -63,6 +65,10 @@ class SelectionDomainUnset(ValueError):
     """The prospective metadata domain has not been declared (or is malformed): nothing may be queried or selected."""
 
 
+class CheckpointNotAvailable(ValueError):
+    """The next predeclared checkpoint is not yet due, or the schedule is exhausted: nothing may be queried or selected."""
+
+
 def require_domain(rule: SelectionRule) -> None:
     try:
         start, end = date.fromisoformat(rule.date_start_utc), date.fromisoformat(rule.date_end_utc)
@@ -70,6 +76,34 @@ def require_domain(rule: SelectionRule) -> None:
         raise SelectionDomainUnset(f"metadata domain is not declared: {rule.date_start_utc!r} .. {rule.date_end_utc!r}") from None
     if start > end:
         raise SelectionDomainUnset(f"metadata domain is empty: {rule.date_start_utc} .. {rule.date_end_utc}")
+
+
+def require_schedule(rule: SelectionRule) -> None:
+    """The frozen checkpoint schedule is well formed: increasing year ends after the start, each queried only after it has ended."""
+    ends, not_before = rule.checkpoint_ends_utc, rule.checkpoint_not_before_utc
+    if not ends or len(ends) != len(not_before):
+        raise SelectionDomainUnset("no checkpoint schedule is declared")
+    for end, first_day in zip(ends, not_before, strict=True):
+        require_domain(replace(rule, date_end_utc=end))
+        if not date.fromisoformat(first_day) > date.fromisoformat(end):
+            raise SelectionDomainUnset(f"checkpoint {end} may be queried on {first_day}, before it has ended")
+    if list(ends) != sorted(set(ends)):
+        raise SelectionDomainUnset(f"checkpoint ends are not strictly increasing: {ends}")
+
+
+def is_scheduled(rule: SelectionRule) -> bool:
+    return bool(rule.checkpoint_ends_utc) and not rule.date_end_utc
+
+
+def at_checkpoint(rule: SelectionRule, index: int, today: date) -> SelectionRule:
+    """The fixed-domain rule of checkpoint ``index`` (0-based); refuses an exhausted schedule or a checkpoint that is not yet due."""
+    require_schedule(rule)
+    if not 0 <= index < len(rule.checkpoint_ends_utc):
+        raise CheckpointNotAvailable("every predeclared checkpoint has been used: the calendar attempt is over")
+    if today < date.fromisoformat(rule.checkpoint_not_before_utc[index]):
+        raise CheckpointNotAvailable(f"checkpoint {rule.checkpoint_ends_utc[index]} may not be queried before "
+                                     f"{rule.checkpoint_not_before_utc[index]} UTC (today {today.isoformat()})")
+    return replace(rule, date_end_utc=rule.checkpoint_ends_utc[index])
 
 
 def palomar_night_key(obsjd: float) -> str:
@@ -294,5 +328,5 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     }
 
 
-__all__ = ["SelectionRule", "SelectionDomainUnset", "require_domain", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+__all__ = ["SelectionRule", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
            "secondary_cell", "math"]

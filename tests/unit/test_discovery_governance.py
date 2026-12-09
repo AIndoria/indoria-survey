@@ -220,10 +220,16 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
         from functools import partial
         from indoria.discovery import execution, selection
         argv = ["execute", "--freeze", {str(freeze)!r}, "--authorisation", {str(auth)!r}, "--exclusions", {str(tmp_path / "exclusions.json")!r}, "--out", {str(tmp_path / "cli-out")!r}]
-        try:  # revision 11: authorised and identity-verified, but the frozen rule has no declared domain: no query, no ledger entry
+        from datetime import datetime
+        class Clock(datetime):  # a fixed day before the first checkpoint is due
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 8, tzinfo=tz)
+        execution.datetime = Clock
+        try:  # revision 11: authorised and identity-verified, but no checkpoint is due: no query, no ledger entry, no output
             tool.main(argv)
-            raise SystemExit("an undeclared domain was not refused")
-        except selection.SelectionDomainUnset:
+            raise SystemExit("a checkpoint that is not due was not refused")
+        except selection.CheckpointNotAvailable:
             assert not calls and not Path({str(tmp_path / "ledgers")!r}).exists() and not Path({str(tmp_path / "cli-out")!r}).exists()
         execution.SelectionRule = partial(selection.SelectionRule, date_start_utc="2025-11-01", date_end_utc="2025-11-30")
         rc = tool.main(argv)

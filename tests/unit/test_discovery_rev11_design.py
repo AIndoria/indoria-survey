@@ -1,17 +1,28 @@
-"""Revision 11: 42 windows 7 / 7 / 28, undeclared prospective domain, one deferred acquisition pass.
+"""Revision 11: 42 windows 7 / 7 / 28, calendar checkpoints, objective-abstention P2 rule, one deferred acquisition pass.
 
 Synthetic data only: no network, no metadata query, no pixels, catalogs or truth."""
 
+import hashlib
 import json
+from dataclasses import replace
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 from test_discovery_execution import NO_EXCLUSIONS, RULE, _fixture, _freeze
+from test_discovery_rev7 import _rec
 from test_discovery_selection import _loose, _meta
 
 from indoria.discovery import acceptance, execution, governance, metadata
 from indoria.discovery.operations import OPS
-from indoria.discovery.selection import SelectionDomainUnset, SelectionRule, select_windows
+from indoria.discovery.selection import (
+    CheckpointNotAvailable,
+    SelectionDomainUnset,
+    SelectionRule,
+    at_checkpoint,
+    require_schedule,
+    select_windows,
+)
 
 
 def test_design_is_42_windows_7_7_28_with_strict_field_and_night_uniqueness():
@@ -23,25 +34,111 @@ def test_design_is_42_windows_7_7_28_with_strict_field_and_night_uniqueness():
     assert len({w["field"] for w in out["windows"]}) == len({w["night"] for w in out["windows"]}) == 42
 
 
-def test_undeclared_domain_refuses_every_query_and_selection_path_before_any_work(tmp_path):
+def test_frozen_calendar_schedule():
+    rule = SelectionRule()
+    assert (rule.date_start_utc, rule.date_end_utc) == ("2026-01-02", "")
+    assert rule.checkpoint_ends_utc == ("2026-12-31", "2027-12-31", "2028-12-31", "2029-12-31")
+    assert rule.checkpoint_not_before_utc == ("2027-01-01", "2028-01-01", "2029-01-01", "2030-01-01")
+    require_schedule(rule)
+    for k, end in enumerate(rule.checkpoint_ends_utc):  # cumulative: the start never moves
+        due = date.fromisoformat(rule.checkpoint_not_before_utc[k])
+        effective = at_checkpoint(rule, k, due)
+        assert (effective.date_start_utc, effective.date_end_utc) == ("2026-01-02", end)
+        with pytest.raises(CheckpointNotAvailable):
+            at_checkpoint(rule, k, due - timedelta(days=1))
+    with pytest.raises(CheckpointNotAvailable):
+        at_checkpoint(rule, 4, date(2040, 1, 1))
+    for bad in ({"checkpoint_ends_utc": ()}, {"checkpoint_not_before_utc": ("2026-12-31",) * 4},
+                {"checkpoint_ends_utc": ("2027-12-31", "2026-12-31", "2028-12-31", "2029-12-31")}):
+        with pytest.raises(SelectionDomainUnset):
+            require_schedule(replace(rule, **bad))
+
+
+def test_a_schedule_without_a_fixed_end_cannot_be_queried_or_selected_directly(tmp_path):
+    for call in (lambda: metadata.jd_chunks(SelectionRule()), lambda: select_windows([], "s")):
+        with pytest.raises(SelectionDomainUnset):
+            call()
+
+
+# synthetic schedule: the fixture window lies after the first end and inside the second
+SCHEDULE = replace(RULE, date_end_utc="", checkpoint_ends_utc=("2025-11-10", "2025-11-30", "2025-12-31"),
+                   checkpoint_not_before_utc=("2025-11-11", "2025-12-01", "2026-01-01"))
+ATTEMPT = {"execution_attempt_id": "rev11-checkpoint-attempt-01"}
+
+
+def _checkpoint_try(tmp_path, name, today, *, rule=SCHEDULE, attempt=ATTEMPT):
     _, products, body = _fixture(tmp_path)
-    calls = []
+    queries = []
 
     def transport(url, params):
-        calls.append(url)
+        queries.append(dict(params)["QUERY"])
         return 200, body
 
-    assert (SelectionRule().date_start_utc, SelectionRule().date_end_utc) == ("", "")
-    with pytest.raises(SelectionDomainUnset):
-        metadata.jd_chunks(SelectionRule())
-    with pytest.raises(SelectionDomainUnset):
-        metadata.fetch_metadata(SelectionRule(), transport, lambda d, b: None)
-    with pytest.raises(SelectionDomainUnset):
-        select_windows([], "s")
-    with pytest.raises(SelectionDomainUnset):
-        execution.run_execute(tmp_path / "out", _freeze(tmp_path), None, metadata_transport=transport, exposure_exclusions=NO_EXCLUSIONS,
-                              offline_fixture_root=products, attempt={"execution_attempt_id": "rev11-test-attempt-0001"})
-    assert calls == [] and not (tmp_path / "out").exists() and not list(Path(governance.LEDGER_ROOT).rglob("*.jsonl"))
+    receipt = execution.run_execute(tmp_path / name, _freeze(tmp_path), None, metadata_transport=transport, exposure_exclusions=NO_EXCLUSIONS,
+                                    offline_fixture_root=products, rule=rule, attempt=attempt, offline_today=today)
+    return receipt, queries
+
+
+def _ledger(tmp_path):
+    return governance.AttemptLedger.canonical(hashlib.sha256(_freeze(tmp_path).read_bytes()).hexdigest())
+
+
+def test_a_checkpoint_that_is_not_due_refuses_with_nothing_recorded(tmp_path):
+    with pytest.raises(CheckpointNotAvailable):
+        _checkpoint_try(tmp_path, "early", date(2025, 11, 10))
+    assert not (tmp_path / "early").exists() and not list(Path(governance.LEDGER_ROOT).rglob("*.jsonl"))
+
+
+def test_shortfall_waits_for_the_next_checkpoint_and_the_first_filling_one_opens_pixels(tmp_path):
+    first, q1 = _checkpoint_try(tmp_path, "c1", date(2025, 11, 11))
+    assert first["state"] == "AWAITING_CHECKPOINT" and first["pixels_opened"] is False and first["next_cumulative_end_utc"] == "2025-11-30"
+    assert first["infeasibility_certificate"]["max_windows_under_quota_caps"] == 0
+    assert (tmp_path / "c1" / "CHECKPOINT-RECEIPT.json").exists() and not (tmp_path / "c1" / "EXECUTION-RECEIPT.json").exists()
+    ledger = _ledger(tmp_path)
+    assert ledger.state(ATTEMPT["execution_attempt_id"]) == "PRE_PIXEL" and len(ledger.checkpoint_shortfalls()) == 1
+    with pytest.raises(CheckpointNotAvailable):  # the schedule has advanced: the second checkpoint is not due yet
+        _checkpoint_try(tmp_path, "c2-early", date(2025, 11, 20))
+    second, q2 = _checkpoint_try(tmp_path, "c2", date(2025, 12, 1))
+    assert second["status"] == "AWAITING_REVIEW_THEN_FINALIZE" and second["calendar_checkpoint"]["index"] == 2
+    assert second["calendar_checkpoint"]["cumulative_end_utc"] == "2025-11-30" and len(q2) >= len(q1)
+    manifest = json.loads((tmp_path / "c2" / "selection" / "selection-manifest.json").read_text())
+    assert manifest["rule"]["date_start_utc"] == "2025-11-01" and manifest["rule"]["date_end_utc"] == "2025-11-30"
+    assert manifest["seed"] == hashlib.sha256(_freeze(tmp_path).read_bytes()).hexdigest()
+    opened = [e for e in _ledger(tmp_path).events() if e["kind"] == "attempt_pixels_opened"]
+    assert [e["calendar_checkpoint"]["index"] for e in opened] == [2]
+
+
+def test_shortfall_at_the_final_checkpoint_is_terminal_before_pixels(tmp_path):
+    impossible = replace(SCHEDULE, n_windows=2, galactic_targets=(0, 0, 2))
+    states = [_checkpoint_try(tmp_path, f"c{k}", day, rule=impossible)[0]["state"]
+              for k, day in enumerate((date(2025, 11, 11), date(2025, 12, 1), date(2026, 1, 1)))]
+    assert states == ["AWAITING_CHECKPOINT", "AWAITING_CHECKPOINT", "TERMINAL_SHORTFALL"]
+    ledger = _ledger(tmp_path)
+    assert ledger.state(ATTEMPT["execution_attempt_id"]) == "SHORTFALL" and ledger.consumed_attempts() == []
+    with pytest.raises(governance.AttemptLedgerError):
+        _checkpoint_try(tmp_path, "again", date(2027, 1, 1), rule=impossible)
+    with pytest.raises(CheckpointNotAvailable):  # a new attempt ID cannot restart the schedule
+        _checkpoint_try(tmp_path, "other", date(2027, 1, 1), rule=impossible, attempt={"execution_attempt_id": "rev11-checkpoint-attempt-02"})
+    assert not list(tmp_path.glob("*/windows"))
+
+
+def test_objective_and_human_abstention_on_a_truth_matched_candidate_is_inconclusive():
+    def evidence(label):
+        matched = _rec("w1", objective={"k1": None}, labels={} if label is None else {"k1": label})
+        matched.candidate_ids = ["k1"]  # truth-matched: not in the unresolved list
+        return acceptance.ArmEvidence("A", [matched] + [_rec(f"w{i}") for i in range(2, 43)], 42, True)
+
+    for label in ("undecided", None):
+        g = acceptance.p2(evidence(label))
+        assert g["outcome"] == "INCONCLUSIVE" and g["detail"]["unresolved_candidates"] == 0 and g["detail"]["undecided"] == 1
+        assert g["detail"]["objective_not_evaluable"] == g["detail"]["not_evaluable_without_human_disposition"] == ["w1:k1"]
+    for label in ("plausible_real_mover", "artifact_or_residual"):
+        g = acceptance.p2(evidence(label))
+        assert g["outcome"] == "PASS" and g["detail"]["objective_not_evaluable"] == ["w1:k1"]
+    assert acceptance.p2(evidence("stationary_chain"))["outcome"] == "FAIL"
+    failing = evidence("undecided")
+    failing.windows[1].objective_stationary = {"s1": True}  # another condition already fails P2
+    assert acceptance.p2(failing)["outcome"] == "FAIL"
 
 
 def _execute(tmp_path, first_faults, deferred_faults=None, **kw):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Exposed-data validation of the objective stationary-chain predicate (revision 6). DEVELOPMENT DATA ONLY.
+"""Exposed-data validation of the objective stationary-chain predicate (revision 6; run against rule v2 for revision 11). DEVELOPMENT DATA ONLY.
 
 No network, no truth query, no fresh data. Every window here was inspected in earlier phases (permanently exposed).
 
@@ -195,6 +195,7 @@ def main() -> None:
                      "constructed_flagged": sum(1 for p in pos_ok if p["kind"].startswith("constructed") and p["evidence"]["objective_stationary_chain"]),
                      "by_kind": {k: {"n": sum(1 for p in pos_ok if p["kind"] == k), "flagged": sum(1 for p in pos_ok if p["kind"] == k and p["evidence"]["objective_stationary_chain"])}
                                  for k in sorted({p["kind"] for p in pos_ok})},
+                     "constructed_not_evaluable": sum(1 for p in pos_ok if p["kind"].startswith("constructed") and p["evidence"]["objective_stationary_chain"] is None),
                      "errors": [p for p in positive if "error" in p]},
         "negative": {"known_object_matched_candidates": len(real), "known_object_matched_flagged": sorted(n["candidate_id"] for n in real if n["evidence"].get("objective_stationary_chain")),
                      "unresolved_candidates": len(unres), "unresolved_flagged": sorted(n["candidate_id"] for n in unres if n["evidence"].get("objective_stationary_chain")),

@@ -10,7 +10,9 @@ All statistics are exact and frozen:
   weaken the objective finding. Revision 7: the hard gate scans EVERY sealed candidate of every executed/scored window,
   not only the unresolved ones; a post-truth known-object association can never weaken or erase a pre-truth
   stationary-chain finding (the association is reported next to the stationary evidence). The unresolved burden, its
-  count and denominator, and the undecided rule (unresolved candidates only) are unchanged. With 42 executed windows
+  count and denominator are unchanged. Revision 11: a candidate whose objective determination is NOT_EVALUABLE, whatever
+  its truth association, needs a resolved sealed human disposition; ``undecided`` or none makes P2 INCONCLUSIVE (unless
+  already FAIL). The undecided rule for unresolved candidates is unchanged. With 42 executed windows
   (revision 11) the largest passing aggregate unresolved count is 68 (k = 68: upper 1.981/window; k = 69: 2.007/window).
 * P3 (revision 6): an archive/network-unavailable window (``ACQUISITION_UNAVAILABLE``, after the frozen retry policy)
   makes P3 INCONCLUSIVE, never FAIL; every FAILED window (absent/invalid product, processing, software, capacity,
@@ -123,8 +125,10 @@ def p2(ev: ArmEvidence) -> dict:
     human_stationary = sorted(f"{w}:{c}" for w, c in human_keys)
     stationary = sorted(f"{w}:{c}" for w, c in stationary_keys)
     labels = {key: human_all.get(key) for key in unresolved_ids}
-    objective = {key: objective_all.get(key) for key in unresolved_ids}
-    undecided = sorted(key for key, v in labels.items() if v in (None, "undecided") and key not in stationary_keys)
+    not_evaluable = {key for key, v in objective_all.items() if v is None}
+    # revision 11: an objective abstention is only settled by a resolved pre-truth human disposition, matched or not
+    abstained_twice = {key for key in not_evaluable if human_all[key] in (None, "undecided")} - stationary_keys
+    undecided = sorted({key for key, v in labels.items() if v in (None, "undecided") and key not in stationary_keys} | abstained_twice)
     burden = PASS if upper <= P2_MAX_UPPER_PER_WINDOW else FAIL
     if stationary:
         outcome = FAIL
@@ -141,7 +145,8 @@ def p2(ev: ArmEvidence) -> dict:
                                  "stationary_candidates": stationary,
                                  "stationary_unresolved": sorted(f"{w}:{c}" for w, c in stationary_keys & unresolved_set),
                                  "stationary_with_known_object_association": sorted(f"{w}:{c}" for w, c in stationary_keys - unresolved_set),
-                                 "objective_not_evaluable": sorted(c for (w, c), v in objective.items() if v is None), "undecided": len(undecided)})
+                                 "objective_not_evaluable": sorted(f"{w}:{c}" for w, c in not_evaluable),
+                                 "not_evaluable_without_human_disposition": sorted(f"{w}:{c}" for w, c in abstained_twice), "undecided": len(undecided)})
 
 
 def p3(ev: ArmEvidence) -> dict:
