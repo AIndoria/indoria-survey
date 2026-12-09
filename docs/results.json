@@ -1,0 +1,251 @@
+{
+  "schema": "indoria-public-results-v1",
+  "as_of": "2026-12-09",
+  "note": "Public summary of governed research results. Each entry names the exact code commit, the verdict as recorded, and the SHA-256 of the private-planning-repository evidence it was derived from. Nothing here is a discovery claim.",
+  "claims_not_made": [
+    "survey-wide completeness",
+    "a general false-positive rate",
+    "discovery of a previously unknown Solar System object",
+    "equal performance across Galactic strata or survey phases"
+  ],
+  "experiments": [
+    {
+      "id": "phase05",
+      "name": "Phase 05 blind archive search",
+      "status": "ACCEPTED",
+      "code_commit": "cc606ea261d19453a35f1be372d53c2654eaa4bc",
+      "tag": "research/phase05-accepted",
+      "planning_acceptance_commit": "32ca9ef925656a8814ecd4029292a3ffe866f3a6",
+      "planning_record": "records/PHASE-05-ACCEPTANCE.md",
+      "selected_windows": 24,
+      "executed_windows": 19,
+      "failed_or_unavailable_windows": 5,
+      "eligible_known_object_windows": 11,
+      "recovered_known_object_windows": 2,
+      "recovered_numbered_asteroids": [
+        34595,
+        10873
+      ],
+      "accepted_blind_tracklets": 4,
+      "tracklet_classification": {
+        "matched_known": 2,
+        "unmatched_under_frozen_service_contract": 1,
+        "truth_unavailable_incomplete_coverage": 1
+      },
+      "evidence": {
+        "sealed_score_file_sha256": "2bdb6fc1cafc233f49663d1a46cc19a7941469651f118f3c16a60a3132e01f22",
+        "sealed_score_record_sha256": "4c718204767ffa176538654aff76597881fe04cfb96eb4d87e10b2087e388332",
+        "phase06_handoff_record_sha256": "3a30f67c12fe1ba43cf5d92a23d115373f9144438e5076944fa9b189bf75cc61"
+      },
+      "interpretation": "Unmatched means only that no bounded SkyBoT/Horizons association was found under the frozen contract; it is not a discovery claim."
+    },
+    {
+      "id": "phase06-package0",
+      "name": "Phase 06 Package 0 amended multi-corridor feasibility (synthetic)",
+      "status": "HOLD",
+      "code_commit": "e9e6f3c6c203fd70ed79dede9a3997dbb5a94e1f",
+      "tag": "research/phase06-package0-hold",
+      "related_tag": "research/phase06-wrap-safe-replay",
+      "planning_closure_commit": "c18178cd2a1b6b345a10dcf65db98c57ccf6c9fd",
+      "planning_record": "records/PHASE-06-PACKAGE-0-AMENDED-MULTI-CORRIDOR-CLOSURE.md",
+      "typed_reason": "selected_stage1_opportunity_incomplete_physical_family_coverage",
+      "summary": "At the selected first qualifying night the frozen representation could not cover the complete family of allowed orbits; a later night was complete. Candidate follow-up remains blocked.",
+      "evidence": {
+        "terminal_evidence_commit": "a7d29ca620b862671336033a3a3f9b6446834b9c",
+        "execution_receipt_sha256": "ad8e2c8cbc7402b8241a965f7a43ca2cbeedb1687cee9591ef5ca02875c60ccd"
+      },
+      "branch_b_catalog_completion_audit": {
+        "planning_commit": "d7cfe2b28705d0699a490915dffb7a3afca30e12",
+        "outcome": "unmatched under the frozen Phase-05 association rule with complete catalog coverage of the frozen 69-object inventory; not a discovery claim"
+      }
+    },
+    {
+      "id": "phase07-rev10",
+      "name": "Phase 07 revision 10 prospective benchmark (two arms)",
+      "status": "FAIL (both arms)",
+      "code_commit": "0b18272ac9e70468cfe786fc11161298a035531b",
+      "tag": "research/phase07-rev10-executed",
+      "planning_finalization_commit": "98dee5964af0f0a5b923d660257b88f37b4278c2",
+      "attempt_id": "phase07-rev10-primary-20261207-01",
+      "freeze_sha256": "b756da7d72aea8ec3e607b822e2fa59051b986c8dd9adf4f8499ecb0e232a6c6",
+      "selected_windows": 24,
+      "executed_windows": 16,
+      "acquisition_unavailable_windows": 8,
+      "gate_outcomes": {
+        "A": {
+          "P1": "INCONCLUSIVE",
+          "P2": "FAIL",
+          "P3": "INCONCLUSIVE",
+          "P4": "PASS",
+          "P5": "PASS"
+        },
+        "B": {
+          "P1": "INCONCLUSIVE",
+          "P2": "FAIL",
+          "P3": "INCONCLUSIVE",
+          "P4": "PASS",
+          "P5": "PASS"
+        }
+      },
+      "verdicts": {
+        "A": "FAIL",
+        "B": "FAIL"
+      },
+      "arms": {
+        "A": {
+          "matched_numbered_asteroid_tracklets": 26,
+          "candidates_total": 26,
+          "unresolved_candidates": 0,
+          "bright_eligible": 15,
+          "bright_recovered": 12,
+          "stationary_chain_human_labels": 1,
+          "recovered_numbered_asteroids": [
+            421,
+            855,
+            921,
+            3504,
+            3704,
+            4139,
+            4732,
+            16954,
+            20188,
+            22110,
+            23005,
+            23278,
+            24626,
+            27177,
+            31529,
+            37222,
+            51852,
+            77929,
+            81971,
+            90950,
+            97288,
+            115321,
+            138552,
+            182336,
+            194782,
+            218741
+          ]
+        },
+        "B": {
+          "matched_numbered_asteroid_tracklets": 26,
+          "candidates_total": 26,
+          "unresolved_candidates": 0,
+          "bright_eligible": 15,
+          "bright_recovered": 10,
+          "stationary_chain_human_labels": 1,
+          "recovered_numbered_asteroids": [
+            421,
+            855,
+            921,
+            3504,
+            3704,
+            4732,
+            14556,
+            16335,
+            16954,
+            20001,
+            20188,
+            22110,
+            23005,
+            24626,
+            27177,
+            31529,
+            37222,
+            77929,
+            81971,
+            90950,
+            97288,
+            115321,
+            118982,
+            182336,
+            194782,
+            218741
+          ]
+        }
+      },
+      "recovered_by_both": 22,
+      "recovered_only_by_a": 4,
+      "recovered_only_by_b": 4,
+      "distinct_numbered_asteroids_recovered": 30,
+      "distinct_numbered_asteroids": [
+        421,
+        855,
+        921,
+        3504,
+        3704,
+        4139,
+        4732,
+        14556,
+        16335,
+        16954,
+        20001,
+        20188,
+        22110,
+        23005,
+        23278,
+        24626,
+        27177,
+        31529,
+        37222,
+        51852,
+        77929,
+        81971,
+        90950,
+        97288,
+        115321,
+        118982,
+        138552,
+        182336,
+        194782,
+        218741
+      ],
+      "gate_definitions": {
+        "P1": "bright-object recovery: denominator at least 30 and Wilson lower bound at least 0.50 (here 15 eligible: INCONCLUSIVE)",
+        "P2": "stationary-chain findings under the frozen rule: one per arm, so FAIL (in each arm the candidate was also matched by truth to a numbered asteroid; see docs/results.md)",
+        "P3": "all 24 required windows must execute; 8 were unavailable at acquisition (archive HTTP 503 after the frozen retry policy): INCONCLUSIVE",
+        "P4": "resource limits (PASS)",
+        "P5": "governed-pipeline truth separation (PASS)"
+      },
+      "evidence": {
+        "acceptance_result_sha256": "8a238e8e3a93923ab8d7e0292ea2557514f5179c5a431f61f3acbb205ca51350",
+        "execute_receipt_sha256": "abfb001103b5a47253d8a7c81fb296a990a997e0be50e1ab6a085241af9a0efa",
+        "selection_manifest_sha256": "7ee8ee2ac7cd9e416422e0e181fd5c67f7d822ac79bee2025f6399f1ca308b23",
+        "adjudication_record_sha256": "1601950c0e0628317594af9f77bfa121253aac03d624dcb058310dbb8b61ad7b",
+        "audit_chain_head": "f725d187b00bc302f757391f92c5bef793783fca836500799ecbcc2a151f779b"
+      },
+      "derivation": "Counts and designations are read from the per-window scorer output in ACCEPTANCE-RESULT.json (sha256 above); this file is a derived summary with its own hash recorded in docs/results.sha256."
+    },
+    {
+      "id": "phase07-rev11",
+      "name": "Phase 07 revision 11 prospective benchmark",
+      "status": "FROZEN_AUTHORIZED_NO_RESULT",
+      "code_commit": "a7608528235fa84405f375ff4a7d1d9605e9ef26",
+      "tag": "research/phase07-rev11-authorized",
+      "freeze_sha256": "b8f9196ba223aa3d7438a46ab0e7bf5524fb0adc66d62d243c977071cca0ef38",
+      "plandoc_sha256": "51ae99bba51d81571172a8397b1a1f5fa02c5d49bec3a618f71091967e668712",
+      "authorisation_planning_commit": "2713502e3d25854594659091a2f4ff3fb5bd4bc1",
+      "attempt_id": "phase07-rev11-primary-20261209-01",
+      "design": {
+        "windows": 42,
+        "galactic_split": [
+          7,
+          7,
+          28
+        ],
+        "one_window_per_field_and_per_night": true,
+        "first_checkpoint_not_before": "2028-07-03",
+        "checkpoints": [
+          "2028-07-03",
+          "2029-07-03",
+          "2030-07-04",
+          "2031-07-04"
+        ],
+        "also_requires": "an official ZTF/IRSA release record covering the single-exposure products"
+      },
+      "result": null,
+      "statement": "No revision-11 query or recovery result exists."
+    }
+  ]
+}
