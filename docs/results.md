@@ -73,4 +73,4 @@ Attempt `phase07-rev10-primary-20261207-01`, freeze `b756da7d72aea8ec3e607b822e2
 
 ## How the identities map to history
 
-The tags above point at the exact commits that ran. They are ancestors of, or archival siblings to, the maintained line. A maintained `main` may contain later documentation and packaging changes; use the tag, not `main`, to reproduce a historical result.
+For completed experiments, the tags identify the code that ran. The Rev-11 tag identifies the code authorized for a future run. They are ancestors of, or archival siblings to, the maintained line. A maintained `main` may contain later documentation and packaging changes; use the tag, not `main`, to reproduce a historical result.
