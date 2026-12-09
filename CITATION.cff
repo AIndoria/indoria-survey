@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use Indoria Survey in your work, please cite it as below. Cite the tagged release or research tag you used."
+type: software
+title: "Indoria Survey"
+abstract: >-
+  A Python research pipeline for finding moving objects in archival Zwicky Transient Facility (ZTF) images:
+  source detection, linking into tracklets, and comparison with published Solar System ephemerides, with
+  recorded provenance for reproducible benchmark runs.
+authors:
+  - name: "Indoria Survey project"
+    email: "research@indoria.org"
+repository-code: "https://github.com/AIndoria/indoria-survey"
+url: "https://github.com/AIndoria/indoria-survey"
+license: GPL-3.0-or-later
+version: "0.1.0"
+keywords:
+  - astronomy
+  - ZTF
+  - asteroids
+  - moving-object detection
+  - reproducibility

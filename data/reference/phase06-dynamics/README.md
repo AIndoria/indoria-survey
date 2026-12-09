@@ -3,9 +3,9 @@
 `manifest.json` records the exact external reference files that the Phase 06 dynamics work was frozen against: the JPL/NAIF DE440s
 planetary kernel, the DE440 GM table, the DE440 test-point file, and the IERS/USNO Earth-orientation and leap-second tables.
 
-**The bytes are not distributed in this repository.** No code or test in this tree reads them. Their redistribution terms differ by
-source (see `THIRD_PARTY_NOTICES.md`), and the files are public and re-obtainable, so this directory carries a recipe instead.
-(Earlier history of the research branches contains the files; the published source tree does not.)
+**The bytes are not distributed in this tree.** No code or test in it reads them. Their terms differ by source (see
+`THIRD_PARTY_NOTICES.md`; the IERS Bulletin B file is pending confirmation from IERS), and the files are re-obtainable, so this directory
+carries a recipe instead. The Git history of the revision 9 to 11 research branches still contains the files.
 
 To reacquire a file, download it from its source URL and check the SHA-256 against the manifest. Time-dependent tables (`bulb.dat`,
 `tai-utc.dat`) are re-issued by their providers: a current download will normally differ from the frozen copy, and only the frozen copy

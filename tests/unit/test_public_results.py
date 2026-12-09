@@ -59,3 +59,39 @@ def test_results_page_states_the_same_headline_numbers():
     page = (ROOT / "docs/results.md").read_text()
     for needle in ("30 distinct numbered asteroids", "2 of 11", "HOLD", "No result yet", "2028-07-03", "0b18272", "a760852", "cc606ea"):
         assert needle in page, needle
+
+
+def test_readme_leads_with_the_rev10_result_and_never_claims_discovery():
+    readme = (ROOT / "README.md").read_text()
+    lines = readme.splitlines()
+    assert lines[0] == "# Indoria Survey"
+    headline = lines[2]
+    assert headline.startswith("**Indoria independently recovered 30 distinct, previously catalogued numbered asteroids")
+    assert "failed its frozen stationary-chain acceptance gate" in headline and "Rev-11" in headline
+    assert "discovered 30" not in readme.lower()
+    assert "docs/results.md" in readme and "THIRD_PARTY_NOTICES.md" in readme
+
+
+def test_citation_metadata_matches_the_package():
+    cff = (ROOT / "CITATION.cff").read_text()
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+    assert 'cff-version: 1.2.0' in cff and f'version: "{version}"' in cff
+    assert "license: GPL-3.0-or-later" in cff and 'license = "GPL-3.0-or-later"' in pyproject
+    assert "https://github.com/AIndoria/indoria-survey" in cff
+    assert "orcid" not in cff.lower() and "affiliation" not in cff.lower()
+
+
+def test_iers_bulletin_b_is_marked_pending_and_not_licensed():
+    notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
+    row = next(line for line in notices.splitlines() if line.startswith("| `bulb.dat`"))
+    assert "pending direct confirmation from IERS" in row and "a3f778764ebff369035a98f20c99f293f9da83ce3eb27617582e25bf87787341" in row
+    assert "Distribution Statement A" in notices and "permitted as long as they have not been modified" in notices
+    assert "are considered public domain" in notices and "CC0" in notices
+
+
+def test_tags_and_historical_commits_are_named_in_the_results_page():
+    page = (ROOT / "docs/results.md").read_text()
+    rev10, rev11 = _experiment("phase07-rev10"), _experiment("phase07-rev11")
+    assert rev10["code_commit"] == "0b18272ac9e70468cfe786fc11161298a035531b" and rev10["code_commit"][:7] in page
+    assert rev11["code_commit"] == "a7608528235fa84405f375ff4a7d1d9605e9ef26" and rev11["code_commit"] in page

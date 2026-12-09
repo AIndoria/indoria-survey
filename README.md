@@ -1,5 +1,7 @@
 # Indoria Survey
 
+**Indoria independently recovered 30 distinct, previously catalogued numbered asteroids from archival ZTF images in its sealed Rev-10 benchmark. Rev-10 nevertheless failed its frozen stationary-chain acceptance gate; the failure exposed weaknesses subsequently addressed in Rev-11.** Details, limitations and gate outcomes are in the [results](docs/results.md).
+
 Indoria Survey is a Python research pipeline for finding moving points of light in archival Zwicky Transient Facility (ZTF) images. It detects sources in repeated exposures and links positions consistent with motion into a *tracklet*. It can then compare those tracklets with published Solar System ephemerides. It has independently recovered previously catalogued asteroids in public ZTF data.
 
 ## Try it on six images

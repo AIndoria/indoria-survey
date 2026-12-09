@@ -4,28 +4,33 @@ Indoria Survey's own source code, tests, configuration, documentation and Indori
 **GNU General Public License, version 3 or (at your option) any later version** (`LICENSE`, SPDX `GPL-3.0-or-later`).
 
 That license applies to first-party material only. It does not relicense, and does not grant rights to, anything listed below.
-Each item keeps its own provenance and terms. Where redistribution terms could not be confirmed, this repository carries an acquisition
-recipe or a hash, not the asset. Terms were read from the providers' public pages on 2026-12-09; a page that states nothing is recorded as
-"no terms stated", which is not a grant. Check the provider before redistributing outside this repository.
+Each item keeps its own provenance and terms. Terms below were read from the providers' public pages on 2026-12-09 and quote or closely
+paraphrase what those pages say. A page that states nothing is recorded as "no terms stated", which is not a grant. Where permission is
+still being confirmed, the item is marked **pending** and no licensing claim is made for it.
 
 ## Data and reference files shipped in the tree
 
 | Path | Origin | Terms and status |
 |---|---|---|
-| `data/fixtures/ztf-science/` (`science-32.fits`, `metadata.csv`, `manifest.json`) | A 32 x 32 pixel central crop of a public Zwicky Transient Facility (ZTF) science image served by NASA/IPAC IRSA (ZTF Image Service, DOI 10.26131/IRSA539), with its metadata row. Pixels unchanged; WCS sliced. The FITS header keeps the pipeline's original keywords, including the ZTF origin, instrument and processing history. | IRSA's ZTF and acknowledgment pages state no reuse or redistribution license. ZTF public data are served openly by IRSA; this crop is a tiny derivative kept for a reproducible replay. Acknowledge as below. The parent image is not redistributed. Removal is a one-file change if the rights holders object. |
-| `data/derived/phase03-object-aware-v1/` (two frozen records and two retained response bodies) | Responses from the NASA/JPL Small-Body Database (SBDB) Query API, retrieved 2026-11-08, plus Indoria's frozen pool records derived from them. | The SBDB query documentation states no data-use license. The bodies are orbital-element catalogue values (designation, absolute magnitude, class). Kept only because the historical Phase-03 pool-equivalence proof recomputes the frozen selection from these exact bytes (`tests/unit/test_benchmark_pool_equivalence.py`). Cite NASA/JPL SBDB when using them. |
+| `data/fixtures/ztf-science/` (`science-32.fits`, `metadata.csv`, `manifest.json`) | A 32 x 32 pixel central crop of a public Zwicky Transient Facility (ZTF) science image served by NASA/IPAC IRSA (ZTF Image Service, DOI 10.26131/IRSA539), with its metadata row. Pixels unchanged; WCS sliced. The FITS header keeps the pipeline's original keywords. | IRSA's Terms of Use (https://irsa.ipac.caltech.edu/data_use_terms.html, updated 2026-11-23) state: "Most data served by IRSA are public, with no usage restrictions, and fall under a CC0 license as per NASA policy," and that these data "can be used freely, without requesting permission, for either commercial or non-commercial purposes." Users are expected to acknowledge IRSA and the mission. The page does not name ZTF individually and notes that a few IRSA data sets carry other licenses; the public ZTF products served through the ZTF Image Service are treated here as falling under the general public-data statement. **Acknowledgement is required**: see "Acknowledgments" below. The parent image is not redistributed. |
+| `data/derived/phase03-object-aware-v1/` (two frozen records and two retained response bodies) | Responses from the NASA/JPL Small-Body Database (SBDB) Query API, retrieved 2026-11-08, plus Indoria's frozen pool records derived from them. | JPL Solar System Dynamics FAQ (https://ssd.jpl.nasa.gov/faq.html): "No permissions are needed" and "The data provided on this site are considered public domain"; use does not imply NASA/Caltech/JPL endorsement and modifications to the data should be made clear. JPL recommends citing "NASA/JPL Solar System Dynamics. Data retrieved on (Downloaded Year, Month, Date). (Title of the Page). https://ssd.jpl.nasa.gov". Retrieved 2026-11-08 from the SBDB Query API (`https://ssd-api.jpl.nasa.gov/sbdb_query.api`). The API terms are a fair-use policy (request limits, a contact in the User-Agent), not a license. Kept because the historical Phase-03 pool-equivalence proof recomputes the frozen selection from these exact bytes (`tests/unit/test_benchmark_pool_equivalence.py`). |
 | `data/reference/phase03-*.json` | Indoria-generated rosters, schema and exposure-exclusion lists built from ZTF archive metadata (observation identifiers and times). | Factual identifiers; no pixels. Acknowledge ZTF/IRSA. |
 | `data/reference/phase06-dynamics/manifest.json` | Indoria's record of external reference files (hashes, source URLs, retrieval times). | First-party record. The files it describes are **not** shipped; see the recipe in `data/reference/phase06-dynamics/README.md`. |
 | `data/fixtures/phase02/` | Generated entirely by Indoria tools (see `ATTRIBUTION.json`): no archive, catalog or third-party image content. | First-party, GPL-3.0-or-later. |
 | `data/fixtures/baselines/` | Synthetic inputs generated by Indoria for adapter checks (an alert-shaped JSON file and four small PNG images). Unlabeled. | First-party, GPL-3.0-or-later. |
 
-## External reference files described but not shipped
+## External reference files described but not in the current tree
 
-| File | Provider | Terms read |
+`data/reference/phase06-dynamics/README.md` gives the source, size and SHA-256 of each file. They were removed from the source tree
+because nothing in it reads them. **They remain in the Git history of the revision 9 to 11 research branches** (`data/reference/phase06-dynamics/raw/`
+in `feat/prospective-discovery-benchmark` and later), so the status below applies to that history as well.
+
+| File | Provider | Status and terms read |
 |---|---|---|
-| `de440s.bsp`, `gm_de440.tpc` | NASA/JPL NAIF | "SPICE kernels placed on the NAIF server may be downloaded and used by anyone"; redistribution of unmodified kernels is permitted; acknowledgement is encouraged (https://naif.jpl.nasa.gov/naif/rules.html). Kept out of the tree because nothing in it reads them; the unmodified files are in earlier research history. Recommended credit: NAIF/JPL. |
-| `testpo.440` | NASA/JPL Solar System Dynamics (DE440 test points) | No terms stated on the source listing. Not shipped. |
-| `bulb.dat` (IERS Bulletin B), `tai-utc.dat` | IERS / US Naval Observatory (Rapid Service/Prediction Center) | The USNO site carries "Distribution Statement A. Approved for public release: distribution unlimited." No IERS copyright or citation statement could be retrieved. Not shipped. Cite IERS and USNO. |
+| `de440s.bsp`, `gm_de440.tpc` | NASA/JPL NAIF | **Redistribution permitted.** NAIF rules (https://naif.jpl.nasa.gov/naif/rules.html): "Redistribution of SPICE kernels distributed by NAIF is permitted as long as they have not been modified." The copies are the unmodified files (SHA-256 in the recipe). Acknowledgement of NAIF/SPICE is encouraged (https://naif.jpl.nasa.gov/naif/credit.html; Acton 1996, doi:10.1016/0032-0633(95)00107-7; Acton et al. 2017, doi:10.1016/j.pss.2017.02.013). |
+| `testpo.440` | NASA/JPL Solar System Dynamics (`https://ssd.jpl.nasa.gov/ftp/eph/planets/ascii/de440/`) | JPL SSD site data: "The data provided on this site are considered public domain" (https://ssd.jpl.nasa.gov/faq.html); the SSD citation form above is recommended. |
+| `tai-utc.dat` | US Naval Observatory, Earth Orientation Department (`https://maia.usno.navy.mil/ser7/tai-utc.dat`) | USNO states on the leap-second and bulletins pages: "Distribution Statement A. Approved for public release: distribution unlimited." |
+| `bulb.dat` (IERS Bulletin B 465, dated 2 November 2026) | IERS Earth Orientation Centre product, served from `https://maia.usno.navy.mil/ser7/bulb.dat` (Last-Modified 12 Nov 2026; retrieved 2026-11-14; 18,425 bytes; SHA-256 `a3f778764ebff369035a98f20c99f293f9da83ce3eb27617582e25bf87787341`) | **Redistribution permission pending direct confirmation from IERS.** No IERS reuse, redistribution or citation terms were found on the IERS pages read, and the USNO distribution statement is not treated as IERS's permission for this product. Source, identity and hash are preserved here; attribution: International Earth Rotation and Reference Systems Service (IERS), Bulletin B. No licensing claim is made. |
 
 ## Third-party code and baselines
 
@@ -50,5 +55,7 @@ Installed by `uv sync --locked` from `uv.lock`; not redistributed here and each 
 * ZTF: use the current acknowledgment text on the IRSA ZTF page (https://irsa.ipac.caltech.edu/Missions/ztf.html), and cite Bellm et al. 2019 (PASP 131, 018002) and Masci et al. 2019 (PASP 131, 018003).
 * IRSA: "This research has made use of the NASA/IPAC Infrared Science Archive, which is funded by the National Aeronautics and Space
   Administration and operated by the California Institute of Technology." Add the keyword "IRSA".
-* IMCCE SkyBoT and JPL Horizons/SBDB were used as known-object services; cite them as their operators request.
-* NASA/JPL NAIF SPICE and the DE440 ephemeris: acknowledge NAIF and JPL.
+* NASA/JPL Solar System Dynamics (SBDB and Horizons data): cite as the SSD FAQ recommends (see above).
+* IMCCE SkyBoT was used as a known-object service; cite it as its operators request.
+* NASA/JPL NAIF SPICE and the DE440 ephemeris: acknowledge NAIF and JPL (see above).
+* IERS Bulletin B: acknowledge the IERS.
