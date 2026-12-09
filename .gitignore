@@ -13,7 +13,22 @@ dist/
 # Archive products, caches, derived outputs and run evidence are never source.
 data/raw/
 data/cache/
-data/derived/
+data/derived/*
+# Phase-03 object-pool freeze: the exact retained NASA/JPL SBDB responses and the two frozen records are the inputs of the
+# historical pool-equivalence proof (tests/unit/test_benchmark_pool_equivalence.py); they are checked in so it runs from a clean clone.
+!data/derived/
+!data/derived/phase03-object-aware-v1/
+data/derived/phase03-object-aware-v1/*
+!data/derived/phase03-object-aware-v1/pool/
+!data/derived/phase03-object-aware-v1/responses/
+data/derived/phase03-object-aware-v1/pool/*
+!data/derived/phase03-object-aware-v1/pool/object-pool-freeze.json
+!data/derived/phase03-object-aware-v1/pool/benchmark-object-pool.json
+data/derived/phase03-object-aware-v1/responses/*
+!data/derived/phase03-object-aware-v1/responses/sha256/
+data/derived/phase03-object-aware-v1/responses/sha256/*
+!data/derived/phase03-object-aware-v1/responses/sha256/45a5013ecf3337424fa925c5b07842f35be1eab9a929b89f17f8eb27d8b336f4/
+!data/derived/phase03-object-aware-v1/responses/sha256/d4ec3d496a135b76842425d2174ff0dc6e5a6efdc7793c9faca3d5bb137b1ae0/
 data/reference/mpc-observatory-codes.json
 data/reference/mpc-observatory-codes.evidence.json
 data/reference/mpc-i41-fetch-evidence.json
@@ -21,3 +36,7 @@ runs/
 *.part
 *.tmp
 .indoria-write.lock
+# Local scratch space is never source.
+scratch/
+# Reacquired Phase 06 dynamics reference files are never source.
+data/reference/phase06-dynamics/raw/

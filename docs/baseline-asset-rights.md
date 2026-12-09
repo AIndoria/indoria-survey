@@ -1,5 +1,7 @@
 # Phase 01 baseline asset and rights ledger
 
+This is the Phase 01 record as written at the time. The repository-wide license decision and the current inventory of redistributed material are in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
+
 This ledger records the frozen upstream software identities and the terms/status understood at implementation time. Upstream source repositories declare MIT; that source-code license is not treated as an automatic license for their model weights, alert contents, labels, or external datasets. Acquired external assets remain in ignored workspace paths and are not redistributed by this repository.
 
 ## BRAAI m7

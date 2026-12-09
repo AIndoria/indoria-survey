@@ -1,0 +1,115 @@
+{
+  "approved_plan_commit": "1b471fbe405710af3ddd72e907ae1d112796ee62",
+  "approved_plan_sha256": "2c2244cac316da3336b76a8f58b8ef3d49e55ee9d6ff1c2d92b94fad4945912a",
+  "assets": {
+    "gm": {
+      "asset_name": "gm_de440.tpc",
+      "documentation_uri": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/",
+      "http_status": 200,
+      "path": "data/reference/phase06-dynamics/raw/gm_de440.tpc",
+      "response_headers": {
+        "content-length": "12406",
+        "content-type": "text/plain; charset=UTF-8",
+        "last-modified": "Wed, 14 Dec 2022 20:00:00 GMT"
+      },
+      "retrieved_at_utc": "Sat, 14 Nov 2026 10:27:26 GMT",
+      "sha256": "924ddf4fb9ead9fe8a1aa55780bcabde40b09d00065d58226e24b68d8092f140",
+      "size_bytes": 12406,
+      "source_uri": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/gm_de440.tpc"
+    },
+    "iers_b": {
+      "asset_name": "bulb.dat",
+      "documentation_uri": "https://maia.usno.navy.mil/products/iers-bulletins",
+      "http_status": 200,
+      "path": "data/reference/phase06-dynamics/raw/bulb.dat",
+      "response_headers": {
+        "content-length": "18425",
+        "content-type": "text/plain; charset=UTF-8",
+        "last-modified": "Thu, 12 Nov 2026 18:05:23 GMT"
+      },
+      "retrieved_at_utc": "Sat, 14 Nov 2026 10:27:27 GMT",
+      "sha256": "a3f778764ebff369035a98f20c99f293f9da83ce3eb27617582e25bf87787341",
+      "size_bytes": 18425,
+      "source_uri": "https://maia.usno.navy.mil/ser7/bulb.dat"
+    },
+    "leap_seconds": {
+      "asset_name": "tai-utc.dat",
+      "documentation_uri": "https://maia.usno.navy.mil/products/iers-bulletins",
+      "http_status": 200,
+      "path": "data/reference/phase06-dynamics/raw/tai-utc.dat",
+      "response_headers": {
+        "content-length": "3321",
+        "content-type": "text/plain; charset=UTF-8",
+        "last-modified": "Thu, 15 Oct 2026 18:32:31 GMT"
+      },
+      "retrieved_at_utc": "Sat, 14 Nov 2026 10:27:27 GMT",
+      "sha256": "3524e1ae34d67e858873a89e59983bbc5bd100221da898e796c1b36036a310c3",
+      "size_bytes": 3321,
+      "source_uri": "https://maia.usno.navy.mil/ser7/tai-utc.dat"
+    },
+    "spk": {
+      "asset_name": "de440s.bsp",
+      "documentation_uri": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/",
+      "http_status": 200,
+      "path": "data/reference/phase06-dynamics/raw/de440s.bsp",
+      "response_headers": {
+        "content-length": "32726016",
+        "content-type": "model/vnd.valve.source.compiled-map",
+        "last-modified": "Mon, 21 Dec 2020 19:39:26 GMT"
+      },
+      "retrieved_at_utc": "Sat, 14 Nov 2026 10:27:25 GMT",
+      "sha256": "c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2",
+      "size_bytes": 32726016,
+      "source_uri": "https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp"
+    },
+    "testpo": {
+      "asset_name": "testpo.440",
+      "documentation_uri": "https://ssd.jpl.nasa.gov/ftp/eph/planets/ascii/de440/",
+      "http_status": 200,
+      "path": "data/reference/phase06-dynamics/raw/testpo.440",
+      "response_headers": {
+        "content-length": "858238",
+        "content-type": "application/octet-stream",
+        "etag": "\"5fe142ff-d187e\"",
+        "last-modified": "Tue, 22 Dec 2020 00:51:11 GMT"
+      },
+      "retrieved_at_utc": "Sat, 14 Nov 2026 10:27:26 GMT",
+      "sha256": "45084a7f406b8e41032e7d99dd8042d4df97a9f752a68c06d1a27af16693429f",
+      "size_bytes": 858238,
+      "source_uri": "https://ssd.jpl.nasa.gov/ftp/eph/planets/ascii/de440/testpo.440"
+    }
+  },
+  "authorization_record_commit": "8610f031efa5a5cff382a1956cb1d7c8b8f472bb",
+  "code_parent": "db9bba742ae36791b97f28bc86baf28c14d54b58",
+  "dependency": {
+    "name": "jplephem",
+    "role": "SPK type-2 read and direct reference only",
+    "version": "2.24"
+  },
+  "ephemeris": "DE440s",
+  "frozen_at_utc": "2026-11-14T10:33:24Z",
+  "i41": {
+    "evidence_path": "data/reference/mpc-observatory-codes.evidence.json",
+    "retained_source": "Phase 05 retained I41 source evidence; no new request",
+    "sha256": "face68006be44cdf2c903e8fa7b9c20d65e27b6239819d81710cdc8493f094ce",
+    "size_bytes": 535,
+    "source_path": "data/reference/mpc-observatory-codes.json"
+  },
+  "implementation_spec_commit": "05458b197dd5fc9e19ce18fc88e0d900fa1eb951",
+  "implementation_spec_sha256": "819d8b0375a2581eb9eb3b9e75498c4bb21bf0b6fd0574776f4ca14e9419cc1b",
+  "limitations": [
+    "DE440s file is retained privately under local asset rights policy; redistribution rights were not independently verified.",
+    "testpo.440 is pinned but mapping against the DE440s subset remains to be established before claiming it as a passing oracle.",
+    "Bulletin B asset is a single monthly publication whose finalized daily rows cover MJD 61285 through 61314 only; extrapolation is prohibited."
+  ],
+  "runtime_network_fallback": false,
+  "schema_name": "phase06_dynamics_assets",
+  "schema_version": 1,
+  "validity": {
+    "bulletin_b_final_mjd_max": 61314,
+    "bulletin_b_final_mjd_min": 61285,
+    "bulletin_b_preliminary_extension_excluded": true,
+    "de440s_segment_jd_max": 2506352.5,
+    "de440s_segment_jd_min": 2396752.5
+  }
+}
