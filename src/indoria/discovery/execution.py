@@ -102,6 +102,7 @@ from indoria.discovery.selection import (
     at_checkpoint,
     verify_release_record,
     is_scheduled,
+    rule_from_freeze,
     require_domain,
     require_schedule,
     select_windows,
@@ -174,7 +175,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
             or offline_today is not None) and not offline:
         raise AuthorisationError("attempt overrides and fault injection are only permitted in offline fixture mode")
     auth = json.loads(Path(authorisation_path).read_text()) if (authorisation_path is not None and not offline) else None
-    rule = rule or SelectionRule()
+    rule = rule or rule_from_freeze(package["selection"]["rule"])
     scheduled = is_scheduled(rule)
     (require_schedule if scheduled else require_domain)(rule)  # refuses before the ledger, the output directory or any metadata work
     out = Path(out)

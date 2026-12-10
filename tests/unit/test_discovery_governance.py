@@ -195,11 +195,15 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
     """tools/run_discovery_benchmark.py execute: real CLI entry (shortfall path: the frozen rule with a fixture domain finds too little in the 2025 fixture)."""
     repo = make_repo(tmp_path)
     package = package_for(repo)
+    import dataclasses
+
     from indoria.discovery import exclusions
+    from indoria.discovery.selection import SelectionRule
 
     manifest = {"exposure_ids": [], "field_nights": []}
     manifest["sha256"] = exclusions.digest(manifest)
     package["selection"]["exclusion_manifest_sha256"] = manifest["sha256"]
+    package["selection"]["rule"] = json.loads(json.dumps(dataclasses.asdict(SelectionRule())))
     freeze = write_freeze(tmp_path / "freeze.json", package)
     auth = tmp_path / "auth.json"
     auth.write_text(json.dumps({"freeze_sha256": _sha(freeze), "execution_authorised": True, "execution_attempt_id": "cli-test-attempt-0001"}))
@@ -234,7 +238,7 @@ def test_production_execute_cli_path_loads_no_truth_modules_and_verifies_identit
             raise SystemExit("a checkpoint that is not due was not refused")
         except selection.CheckpointNotAvailable:
             assert not calls and not Path({str(tmp_path / "ledgers")!r}).exists() and not Path({str(tmp_path / "cli-out")!r}).exists()
-        execution.SelectionRule = partial(selection.SelectionRule, date_start_utc="2025-11-01", date_end_utc="2025-11-30")
+        execution.rule_from_freeze = lambda frozen: selection.SelectionRule(date_start_utc="2025-11-01", date_end_utc="2025-11-30")
         rc = tool.main(argv)
         bad = [m for m in sys.modules if m.startswith("indoria.discovery.") and m.rsplit(".", 1)[-1] in {FORBIDDEN_LAST!r}]
         other = [m for m in sys.modules if "truth" in m or "skybot" in m.lower() or m.startswith("indoria.benchmark")]

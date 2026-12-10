@@ -66,7 +66,7 @@ def main(argv=None) -> int:
     ex.add_argument("--exclusions", required=True)
     ex.add_argument("--out", required=True)
     ex.add_argument("--no-blind-review", action="store_true")
-    ex.add_argument("--release-record", required=True, help="JSON: official ZTF/IRSA release record establishing archive coverage through the checkpoint's year end")
+    ex.add_argument("--release-record", default=None, help="JSON: official ZTF/IRSA release record establishing archive coverage through the checkpoint's year end (calendar-checkpoint freezes only; a fixed-domain freeze takes none)")
     rv = sub.add_parser("review")
     rsub = rv.add_subparsers(dest="action", required=True)
     ra = rsub.add_parser("add")
@@ -121,7 +121,7 @@ def main(argv=None) -> int:
             raise AuthorisationError("exclusion manifest does not match the frozen digest")
         receipt = run_execute(Path(args.out), Path(args.freeze), Path(args.authorisation), metadata_transport=tap_transport,
                               exposure_exclusions=manifest, blind_review=not args.no_blind_review,
-                              release_record=json.loads(Path(args.release_record).read_text()))
+                              release_record=json.loads(Path(args.release_record).read_text()) if args.release_record else None)
         execute_receipt = Path(args.out) / "EXECUTE-RECEIPT.json"
         receipt = {**receipt, "execute_receipt_sha256": hashlib.sha256(execute_receipt.read_bytes()).hexdigest() if execute_receipt.exists() else None}
     elif args.command == "attempt":

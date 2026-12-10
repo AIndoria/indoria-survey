@@ -30,6 +30,8 @@ from indoria.discovery.selection import (
     PALOMAR_EAST_LONGITUDE_DEG,
     SELECTION_RULE_ID,
     SelectionRule,
+    fixed_domain_rule,
+    require_domain,
     require_schedule,
 )
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
@@ -83,8 +85,12 @@ def main() -> None:
     ap.add_argument("--stationary-validation", required=True)
     ap.add_argument("--power", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--domain", choices=("calendar", "rev11a-fixed"), default="calendar",
+                    help="calendar: revision-11 checkpoint schedule; rev11a-fixed: the single fixed 2026-01-02..2026-10-01 domain")
     args = ap.parse_args()
-    require_schedule(SelectionRule())  # no freeze can be built without a well-formed predeclared checkpoint schedule
+    fixed = args.domain == "rev11a-fixed"
+    RULE = fixed_domain_rule() if fixed else SelectionRule()
+    (require_domain if fixed else require_schedule)(RULE)  # no freeze can be built without a well-formed predeclared domain or schedule
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs", "uv.lock")
     if dirty:
         raise SystemExit(f"working tree has uncommitted code changes:\n{dirty}")
@@ -93,6 +99,7 @@ def main() -> None:
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
         "schema": "indoria-discovery-preexecution-freeze-v11",
+        "revision": "11A" if fixed else "11",
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -107,13 +114,13 @@ def main() -> None:
                               "product_outcomes": list(PRODUCT_OUTCOMES), "failure_classes": FAILURE_CLASSES},
         "runtime_environment": governance.current_runtime_environment(ROOT),
         "linker_defect_fixes": list(linker.DEFECT_FIXES),
-        "selection": {"rule_id": SELECTION_RULE_ID, "rule": asdict(SelectionRule()),
+        "selection": {"rule_id": SELECTION_RULE_ID, "rule": asdict(RULE),
                       "seed": "SHA-256 of the approved freeze package file (the seed is derived by the runner, never supplied)",
                       "inputs": "IRSA ZTF exposure metadata only; no pixels, catalogs, truth or candidate outcomes",
                       "metadata": {"endpoint": metadata.TAP_URL, "table": metadata.TABLE, "columns": list(metadata.COLUMNS),
                                    "ccds": list(metadata.CENTRAL_CCDS), "qid": 1, "chunk_days": metadata.CHUNK_DAYS,
                                    "dec_prefilter": list(metadata.DEC_BAND),
-                                   "adql_template": metadata.build_adql(SelectionRule(), 0.0, 1.0),
+                                   "adql_template": metadata.build_adql(RULE, 0.0, 1.0),
                                    "response_format": metadata.RESPONSE_FORMAT, "maxrec_per_chunk": metadata.MAXREC,
                                    "completeness_certification": metadata.CERTIFICATION_ID,
                                    "canonicalisation": "numeric columns fixed-decimal, rows sorted by (obsjd, field, ccdid, qid, pid), "
@@ -123,7 +130,7 @@ def main() -> None:
                                               "palomar_east_longitude_deg": PALOMAR_EAST_LONGITUDE_DEG, "replaces": "floor(JD) (12:00 UTC boundary inside winter nights)"},
                       "power_rationale_sha256": sha(Path(args.power)),
                       "selector_method_id": roster.METHOD_ID,
-                      "shortfall_behaviour": "a certified shortfall (exact selector, certified-complete cumulative pool) at a non-final calendar checkpoint waits for the next one (governance_v11.calendar_attempt); at the final checkpoint it is the terminal SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill; one window per field and per Palomar night retained"},
+                      "shortfall_behaviour": ("a certified shortfall (exact selector, certified-complete pool of the one fixed domain) is the terminal SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened (governance_v11a.fixed_domain_attempt); the interval is never moved or enlarged; no cross-stratum backfill; one window per field and per Palomar night retained" if fixed else "a certified shortfall (exact selector, certified-complete cumulative pool) at a non-final calendar checkpoint waits for the next one (governance_v11.calendar_attempt); at the final checkpoint it is the terminal SELECTION_SHORTFALL_INCONCLUSIVE before any pixel is opened; no cross-stratum backfill; one window per field and per Palomar night retained")},
         "production_runner": {"entry_point": "tools/run_discovery_benchmark.py", "entry_point_sha256": sha(ROOT / "tools/run_discovery_benchmark.py"),
                               "modules": {p.name: sha(p) for p in sorted((ROOT / "src/indoria/discovery").glob("*.py"))},
                               "authorisation": "requires an authorisation record naming this exact package SHA-256 and the frozen code commit",
@@ -267,8 +274,8 @@ def main() -> None:
             "residual": "a native-code crash while decompressing a corrupt tile-compressed product cannot be caught in Python; both arms run in one per-window worker process, so such a crash fails the window for both arms (P4 resources are likewise per window)",
         },
         "governance_v9": {
-            "design": {"windows": SelectionRule().n_windows, "exposures_per_window": SelectionRule().window_exposures,
-                       "galactic_targets": list(SelectionRule().galactic_targets), "metadata_domain": "calendar checkpoints, see governance_v11.calendar_attempt",
+            "design": {"windows": RULE.n_windows, "exposures_per_window": RULE.window_exposures,
+                       "galactic_targets": list(RULE.galactic_targets), "metadata_domain": ("one fixed domain, see governance_v11a.fixed_domain_attempt" if fixed else "calendar checkpoints, see governance_v11.calendar_attempt"),
                        "development_only_domains": [["2020-02-02", "2021-12-30"], ["2022-01-01", "2023-12-31"], ["2024-01-01", "2025-12-31"]]},
             "exact_selection": {"method_id": roster.METHOD_ID, "solver": "scipy.optimize.milp (HiGHS), mip_rel_gap 0", "time_limit_seconds_per_solve": roster.SOLVE_TIME_LIMIT_SECONDS,
                                 "hard_constraints": ["exact galactic targets", "max one window per field", "max one window per Palomar night", "all frozen eligibility filters and exclusions"],
@@ -286,7 +293,7 @@ def main() -> None:
                                 "verified": "recomputed from the sealed WCS at finalize; without a covering cone the exposure is not queried or certified"},
             "five_exposures": {"linker_min_members": FROZEN.linking.min_members, "arm_b_min_usable_products": FROZEN.arm_b.min_usable_products,
                                "leave_one_out_min_reference_frames": FROZEN.registration.min_reference_frames, "thresholds_changed": False,
-                               "truth_requests_minimum": SelectionRule().n_windows * SelectionRule().window_exposures},
+                               "truth_requests_minimum": RULE.n_windows * RULE.window_exposures},
             "capacity": "TilingConfig.max_detections_per_exposure is enforced by both arms through extraction.enforce_detection_ceiling (CapacityError -> CAPACITY_FAILURE)",
             "reporting_only": ["arm_comparison.paired_shared_eligibility / eligible_only_in_a / eligible_only_in_b / union_end_to_end_yield", "p1_evidence_concentration"],
             "carried_forward_evidence": {"items": ["development regression summary", "provider validation", "visual demo summary", "retrospective comparison"],
@@ -321,11 +328,12 @@ def main() -> None:
                                       "it does not establish equal performance by Galactic stratum or between ZTF survey phases, a population-wide survey recovery rate, or formal independence of object-window appearances"],
         },
         "governance_v11": {
+            **({} if fixed else {
             "calendar_attempt": {
-                "cumulative_start_utc": SelectionRule().date_start_utc,
-                "checkpoint_ends_utc": list(SelectionRule().checkpoint_ends_utc),
-                "checkpoint_not_before_utc": list(SelectionRule().checkpoint_not_before_utc),
-                "checkpoint_release_lag_days": SelectionRule().checkpoint_release_lag_days,
+                "cumulative_start_utc": RULE.date_start_utc,
+                "checkpoint_ends_utc": list(RULE.checkpoint_ends_utc),
+                "checkpoint_not_before_utc": list(RULE.checkpoint_not_before_utc),
+                "checkpoint_release_lag_days": RULE.checkpoint_release_lag_days,
                 "checkpoint_eligibility": "a checkpoint is eligible no earlier than 550 days after its year ends AND only with an official ZTF/IRSA release record establishing archive coverage through that year end for the single-exposure science images and metadata; the record (source, release identifier, retrieval date, document SHA-256, products, coverage) is required before any query, validated in code and stored in the try's ledger event, receipt and audit. Reaching the date alone never permits a query",
                 "release_documentation_vs_metadata": "reading release documentation does not consume prospectivity; querying the candidate metadata pool does",
                 "observing_availability": "post-2026 observing is not assumed; a later year that contributes no qualifying ZTF data leaves the cumulative pool unchanged and the final checkpoint may terminate in shortfall",
@@ -336,7 +344,8 @@ def main() -> None:
                 "final_shortfall": "terminal SELECTION_SHORTFALL_INCONCLUSIVE before pixels",
                 "invariant": ["seed (freeze SHA-256)", "quotas", "selector", "exclusions", "start date", "checkpoint dates"],
                 "claim": "the result applies to the first qualifying cumulative period",
-                "known_limit": "the archive releases proprietary-programme images about 550 days after acquisition (public ones after about 60 days); the 550-day lag and the release-record requirement make each checkpoint see its whole year, so the result does not depend on the day it is queried"},
+                "known_limit": "the archive releases proprietary-programme images about 550 days after acquisition (public ones after about 60 days); the 550-day lag and the release-record requirement make each checkpoint see its whole year, so the result does not depend on the day it is queried"}
+            }),
             "p2_objective_abstention": {"scope": "every sealed candidate with objective_stationary_chain None, whatever its truth association",
                                         "stationary_chain": "P2 FAIL", "resolved_non_stationary": "no stationary failure from that candidate",
                                         "undecided_or_missing": "P2 INCONCLUSIVE unless another condition already makes it FAIL",
@@ -344,6 +353,16 @@ def main() -> None:
             "deferred_acquisition": {"cooldown_seconds": OPS.deferred_pass_cooldown_seconds,
                                      "rule": "after the whole first sweep, one pass over exactly the ACQUISITION_UNAVAILABLE windows; same window, products and policy; no reselection or replacement"},
         },
+        **({"governance_v11a": {
+            "fixed_domain_attempt": {
+                "domain_utc": [RULE.date_start_utc, RULE.date_end_utc],
+                "checkpoints": "none: the calendar schedule and the release-record requirement of revision 11 do not apply to this freeze; archive completeness validation is unchanged",
+                "basis": "chosen from calendar and public-release considerations (public-survey images are released on a 60-day sliding window), not from selector capacity or object yield; no alternative 2026 range was inspected",
+                "prospectivity": ["no 2026 metadata was inspected before this freeze", "once queried the interval is consumed as prospective metadata", "it is never moved or enlarged after seeing the result", "overlapping 2026 metadata are not untouched for the unused revision-11 calendar design once this interval is queried"],
+                "selection_failure": {"complete_certified_response_cannot_fill_roster": "selector/scientific shortfall: terminal SELECTION_SHORTFALL_INCONCLUSIVE before pixels; no other interval is tried",
+                                      "failed_malformed_or_truncated_response": "archive/infrastructure failure: PRE_PIXEL_METADATA_UNAVAILABLE, never a shortfall"},
+                "unchanged_from_revision_11": ["42 windows", "Galactic quotas 7/7/28", "one window per field and per Palomar night", "cadence and quality constraints", "deterministic selector", "seed = SHA-256 of this freeze package file", "revision-10 and earlier exclusions", "P1-P5", "stationary diagnostic v2 and NOT_EVALUABLE", "P2 double-abstention semantics", "deferred acquisition retry", "pre-truth review, adjudication and truth separation"],
+                "unused_revision_11_design": "the authorised long-horizon calendar design (freeze b8f9196ba223aa3d7438a46ab0e7bf5524fb0adc66d62d243c977071cca0ef38) remains preserved and unused"}}} if fixed else {}),
         "execution_authorised": False,
     }
     governance.verify_runtime_identity(package)  # a freeze built from a clean tree must pass the runtime verifier it pins

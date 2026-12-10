@@ -8,8 +8,9 @@ freeze package, so the windows cannot be known or tuned before the freeze exists
 from __future__ import annotations
 
 import hashlib
+import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 
@@ -63,6 +64,27 @@ class SelectionRule:
     cadence_split_min: float = 8.0
     max_windows_per_field: int = 1
     max_windows_per_night: int = 1
+
+
+# Revision 11A: one fixed, predeclared observing interval instead of the calendar schedule. The interval was chosen from calendar and
+# public-release considerations (public-survey images are released on a 60-day sliding window), not from selector capacity or object
+# yield, and no 2026 metadata had been queried when it was frozen. Once queried it is consumed; it is never moved or enlarged.
+REV11A_FIXED_DOMAIN_UTC = ("2026-01-02", "2026-10-01")
+
+
+def fixed_domain_rule() -> SelectionRule:
+    """The revision-11A rule: every selection constraint of revision 11, a single fixed domain, no checkpoint schedule."""
+    return replace(SelectionRule(), date_start_utc=REV11A_FIXED_DOMAIN_UTC[0], date_end_utc=REV11A_FIXED_DOMAIN_UTC[1],
+                   checkpoint_ends_utc=(), checkpoint_not_before_utc=())
+
+
+def rule_from_freeze(frozen: dict) -> SelectionRule:
+    """The production rule is read from the frozen package, and only the two code-defined rules are accepted: the revision-11
+    calendar schedule or the revision-11A fixed domain. Any other frozen rule is refused before the ledger or any metadata work."""
+    for known in (SelectionRule(), fixed_domain_rule()):
+        if json.loads(json.dumps(asdict(known))) == frozen:
+            return known
+    raise SelectionDomainUnset("the frozen selection rule is not one of the rules this code defines")
 
 
 class SelectionDomainUnset(ValueError):
@@ -367,5 +389,5 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     }
 
 
-__all__ = ["SelectionRule", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "verify_release_record", "RELEASE_RECORD_FIELDS", "RELEASE_PRODUCTS", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+__all__ = ["SelectionRule", "REV11A_FIXED_DOMAIN_UTC", "fixed_domain_rule", "rule_from_freeze", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "verify_release_record", "RELEASE_RECORD_FIELDS", "RELEASE_PRODUCTS", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
            "secondary_cell", "math"]
