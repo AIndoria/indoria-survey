@@ -317,7 +317,7 @@ LEDGER_RULE_ID = "indoria-attempt-ledger-v1"
 LEDGER_RELATIVE = Path(".local") / "state" / "indoria" / "attempt-ledgers"
 LEDGER_FILE = "ATTEMPT-LEDGER.jsonl"
 LEDGER_LOCATION_RULE = f"<account home from the password database>/{LEDGER_RELATIVE.as_posix()}/<freeze_sha256>/{LEDGER_FILE}"
-PURPOSES = ("primary_prospective", "engineering_replay")
+PURPOSES = ("primary_prospective", "engineering_replay", "archive_search")
 
 
 def _account_home() -> Path:
@@ -360,7 +360,7 @@ def validate_authorisation_attempt(auth: dict) -> None:
         raise AuthorisationError("replays_consumed_attempts must be a list of other attempt IDs")
     if purpose == "engineering_replay" and not replays:
         raise AuthorisationError("an engineering_replay authorisation must name the consumed attempts it replays (replays_consumed_attempts)")
-    if purpose == "primary_prospective" and replays:
+    if purpose != "engineering_replay" and replays:
         raise AuthorisationError("replays_consumed_attempts is only meaningful for an engineering_replay")
 
 
@@ -462,6 +462,9 @@ class AttemptLedger:
             raise AttemptLedgerError(f"the prospective sample of this freeze was consumed by attempts {consumed} (pixels opened): no further "
                                      "primary prospective execute is possible under this freeze, with or without acknowledgement. Use a new "
                                      "freeze whose exclusion manifest removes the consumed observations, or an engineering_replay")
+        if purpose == "archive_search" and consumed:
+            raise AttemptLedgerError(f"this archive-search batch was already opened by attempts {consumed}: one execution per batch freeze; "
+                                     "a later batch has its own freeze")
         if purpose == "engineering_replay":
             if not consumed:
                 raise AttemptLedgerError("an engineering replay is only permitted once the freeze's prospective sample is consumed; "

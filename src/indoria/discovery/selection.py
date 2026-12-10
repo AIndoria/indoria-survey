@@ -78,10 +78,20 @@ def fixed_domain_rule() -> SelectionRule:
                    checkpoint_ends_utc=(), checkpoint_not_before_utc=())
 
 
+# Archive Search (retrospective, not prospective): the three retained, already-exposed metadata pools, 2020-02-02 .. 2025-12-31.
+ARCHIVE_DOMAIN_UTC = ("2020-02-02", "2025-12-31")
+
+
+def archive_rule() -> SelectionRule:
+    return replace(SelectionRule(), date_start_utc=ARCHIVE_DOMAIN_UTC[0], date_end_utc=ARCHIVE_DOMAIN_UTC[1],
+                   checkpoint_ends_utc=(), checkpoint_not_before_utc=())
+
+
 def rule_from_freeze(frozen: dict) -> SelectionRule:
-    """The production rule is read from the frozen package, and only the two code-defined rules are accepted: the revision-11
-    calendar schedule or the revision-11A fixed domain. Any other frozen rule is refused before the ledger or any metadata work."""
-    for known in (SelectionRule(), fixed_domain_rule()):
+    """The production rule is read from the frozen package, and only the three code-defined rules are accepted: the revision-11
+    calendar schedule, the revision-11A fixed domain or the retrospective archive-search domain. Any other frozen rule is
+    refused before the ledger or any metadata work."""
+    for known in (SelectionRule(), fixed_domain_rule(), archive_rule()):
         if json.loads(json.dumps(asdict(known))) == frozen:
             return known
     raise SelectionDomainUnset("the frozen selection rule is not one of the rules this code defines")
@@ -389,5 +399,5 @@ def select_windows(rows: list[dict], seed: str, rule: SelectionRule = SelectionR
     }
 
 
-__all__ = ["SelectionRule", "REV11A_FIXED_DOMAIN_UTC", "fixed_domain_rule", "rule_from_freeze", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "verify_release_record", "RELEASE_RECORD_FIELDS", "RELEASE_PRODUCTS", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
+__all__ = ["ARCHIVE_DOMAIN_UTC", "archive_rule", "SelectionRule", "REV11A_FIXED_DOMAIN_UTC", "fixed_domain_rule", "rule_from_freeze", "SelectionDomainUnset", "CheckpointNotAvailable", "require_domain", "require_schedule", "is_scheduled", "at_checkpoint", "verify_release_record", "RELEASE_RECORD_FIELDS", "RELEASE_PRODUCTS", "SelectorFailure", "select_windows", "build_candidate_windows", "earliest_feasible_tuple", "jd_units", "composition",
            "secondary_cell", "math"]

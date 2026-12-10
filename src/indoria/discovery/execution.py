@@ -66,7 +66,7 @@ import time
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from indoria.discovery import metadata
+from indoria.discovery import archive_search, metadata
 from indoria.discovery.config import FROZEN
 from indoria.discovery.exclusions import digest as exclusions_digest
 from indoria.discovery.governance import (  # noqa: F401
@@ -179,6 +179,10 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
     scheduled = is_scheduled(rule)
     (require_schedule if scheduled else require_domain)(rule)  # refuses before the ledger, the output directory or any metadata work
     out = Path(out)
+    archive = package.get("archive_search")
+    declared = (auth if auth is not None else attempt or {}).get("purpose", "primary_prospective")
+    if (declared == "archive_search") != (archive is not None):
+        raise AuthorisationError("the archive_search purpose and the freeze's archive_search block must go together")
     ledger, attempt_id, purpose, replays = ledger_for_execute(auth, attempt, out, freeze_sha)
     if not offline and ledger is None:
         raise AuthorisationError("a production execute requires an execution attempt")
@@ -186,7 +190,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
                         or exposure_exclusions.get("sha256") != package["selection"]["exclusion_manifest_sha256"]):
         raise AuthorisationError("exclusion manifest does not match the frozen digest")
     prior_state = ledger.check_execute_allowed(attempt_id, purpose, replays) if ledger is not None else None
-    if purpose == "primary_prospective":
+    if purpose in ("primary_prospective", "archive_search"):
         assert_consumed_observations_excluded(package, freeze_sha, exposure_exclusions)
     checkpoint = None
     if scheduled:
@@ -218,22 +222,39 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
         if not path.exists():  # content-addressed: an identical repeated response is the same file
             write_bytes_durably(path, body)
 
+    excluded_ids = set(exposure_exclusions["exposure_ids"])
+    excluded_fns = {tuple(x) for x in exposure_exclusions["field_nights"]}
+    if archive is not None:  # retrospective archive search: the pinned retained pools, no archive metadata query
+        try:
+            pool = archive_search.load_pools(archive["pools"], repo_root or Path(__file__).resolve().parents[3])
+        except ValueError as exc:
+            audit.event("archive_pool_unavailable", reason=str(exc)[:300])
+            return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_ARCHIVE_POOL_MISMATCH", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
+        pool_sha = archive["combined_pool_sha256"]
+        if hashlib.sha256("|".join(p["sha256"] for p in archive["pools"]).encode()).hexdigest() != pool_sha:
+            raise AuthorisationError("archive pool pins do not match the frozen combined digest")
+        write_text(out / "metadata" / "archive-pool.json", canonical({"pools": archive["pools"], "combined_pool_sha256": pool_sha, "rows": len(pool),
+                                                                      "source": "retained, already-exposed metadata; no archive metadata query"}))
+        audit.event("metadata_pool", pool_sha256=pool_sha, rows=len(pool), certified_chunks=0, source="retained_archive_pools")
+    else:
+        try:
+            parsed, log = metadata.fetch_metadata(rule, metadata_transport, store, sleep=metadata_sleep)
+        except metadata.MetadataUnavailable as exc:
+            write_text(out / "metadata" / "log.json", canonical({"chunks": exc.log, "unavailable": str(exc)}))
+            audit.event("metadata_unavailable", reason=str(exc)[:300], chunks_attempted=len(exc.log))
+            return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_METADATA_UNAVAILABLE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
+        pool = metadata.canonical_pool(parsed.rows)
+        pool_sha = metadata.sha256_json(pool)
+        write_text(out / "metadata" / "pool.json", canonical(pool))
+        write_text(out / "metadata" / "log.json", canonical({"chunks": log, "rejected": parsed.rejected, "duplicates": parsed.duplicates, "pool_sha256": pool_sha,
+                                                              "completeness": {"method": metadata.CERTIFICATION_ID, "certified_chunks": len(log),
+                                                                               "certified_rows": sum(c["certified_rows"] for c in log)}}))
+        audit.event("metadata_pool", pool_sha256=pool_sha, rows=len(pool), certified_chunks=len(log))
     try:
-        parsed, log = metadata.fetch_metadata(rule, metadata_transport, store, sleep=metadata_sleep)
-    except metadata.MetadataUnavailable as exc:
-        write_text(out / "metadata" / "log.json", canonical({"chunks": exc.log, "unavailable": str(exc)}))
-        audit.event("metadata_unavailable", reason=str(exc)[:300], chunks_attempted=len(exc.log))
-        return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_METADATA_UNAVAILABLE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
-    pool = metadata.canonical_pool(parsed.rows)
-    pool_sha = metadata.sha256_json(pool)
-    write_text(out / "metadata" / "pool.json", canonical(pool))
-    write_text(out / "metadata" / "log.json", canonical({"chunks": log, "rejected": parsed.rejected, "duplicates": parsed.duplicates, "pool_sha256": pool_sha,
-                                                          "completeness": {"method": metadata.CERTIFICATION_ID, "certified_chunks": len(log),
-                                                                           "certified_rows": sum(c["certified_rows"] for c in log)}}))
-    audit.event("metadata_pool", pool_sha256=pool_sha, rows=len(pool), certified_chunks=len(log))
-    try:
-        selection = select_windows(pool, freeze_sha, rule, excluded_exposure_ids=set(exposure_exclusions["exposure_ids"]),
-                                   excluded_fields_nights={tuple(x) for x in exposure_exclusions["field_nights"]})
+        if archive is not None:
+            selection = archive_search.select_batch(pool, archive.get("campaign_seed") or freeze_sha, int(archive["batch"]), rule, excluded_ids, excluded_fns)
+        else:
+            selection = select_windows(pool, freeze_sha, rule, excluded_exposure_ids=excluded_ids, excluded_fields_nights=excluded_fns)
     except SelectorFailure as exc:  # the optimiser could not certify an answer: NOT a scientific shortfall, nothing is selected
         audit.event("selector_failure", reason=str(exc)[:300])
         return _pre_pixel_result(out, audit, ledger, attempt_id, "PRE_PIXEL_SELECTOR_FAILURE", {"reason": str(exc)[:300], "freeze_sha256": freeze_sha})
@@ -259,7 +280,7 @@ def run_execute(out: Path, freeze_path: Path, authorisation_path: Path | None, *
             return receipt
     if selection["status"] != "SELECTED":
         receipt = {"status": "SELECTION_SHORTFALL_INCONCLUSIVE", "state": "TERMINAL_SHORTFALL", "freeze_sha256": freeze_sha, "selection_sha256": sel_sha,
-                   "stratum_counts_selected": selection["stratum_counts_selected"], "stratum_counts_available": selection["stratum_counts_available"],
+                   "stratum_counts_selected": selection.get("stratum_counts_selected"), "stratum_counts_available": selection.get("stratum_counts_available"),
                    "pixels_opened": False, "execution_attempt_id": attempt_id, "purpose": purpose, "calendar_checkpoint": checkpoint}
         write_text(out / "EXECUTION-RECEIPT.json", json.dumps(receipt, indent=1, sort_keys=True), readonly=True)
         if ledger is not None:

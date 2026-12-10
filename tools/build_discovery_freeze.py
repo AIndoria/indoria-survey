@@ -16,6 +16,7 @@ from pathlib import Path
 
 from indoria.discovery import (
     adjudication,
+    archive_search,
     governance,
     linker,
     metadata,
@@ -30,6 +31,7 @@ from indoria.discovery.selection import (
     PALOMAR_EAST_LONGITUDE_DEG,
     SELECTION_RULE_ID,
     SelectionRule,
+    archive_rule,
     fixed_domain_rule,
     require_domain,
     require_schedule,
@@ -37,6 +39,7 @@ from indoria.discovery.selection import (
 from indoria.discovery.visual_spec import CATEGORIES, PRODUCTS, VISUAL
 
 ROOT = Path(__file__).resolve().parents[1]
+RULE_TARGETS = archive_rule().galactic_targets
 HISTORICAL = ["src/indoria/motion", "src/indoria/experiments", "src/indoria/benchmark", "src/indoria/phase05",
               "src/indoria/phase04", "src/indoria/images", "configs"]
 
@@ -68,6 +71,43 @@ def consumed_prior_samples(supersedes: dict, manifest: dict) -> tuple[list, list
     return consumed, checked
 
 
+ARCHIVE_GOVERNANCE = {
+    "status": "RETROSPECTIVE ARCHIVAL SEARCH. NOT a prospective benchmark: the metadata pools were exposed by earlier runs and no prospective claim, "
+              "PASS/FAIL verdict or acceptance gate applies. Results are recall and false-positive evidence on archival windows, reported as such.",
+    "purpose": "archive_search (verdicts are labelled NOT_PROSPECTIVE_ARCHIVE_SEARCH; scoring summaries are kept)",
+    "metadata": "the three retained pool files pinned by SHA-256 (archive_search.pools); no TAP or other archive metadata query",
+    "unchanged": ["current Rev-11 stationary diagnostic and acquisition fixes (this code)", "window construction and eligibility filters", "exact 7/7/28 roster selector",
+                  "one window per field and per Palomar night within a batch", "per-window process and acquisition policy", "truth is closed until finalize"],
+    "exclusions": "the batch exclusion manifest = V8 base (development data, Rev-10 governed exposures, forensic field-283 cutouts) plus every exposure and "
+                  "(field, night) of the windows derived for earlier batches",
+    "one_execution_per_batch_freeze": True,
+}
+
+
+def archive_block(args) -> dict:
+    """The archive_search package block: pinned pools, batch identity and the predeclared A2+ derivation rule (see indoria.discovery.archive_search)."""
+    pools = []
+    for rel in archive_search.ARCHIVE_POOL_PATHS:
+        path = ROOT / rel
+        pools.append({"path": rel, "sha256": sha(path), "rows": len(json.loads(path.read_text()))})
+    manifest = json.loads(Path(args.exclusions).read_text())
+    block = {"campaign_id": archive_search.CAMPAIGN_ID, "batch": args.archive_batch, "campaign_seed": args.campaign_seed,
+             "pools": pools, "combined_pool_sha256": hashlib.sha256("|".join(p["sha256"] for p in pools).encode()).hexdigest(),
+             "base_exclusion_manifest_sha256": json.loads(Path(args.base_exclusions).read_text())["sha256"] if args.base_exclusions else manifest["sha256"],
+             "batch_exclusion_manifest_sha256": manifest["sha256"],
+             "batch_seed_rule": "SHA-256('indoria-archive-search-v1|<campaign_seed>|batch|<k>'); campaign_seed = SHA-256 of the batch-1 freeze package file",
+             "nominal_targets": list(RULE_TARGETS), "derivation_rule": archive_search.__doc__}
+    if args.archive_batch > 1:
+        if not args.campaign_seed or not args.schedule:
+            raise SystemExit("batch > 1 needs --campaign-seed and --schedule")
+        schedule = json.loads(Path(args.schedule).read_text())
+        entry = schedule["batches"][args.archive_batch - 1]
+        if schedule["campaign_seed"] != args.campaign_seed or entry["batch"] != args.archive_batch:
+            raise SystemExit("schedule does not match the campaign seed or batch")
+        block["schedule_sha256"] = sha(Path(args.schedule))
+    return block
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--regression-summary", required=True)
@@ -85,11 +125,18 @@ def main() -> None:
     ap.add_argument("--stationary-validation", required=True)
     ap.add_argument("--power", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--domain", choices=("calendar", "rev11a-fixed"), default="calendar",
-                    help="calendar: revision-11 checkpoint schedule; rev11a-fixed: the single fixed 2026-01-02..2026-10-01 domain")
+    ap.add_argument("--domain", choices=("calendar", "rev11a-fixed", "archive-search"), default="calendar",
+                    help="calendar: revision-11 checkpoint schedule; rev11a-fixed: the single fixed 2026-01-02..2026-10-01 domain; "
+                         "archive-search: retrospective batch over the retained 2020-2025 pools (not prospective)")
+    ap.add_argument("--archive-batch", type=int, default=1, help="archive-search batch number k (1 = A1)")
+    ap.add_argument("--campaign-seed", default=None, help="archive-search batch k>1: SHA-256 of the batch-1 freeze package file")
+    ap.add_argument("--schedule", default=None, help="archive-search batch k>1: the committed derived schedule (verified against re-derivation)")
+    ap.add_argument("--base-exclusions", default=None, help="archive-search: the base (V8) exclusion manifest the batch manifest was derived from")
     args = ap.parse_args()
-    fixed = args.domain == "rev11a-fixed"
-    RULE = fixed_domain_rule() if fixed else SelectionRule()
+    rev11a = args.domain == "rev11a-fixed"
+    archive = args.domain == "archive-search"
+    fixed = rev11a or archive
+    RULE = archive_rule() if archive else fixed_domain_rule() if rev11a else SelectionRule()
     (require_domain if fixed else require_schedule)(RULE)  # no freeze can be built without a well-formed predeclared domain or schedule
     dirty = git("status", "--porcelain", "--", "src", "tests", "tools", "configs", "uv.lock")
     if dirty:
@@ -99,7 +146,8 @@ def main() -> None:
     historical_diff = git("diff", "--stat", base, "HEAD", "--", *HISTORICAL)
     package = {
         "schema": "indoria-discovery-preexecution-freeze-v11",
-        "revision": "11A" if fixed else "11",
+        "revision": "11A" if rev11a else f"A{args.archive_batch}" if archive else "11",
+        **({"archive_search": archive_block(args)} if archive else {}),
         "consumed_prior_samples": consumed,
         "consumed_prior_samples_check": {"ledger_location_rule": governance.LEDGER_LOCATION_RULE, "ledgers_checked": ledgers_checked,
                                          "rule": "every observation of every attempt that opened pixels under any earlier freeze is in this freeze's exclusion manifest"},
@@ -115,7 +163,8 @@ def main() -> None:
         "runtime_environment": governance.current_runtime_environment(ROOT),
         "linker_defect_fixes": list(linker.DEFECT_FIXES),
         "selection": {"rule_id": SELECTION_RULE_ID, "rule": asdict(RULE),
-                      "seed": "SHA-256 of the approved freeze package file (the seed is derived by the runner, never supplied)",
+                      "seed": ("archive search: batch seed = SHA-256('indoria-archive-search-v1|<campaign_seed>|batch|<k>'); campaign_seed = SHA-256 of the batch-1 freeze package file (derived by the runner, never supplied)"
+                               if archive else "SHA-256 of the approved freeze package file (the seed is derived by the runner, never supplied)"),
                       "inputs": "IRSA ZTF exposure metadata only; no pixels, catalogs, truth or candidate outcomes",
                       "metadata": {"endpoint": metadata.TAP_URL, "table": metadata.TABLE, "columns": list(metadata.COLUMNS),
                                    "ccds": list(metadata.CENTRAL_CCDS), "qid": 1, "chunk_days": metadata.CHUNK_DAYS,
@@ -353,6 +402,7 @@ def main() -> None:
             "deferred_acquisition": {"cooldown_seconds": OPS.deferred_pass_cooldown_seconds,
                                      "rule": "after the whole first sweep, one pass over exactly the ACQUISITION_UNAVAILABLE windows; same window, products and policy; no reselection or replacement"},
         },
+        **({"governance_archive_search": ARCHIVE_GOVERNANCE} if archive else {}),
         **({"governance_v11a": {
             "fixed_domain_attempt": {
                 "domain_utc": [RULE.date_start_utc, RULE.date_end_utc],
@@ -362,7 +412,7 @@ def main() -> None:
                 "selection_failure": {"complete_certified_response_cannot_fill_roster": "selector/scientific shortfall: terminal SELECTION_SHORTFALL_INCONCLUSIVE before pixels; no other interval is tried",
                                       "failed_malformed_or_truncated_response": "archive/infrastructure failure: PRE_PIXEL_METADATA_UNAVAILABLE, never a shortfall"},
                 "unchanged_from_revision_11": ["42 windows", "Galactic quotas 7/7/28", "one window per field and per Palomar night", "cadence and quality constraints", "deterministic selector", "seed = SHA-256 of this freeze package file", "revision-10 and earlier exclusions", "P1-P5", "stationary diagnostic v2 and NOT_EVALUABLE", "P2 double-abstention semantics", "deferred acquisition retry", "pre-truth review, adjudication and truth separation"],
-                "unused_revision_11_design": "the authorised long-horizon calendar design (freeze b8f9196ba223aa3d7438a46ab0e7bf5524fb0adc66d62d243c977071cca0ef38) remains preserved and unused"}}} if fixed else {}),
+                "unused_revision_11_design": "the authorised long-horizon calendar design (freeze b8f9196ba223aa3d7438a46ab0e7bf5524fb0adc66d62d243c977071cca0ef38) remains preserved and unused"}}} if rev11a else {}),
         "execution_authorised": False,
     }
     governance.verify_runtime_identity(package)  # a freeze built from a clean tree must pass the runtime verifier it pins

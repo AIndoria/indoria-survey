@@ -199,13 +199,15 @@ def p5(ev: ArmEvidence) -> dict:
 
 
 NOT_PROSPECTIVE = "NOT_PROSPECTIVE_ENGINEERING_REPLAY"
+NOT_PROSPECTIVE_ARCHIVE = "NOT_PROSPECTIVE_ARCHIVE_SEARCH"
 
 
 def non_prospective(verdict: dict, purpose: str) -> dict:
     """Revision 7: an engineering replay of a consumed sample is not the governed prospective benchmark. Its arm result
     carries no ``verdict`` of PASS/FAIL/INCONCLUSIVE and no ``gates``; the gate evaluation is kept only as a labelled
     engineering diagnostic."""
-    return {"arm": verdict["arm"], "verdict": NOT_PROSPECTIVE, "prospective": False, "purpose": purpose,
+    label = NOT_PROSPECTIVE_ARCHIVE if purpose == "archive_search" else NOT_PROSPECTIVE
+    return {"arm": verdict["arm"], "verdict": label, "prospective": False, "purpose": purpose,
             "engineering_diagnostic": {"not_acceptance": True, "diagnostic_outcome": verdict["verdict"], "diagnostic_gates": verdict["gates"]}}
 
 
