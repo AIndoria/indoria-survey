@@ -40,7 +40,7 @@ In the Phase 07 search, one method built local difference images using the other
 
 ## Current prospective work
 
-As of 2026-12-09, Phase 07 revision 11 is frozen and authorized, awaiting its first eligible public-data checkpoint. It calls for 42 five-exposure windows on distinct fields and observing nights, spanning three Galactic-latitude bands. The first checkpoint can qualify no earlier than **2028-07-03** and also requires an official release record covering the necessary archive products. There is no revision-11 recovery result yet.
+As of 2026-12-09, Phase 07 revision 11 is frozen and authorized, awaiting its first eligible public-data checkpoint. It calls for 42 five-exposure windows on distinct fields and observing nights, spanning three Galactic-latitude bands. The first checkpoint can qualify no earlier than **2028-07-03** and also requires an official release record covering the necessary archive products. There is no revision-11 recovery result yet. A separate single-interval attempt, revision 11A, ended before any pixels were opened because the public 2026 interval contained no qualifying five-exposure windows ([details](docs/results.md)).
 
 ## Reproducibility and collaboration
 

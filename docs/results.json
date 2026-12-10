@@ -245,7 +245,54 @@
         "also_requires": "an official ZTF/IRSA release record covering the single-exposure products"
       },
       "result": null,
-      "statement": "No revision-11 query or recovery result exists."
+      "statement": "No revision-11 query or recovery result exists under this freeze. Its first-checkpoint months (2026-01-02 to 2026-12-31) overlap the interval revision 11A later queried, so they are no longer unseen."
+    },
+    {
+      "id": "phase07-rev11a",
+      "name": "Phase 07 revision 11A fixed-interval prospective attempt",
+      "status": "TERMINAL_SELECTION_SHORTFALL_NO_PIXELS",
+      "outcome": "SELECTION_SHORTFALL_INCONCLUSIVE",
+      "classification": "prospective sample-design/cadence shortfall; not a pipeline recovery result",
+      "code_commit": "c756903f137cdfaae614eeb91c153328fa8d2997",
+      "code_branch": "feat/prospective-discovery-rev11a",
+      "tag": null,
+      "freeze_sha256": "647a36d3ef980e33d26207bb2ca78027cca2cea082258f0b763164436dce4265",
+      "plandoc_sha256": "ab65b44d71c13e9cc85141ba2f6b95b7e7fad8340248f69aa07e17037f0edf2b",
+      "authorisation_planning_commit": "597d7d4f55a1fd0e3d56bc80d75bc9f5723a8783",
+      "result_planning_commit": "4b3d6ede26ff58645b82949541f4600550fba588",
+      "attempt_id": "phase07-rev11a-primary-20261209-01",
+      "design": {
+        "windows": 42,
+        "galactic_split": [
+          7,
+          7,
+          28
+        ],
+        "one_window_per_field_and_per_night": true,
+        "observing_interval_utc": [
+          "2026-01-02",
+          "2026-10-01"
+        ],
+        "checkpoints": null
+      },
+      "selection": {
+        "metadata_response": "complete, certified",
+        "accepted_metadata_rows": 73042,
+        "rejected_rows": 0,
+        "qualifying_five_exposure_candidate_windows": 0,
+        "selection_manifest_sha256": "a46b0ea9f1ac5d2409121fed7c053a852de9324e878506c24db72a6e44be240d",
+        "execution_receipt_sha256": "0a57e05b0747dc18aeaf022cdcd5e9c5ac7c2d346efa27cd9068410a67855556",
+        "exposures_per_field_ccd_quadrant_night_group": {
+          "1": 70063,
+          "2": 1290,
+          "3": 133
+        }
+      },
+      "pixels_opened": false,
+      "candidates_generated": false,
+      "truth_or_catalog_query_performed": false,
+      "result": null,
+      "statement": "Terminal pre-pixel shortfall. The public 2026 interval contained no group of five qualifying exposures, so no window could be selected. This says nothing about pipeline recovery."
     }
   ]
 }

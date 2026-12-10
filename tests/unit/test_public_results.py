@@ -32,7 +32,8 @@ def test_every_identity_is_a_full_hash_and_every_tag_is_research_scoped():
     for key, value in walk(RESULTS):
         pattern = HEX40 if key.endswith("commit") else HEX64
         assert pattern.match(value), (key, value)
-    assert all(e["tag"].startswith("research/") for e in RESULTS["experiments"])
+    assert all(e["tag"].startswith("research/") for e in RESULTS["experiments"] if e["tag"] is not None)
+    assert [e["id"] for e in RESULTS["experiments"] if e["tag"] is None] == ["phase07-rev11a"]  # a branch-identified attempt, never a headline
 
 
 def test_revision_10_counts_are_consistent_and_the_verdict_is_fail():
@@ -53,6 +54,19 @@ def test_revision_11_has_no_result_and_phase_06_is_a_hold():
     assert rev11["design"]["first_checkpoint_not_before"] == "2028-07-03"
     assert _experiment("phase06-package0")["status"] == "HOLD"
     assert _experiment("phase05")["recovered_known_object_windows"] == 2
+
+
+def test_revision_11a_is_a_terminal_pre_pixel_shortfall_and_not_a_result():
+    r = _experiment("phase07-rev11a")
+    assert r["outcome"] == "SELECTION_SHORTFALL_INCONCLUSIVE" and r["result"] is None
+    assert r["design"]["observing_interval_utc"] == ["2026-01-02", "2026-10-01"]
+    assert r["selection"]["accepted_metadata_rows"] == 73042 and r["selection"]["qualifying_five_exposure_candidate_windows"] == 0
+    assert r["pixels_opened"] is False and r["candidates_generated"] is False and r["truth_or_catalog_query_performed"] is False
+    page, readme = (ROOT / "docs/results.md").read_text(), (ROOT / "README.md").read_text()
+    for identity in (r["code_commit"], r["plandoc_sha256"], r["freeze_sha256"], r["selection"]["selection_manifest_sha256"], r["selection"]["execution_receipt_sha256"]):
+        assert identity in page, identity
+    assert "73,042" in page and "revision 11A" in readme and "headline" not in readme.splitlines()[2].lower()
+    assert "Rev-11A" not in readme.splitlines()[2]
 
 
 def test_results_page_states_the_same_headline_numbers():

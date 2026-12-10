@@ -21,6 +21,7 @@ file, so a reader with access can verify them. A derived summary is labelled as 
 | Phase 06, Package 0 amended feasibility (synthetic) | `e9e6f3c` (`research/phase06-package0-hold`) | **HOLD.** Not accepted; candidate follow-up blocked. |
 | Phase 07, revision 10 | `0b18272` (`research/phase07-rev10-executed`) | **FAIL in both arms** (P1 inconclusive, P2 fail, P3 inconclusive, P4 and P5 pass). 30 distinct numbered asteroids recovered. |
 | Phase 07, revision 11 | `a760852` (`research/phase07-rev11-authorized`) | **Frozen and authorized. No result yet.** |
+| Phase 07, revision 11A | `c756903` (branch `feat/prospective-discovery-rev11a`) | **Terminal selection shortfall before any pixel.** A sample-design/cadence outcome, not a pipeline recovery result. |
 
 Preserving a tag for a software line does not mean its experiment passed: the Phase 06 and revision 10 tags are records of what ran.
 
@@ -70,6 +71,17 @@ Attempt `phase07-rev10-primary-20261207-01`, freeze `b756da7d72aea8ec3e607b822e2
 * Design: 42 five-exposure windows on distinct fields and observing nights (7 / 7 / 28 across three Galactic-latitude bands), one cumulative calendar attempt with annual checkpoints.
 * The first checkpoint cannot be queried before **2028-07-03** (550 days after the end of 2026) and also needs an official ZTF/IRSA release record covering the single-exposure products. Later checkpoints: 2029-07-03, 2030-07-04, 2031-07-04. Post-2026 observing is not assumed.
 * **No revision-11 metadata query has been made and there is no result.** Authorization is bound to that exact commit; later documentation or packaging commits on `main` do not inherit it.
+
+## Phase 07, revision 11A: fixed interval, terminal selection shortfall
+
+A single-interval variant of revision 11, run on the publicly available part of 2026. The interval, `2026-01-02` through `2026-10-01`, was fixed before it was queried and was queried once. Everything else was revision 11: 42 windows, Galactic split 7 / 7 / 28, one window per field and per night, the same selector, gates and stationary diagnostic.
+
+* **Metadata:** one complete, certified response (10 chunks) with **73,042 accepted rows** and none rejected. Exposures run from 2026-01-09 to 2026-10-01.
+* **Windows:** a window needs five exposures of one field, detector quadrant and night within the frozen cadence. The pool held **zero** such groups: 70,063 groups had one exposure, 1,290 had two and 133 had three. So there were **zero qualifying five-exposure candidate windows**, and none could be selected in any Galactic band.
+* **Outcome:** `SELECTION_SHORTFALL_INCONCLUSIVE`, terminal. **No pixels were opened, no candidates were generated, and no truth or catalog query was made.** The interval is consumed and is not rerun, moved or enlarged.
+* **What it means:** the public 2026 survey cadence does not supply this benchmark's five-exposure windows. This is a prospective sample-design outcome. It is not a recovery result, and it says nothing for or against the pipeline.
+* Identities: code `c756903f137cdfaae614eeb91c153328fa8d2997`; PlanDoc SHA-256 `ab65b44d71c13e9cc85141ba2f6b95b7e7fad8340248f69aa07e17037f0edf2b`; freeze SHA-256 `647a36d3ef980e33d26207bb2ca78027cca2cea082258f0b763164436dce4265`; selection manifest SHA-256 `a46b0ea9f1ac5d2409121fed7c053a852de9324e878506c24db72a6e44be240d`; execution receipt SHA-256 `0a57e05b0747dc18aeaf022cdcd5e9c5ac7c2d346efa27cd9068410a67855556`; attempt `phase07-rev11a-primary-20261209-01`; evidence in planning commit `4b3d6ed`. The code is on a branch, not a tag.
+* The revision-11 calendar design above stays authorized and unused, but its first-checkpoint months overlap this interval and are no longer unseen.
 
 ## How the identities map to history
 
