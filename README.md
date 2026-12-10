@@ -50,6 +50,12 @@ For an astronomy or Claudestronomy collaboration, the synthetic sequence is a us
 
 ZTF supplied the observations through NASA/IPAC IRSA. Phase 07 used IMCCE SkyBoT for known-object comparisons. Consult the [ZTF archive and citation guidance](https://irsa.ipac.caltech.edu/Missions/ztf.html), [IRSA acknowledgments](https://irsa.ipac.caltech.edu/ack.html), and the project's [baseline asset and attribution ledger](docs/baseline-asset-rights.md).
 
+## How we use AI
+
+We use language models to help write and review code, challenge scientific assumptions, and investigate unexpected results. In the Rev-10 benchmark, the image-processing pipeline detected sources and linked them into candidate tracks. With those tracks already recorded, I stepped through aligned ZTF images and marked apparent motion and unusual features without candidate overlays or catalog identifications. A separate review assessed the recorded candidates before the known-object comparison.
+
+[More about our workflow](docs/ai-methodology.md)
+
 ## License
 
 Indoria Survey's own code is licensed under the GNU General Public License, version 3 or later ([`LICENSE`](LICENSE)). Third-party code, data and reference files keep their own terms; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
