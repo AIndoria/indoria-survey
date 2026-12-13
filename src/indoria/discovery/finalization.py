@@ -416,10 +416,10 @@ def _governing_review_gate(events: list[dict]) -> dict | None:
     return gates[-1]
 
 
-def _post_truth(out: Path, marks, window_status, truth_by_window, payloads, status: dict) -> None:
+def _post_truth(out: Path, marks, window_status, truth_by_window, payloads, status: dict, purpose: str) -> None:
     """Exploratory and non-gating: P1-P5 and the verdict are already committed; a failure here is recorded, never fatal."""
     try:
-        d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window)
+        d = serendipity.disposition(out, marks, window_status, payloads, truth_by_window, purpose=purpose)
         write_text(out / "serendipity-disposition.json", json.dumps(d, indent=1, sort_keys=True, default=float), readonly=True)
     except Exception as exc:
         status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
@@ -519,9 +519,10 @@ def finalize(out: Path, skybot_transport, *, freeze_path: Path, authorisation_pa
     gate_seq = audit.event("review_gate", **{k: v for k, v in gate.items() if k != "window_status"}) if state == "PRE_TRUTH" else \
         _governing_review_gate(audit.events())["seq"]
     serendipity_status = {"status": "COMPLETE"}
+    purpose = receipt.get("purpose", "primary_prospective")
 
     def post_truth(truth_by_window, payloads):
-        _post_truth(out, marks, window_status, truth_by_window, payloads, serendipity_status)
+        _post_truth(out, marks, window_status, truth_by_window, payloads, serendipity_status, purpose)
 
     def before_truth():
         if enforce:
@@ -605,7 +606,7 @@ def _terminalize_only(out: Path, audit: Audit, receipt: dict, selection: dict, w
                 for arm in ARMS:
                     seal = ArmSeal(**json.loads((out / "sealed" / f"{w['window_id']}.{arm}.seal.json").read_text()))
                     payloads[(w["window_id"], arm)] = json.loads((out / "sealed" / seal.path).read_text())
-            _post_truth(out, marks, window_status, truth_by_window, payloads, status)
+            _post_truth(out, marks, window_status, truth_by_window, payloads, status, receipt.get("purpose", "primary_prospective"))
         except Exception as exc:
             status.update(status="FAILED", error_type=type(exc).__name__, error_message=str(exc)[:500])
         audit.event("serendipity_disposition", **status)

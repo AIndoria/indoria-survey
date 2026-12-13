@@ -21,6 +21,21 @@ CLASSES = ("visual_also_algorithmic", "visual_only_known_object", "visual_only_d
            "algorithm_only_candidate", "neither_or_unreviewed")
 
 
+PROSPECTIVE_STATUS = "EXPLORATORY_PROSPECTIVE_MEASUREMENT"
+ARCHIVE_STATUS = "EXPLORATORY_RETROSPECTIVE_ARCHIVE_MEASUREMENT"
+NON_PROSPECTIVE_STATUS = "EXPLORATORY_NON_PROSPECTIVE_MEASUREMENT"
+
+
+def measurement_status(purpose: str) -> str:
+    """The prospective label is reserved for a primary prospective run; a retrospective archive search or an engineering replay
+    (whatever its review gate) is never described as a prospective measurement."""
+    if purpose == "primary_prospective":
+        return PROSPECTIVE_STATUS
+    if purpose == "archive_search":
+        return ARCHIVE_STATUS
+    return NON_PROSPECTIVE_STATUS
+
+
 def _sep_arcsec(ra, dec, ra2, dec2) -> float:
     return float(SkyCoord(ra, dec, unit="deg").separation(SkyCoord(ra2, dec2, unit="deg")).arcsec)
 
@@ -47,7 +62,7 @@ def _mask_flags(out: Path, window_id: str, ra: float, dec: float, exposure_ids: 
     return flags
 
 
-def disposition(out: Path, marks: list[dict], window_status: dict, payloads: dict, truth_by_window: dict, spec=VISUAL) -> dict:
+def disposition(out: Path, marks: list[dict], window_status: dict, payloads: dict, truth_by_window: dict, spec=VISUAL, *, purpose: str) -> dict:
     """payloads: {(window_id, arm): sealed payload}; truth_by_window: {window_id: WindowTruth}."""
     manifest_cache = {}
     results, matched_candidates = [], set()
@@ -105,7 +120,7 @@ def disposition(out: Path, marks: list[dict], window_status: dict, payloads: dic
     counts["algorithm_only_candidate"] = len(algo_only)
     counts["neither_or_unreviewed"] = len(unreviewed)
     return {
-        "status": "EXPLORATORY_PROSPECTIVE_MEASUREMENT", "affects_p1_p5_or_verdict": False,
+        "status": measurement_status(purpose), "purpose": purpose, "affects_p1_p5_or_verdict": False,
         "spec_sha256": spec.sha256(), "match_arcsec": spec.review_match_arcsec, "window_status": window_status,
         "windows_not_reviewed": sorted(w for w, s in window_status.items() if s == "NOT_REVIEWED"),
         "marks_total": len(marks), "nothing_noted_marks": sum(1 for m in marks if m["category"] == "NOTHING_NOTED"),
