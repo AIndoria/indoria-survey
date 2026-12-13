@@ -14,7 +14,7 @@ In the Rev-10 search of Zwicky Transient Facility (ZTF) images, two methods reco
 
 The test had a strict rule. A single track flagged as a *stationary chain* would fail a method, even if the track later matched a known asteroid. A stationary chain is a false track made by linking different stars in successive images.
 
-- **Arm A** subtracted a reference image built from the other four exposures in the sequence. A reviewer flagged one track as a possible stationary chain. The automatic check found no such pattern.
+- **Arm A** subtracted a reference image built from the other four exposures in the sequence. A language model proposed a stationary-chain label for one track. The label was [accepted during review](ai-methodology.md#which-judgments-counted), although the automated check didn't flag that track.
 - **Arm B** used ZTF's own difference images. Here the automatic check flagged a slow asteroid. It had moved so little between exposures that its light still fell inside the circle used to measure its earlier position.
 
 Both methods used the same software to link detections. We recorded the tracks and review decisions before asking SkyBoT which known objects crossed the images. Both flagged tracks matched numbered asteroids. The original verdict stands.
@@ -46,7 +46,7 @@ We counted each appearance of an eligible bright object in a window, including a
 | P2 · Unresolved tracks and stationary chains | **Fail** | One stationary-chain flag per arm. |
 | P3 · Image availability | Inconclusive | Eight of 24 windows unavailable after retries. |
 | P4 · Resources | Pass | Both arms stayed within the limits. |
-| P5 · Catalog lookup | Pass | The pipeline ran the required catalog checks after review. |
+| P5 · Truth separation | Pass | The pipeline began the required catalog checks only after we sealed the review decisions. |
 
 The results apply to this sample. They give no survey-wide estimate of completeness or the false-positive rate.
 
@@ -57,7 +57,7 @@ The results apply to this sample. They give no survey-wide estimate of completen
 
 **P2.** In addition to the zero-flag rule, the one-sided 95% Garwood upper bound on the unresolved count had to be at most two per executed window.
 
-**P5.** The check covers the pipeline's recorded activity. It cannot detect a lookup outside the pipeline.
+**P5.** The pipeline also verified complete catalog coverage for every window it scored. The check covers the pipeline's recorded activity. It cannot detect a lookup outside the pipeline.
 
 See the [scoring code](https://github.com/AIndoria/indoria-survey/blob/0b18272ac9e70468cfe786fc11161298a035531b/src/indoria/discovery/scoring.py) and [pass criteria](https://github.com/AIndoria/indoria-survey/blob/0b18272ac9e70468cfe786fc11161298a035531b/src/indoria/discovery/acceptance.py) used for Rev-10.
 

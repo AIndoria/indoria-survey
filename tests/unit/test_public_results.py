@@ -85,7 +85,8 @@ def test_readme_leads_with_the_rev10_result_and_never_claims_discovery():
     rev10 = _experiment("phase07-rev10")
     count = rev10["distinct_numbered_asteroids_recovered"]
     assert "Rev-10" in lead and f"independently recovered {count} known asteroids" in lead
-    assert "Both search methods failed" in lead and "false tracks" in lead
+    assert "Both search methods failed" in lead and "stationary chains" in lead
+    assert "every reported track later matched a known object" in lead
     assert re.search(r"\bRev-11\b", readme)
     assert "discovered 30" not in readme.lower()
     assert "docs/results.md" in readme and "THIRD_PARTY_NOTICES.md" in readme

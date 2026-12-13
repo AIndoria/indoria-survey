@@ -12,8 +12,10 @@ I marked anything that caught my eye, including streaks and flashes that appeare
 
 ## Which judgments counted
 
-A separate review looked at the individual tracks. One question was whether the software had joined several stationary stars into what looked like a single moving object. A reviewer flagged one track for exactly that reason. It later matched a numbered asteroid.
+For the separate review of individual tracks, I used a language model to propose labels from the evidence packets. It flagged one Arm A track as a *stationary chain*, meaning the software appeared to have linked several different stars into a single moving object. The automated check didn't flag that track.
 
-We'd decided in advance that even one such flag would fail that search method. We recorded the review decisions before looking up known objects, so the later match couldn't change the verdict.
+I spot-checked the proposed labels and accepted the set. We sealed those decisions before looking up known objects. The flagged track then matched asteroid (23278).
+
+We'd decided in advance that even one stationary-chain flag would fail a search method. The later match couldn't change that verdict.
 
 [See the results for both methods](results.md#rev-10) or read the code for the [whole-field review](https://github.com/AIndoria/indoria-survey/blob/0b18272ac9e70468cfe786fc11161298a035531b/src/indoria/discovery/review.py) and the [individual track review](https://github.com/AIndoria/indoria-survey/blob/0b18272ac9e70468cfe786fc11161298a035531b/src/indoria/discovery/adjudication.py).

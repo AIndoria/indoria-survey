@@ -2,7 +2,7 @@
 
 Indoria Survey is a Python tool for finding moving objects in the [Zwicky Transient Facility](https://irsa.ipac.caltech.edu/Missions/ztf.html) (ZTF) archive. It links points of light across images into a short track, called a *tracklet*. Only then does it check where known objects should have been.
 
-In the Rev-10 benchmark, Indoria independently recovered **30 known asteroids**. Both search methods failed a separate check for false tracks. [How the search worked and why it failed](docs/results.md#rev-10)
+In the Rev-10 benchmark, Indoria independently recovered **30 known asteroids**. Both search methods failed the check for stationary chains, even though every reported track later matched a known object. [Why did Rev-10 fail?](docs/results.md#rev-10)
 
 ## Try it on six images
 
@@ -46,7 +46,7 @@ See the [command guide](docs/phase02.md) for archive downloads and tests with si
 
 The [results](docs/results.md) explain how we scored each search and link to the code that ran. The [JSON summary](docs/results.json) lists the asteroid numbers each method recovered. Full campaign records are in a private planning repository.
 
-Two tracks from an [earlier search](docs/results.md#phase-05) remain unidentified. A missing catalog match alone is too little evidence to claim a discovery. [Follow-up is on hold](docs/results.md#phase-06).
+Two tracks from an [earlier search](docs/results.md#phase-05) remain unmatched under the bounded catalog checks used there. A missing catalog match alone is too little evidence to claim a discovery. [Follow-up is on hold](docs/results.md#phase-06).
 
 Rev-11 has yet to run. A separate attempt, [Rev-11A](docs/results.md#rev-11a), needed five exposures per night. The available sample had at most three for any one field and detector quadrant in a night.
 
