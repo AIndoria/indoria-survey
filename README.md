@@ -1,61 +1,61 @@
 # Indoria Survey
 
-**Indoria independently recovered 30 distinct, previously catalogued numbered asteroids from archival ZTF images in its sealed Rev-10 benchmark. Rev-10 nevertheless failed its frozen stationary-chain acceptance gate; the failure exposed weaknesses subsequently addressed in Rev-11.** Details, limitations and gate outcomes are in the [results](docs/results.md).
+Indoria Survey is a Python tool for finding moving objects in the [Zwicky Transient Facility](https://irsa.ipac.caltech.edu/Missions/ztf.html) (ZTF) archive. It links points of light across images into a short track, called a *tracklet*. Only then does it check where known objects should have been.
 
-Indoria Survey is a Python research pipeline for finding moving points of light in archival Zwicky Transient Facility (ZTF) images. It detects sources in repeated exposures and links positions consistent with motion into a *tracklet*. It can then compare those tracklets with published Solar System ephemerides. It has independently recovered previously catalogued asteroids in public ZTF data.
+In the Rev-10 benchmark, Indoria independently recovered **30 known asteroids**. Both search methods failed a separate check for false tracks. [How the search worked and why it failed](docs/results.md#rev-10)
 
 ## Try it on six images
 
-From a clone of this repository, use Python 3.12 and [uv](https://docs.astral.sh/uv/). The following example uses six synthetic science images and their masks, bundled with the source. After dependency installation it runs offline and needs no archive account or separate planning checkout.
+![Six synthetic exposures ten minutes apart. Orange ticks follow a point of light moving from right to left against fixed stars.](docs/synthetic-tracklet.png)
+
+The orange ticks mark the positions the software measured. The simulated object moves about ten pixels to the left every ten minutes. The two bright stars near the top stay put.
+
+You'll need Python 3.12 and [uv](https://docs.astral.sh/uv/). The six images and their masks come with the repository. Once the dependencies are installed, the example runs offline.
 
 ```bash
+git clone https://github.com/AIndoria/indoria-survey.git
+cd indoria-survey
 uv sync --locked
 uv run indoria --run-id demo-motion motion detect-link \
   --config configs/phase02/detect-link.toml \
   --observations data/fixtures/phase02/observation-set.json
 ```
 
-The fixture produces one linked tracklet. The command prints the detection and linking counts and writes its records under `runs/phase02/demo-motion/`. Open `tracklets.json` there to inspect the fitted track and its constituent detections. Use a fresh run ID for a new run. The following commands check the linked result and replay a small real ZTF image fixture.
+Look for `"tracklet_count": 1` in the output. Open `runs/phase02/demo-motion/tracklets.json` to see the six sky positions and the fitted speed, about **1 arcsecond per minute**. Use a new run ID if you repeat the search.
+
+<details>
+<summary>Replay the tracklet or inspect a real ZTF image</summary>
+
+Check the result against the saved run manifest.
 
 ```bash
 uv run indoria motion replay --manifest runs/phase02/demo-motion/manifest.json
+```
+
+This second example reads a [32 × 32 pixel crop](data/fixtures/ztf-science/README.md) from a ZTF exposure and checks its file and sky coordinates. Measuring motion requires several exposures.
+
+```bash
 uv run indoria --run-id demo-ztf replay --manifest data/fixtures/ztf-science/manifest.json
 ```
 
-The real fixture is a 32 × 32 pixel crop with a recorded parent image, checksum and sky-coordinate transformation. The six-image example exercises the classical detector and linker. The later full-quadrant benchmark has its own runner and frozen inputs. See the [classical workflow](docs/phase02.md), [fixture provenance](data/fixtures/ztf-science/README.md), and [benchmark runner](tools/run_discovery_benchmark.py).
+See the [command guide](docs/phase02.md) for archive downloads and tests with simulated sources. The full ZTF benchmark has a [separate runner](tools/run_discovery_benchmark.py).
 
-## What has it recovered?
+</details>
 
-The full table, definitions, code identities and evidence hashes are in [`docs/results.md`](docs/results.md), with a machine-readable copy in [`docs/results.json`](docs/results.json).
+## What you can verify
 
-| Experiment | Result |
-| --- | --- |
-| Phase 05 blind archive search | Recovered numbered asteroids (34595) and (10873), two of 11 eligible known-object appearances in the frozen sample. Nineteen of 24 selected windows executed successfully. |
-| Phase 06 follow-up feasibility | The synthetic acceptance run ended on HOLD. At the selected first qualifying night the search could not cover the complete family of allowed orbits with the approved corridors. A later night had complete geometry. Candidate follow-up remains blocked. |
-| Phase 07, revision 10 | Two search methods ran on the same 16 of 24 selected windows. Each produced 26 tracklets that matched numbered asteroids. They agreed on 22, giving 30 distinct numbered asteroids across both methods, including (421), (855), (23278) and (20001). |
+The [results](docs/results.md) explain how we scored each search and link to the code that ran. The [JSON summary](docs/results.json) lists the asteroid numbers each method recovered. Full campaign records are in a private planning repository.
 
-In the Phase 07 search, one method built local difference images using the other exposures as references. The other used the archive's science-minus-reference images. Both used a common linking procedure. Observation metadata determined the roster. Candidates and review labels were sealed before the known-object service was queried.
+Two tracks from an [earlier search](docs/results.md#phase-05) remain unidentified. A missing catalog match alone is too little evidence to claim a discovery. [Follow-up is on hold](docs/results.md#phase-06).
 
-**Revision 10 failed the benchmark in both arms.** Each had one stationary-chain finding under the frozen rule. Every delivered tracklet received a qualifying catalog match, but the bright recovery denominator was only 15, below the required 30. Eight windows were unavailable during acquisition. These results demonstrate recovery on a specified sample; they do not establish survey-wide completeness, a general false-positive rate, or discovery of a new object.
+Rev-11 has yet to run. A separate attempt, [Rev-11A](docs/results.md#rev-11a), needed five exposures per night. The available sample had at most three for any one field and detector quadrant in a night.
 
-## Current prospective work
+## Contributing
 
-As of 2026-12-09, Phase 07 revision 11 is frozen and authorized, awaiting its first eligible public-data checkpoint. It calls for 42 five-exposure windows on distinct fields and observing nights, spanning three Galactic-latitude bands. The first checkpoint can qualify no earlier than **2028-07-03** and also requires an official release record covering the necessary archive products. There is no revision-11 recovery result yet. A separate single-interval attempt, revision 11A, ended before any pixels were opened because the public 2026 interval contained no qualifying five-exposure windows ([details](docs/results.md)).
+If you try another linker on the six images, share the positions you linked and the speed you measured. For archive searches, please say when you consulted a catalog. [How I use AI and review the images](docs/ai-methodology.md)
 
-## Reproducibility and collaboration
+## Credits and license
 
-Runs record the configuration, code identity, input manifests and checksums. Archive downloads and run products are stored separately from source. The small fixtures above can be inspected and replayed from a clone. A historical campaign also needs its exact run inputs, selection and scoring records. The revision-10 result was produced at code commit `0b18272`; the SHA-256 of its acceptance-result file is `8a238e8e3a93923ab8d7e0292ea2557514f5179c5a431f61f3acbb205ca51350`.
+NASA/IPAC IRSA serves the ZTF images. We used IMCCE SkyBoT to check tracks against known objects. See [how to cite Indoria Survey](CITATION.cff), [ZTF credits](https://irsa.ipac.caltech.edu/Missions/ztf.html) and [IRSA acknowledgments](https://irsa.ipac.caltech.edu/ack.html).
 
-For an astronomy or Claudestronomy collaboration, the synthetic sequence is a useful common first example. When comparing methods, identify the input window, report which sources linked across epochs, and say when you consulted the catalog. A tracklet without a catalog match needs further investigation before it supports an identification.
-
-ZTF supplied the observations through NASA/IPAC IRSA. Phase 07 used IMCCE SkyBoT for known-object comparisons. Consult the [ZTF archive and citation guidance](https://irsa.ipac.caltech.edu/Missions/ztf.html), [IRSA acknowledgments](https://irsa.ipac.caltech.edu/ack.html), and the project's [baseline asset and attribution ledger](docs/baseline-asset-rights.md).
-
-## How we use AI
-
-We use language models to help write and review code, challenge scientific assumptions, and investigate unexpected results. In the Rev-10 benchmark, the image-processing pipeline detected sources and linked them into candidate tracks. With those tracks already recorded, I stepped through aligned ZTF images and marked apparent motion and unusual features without candidate overlays or catalog identifications. A separate review assessed the recorded candidates before the known-object comparison.
-
-[More about our workflow](docs/ai-methodology.md)
-
-## License
-
-Indoria Survey's own code is licensed under the GNU General Public License, version 3 or later ([`LICENSE`](LICENSE)). Third-party code, data and reference files keep their own terms; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Indoria Survey's own code is licensed under [GPL version 3 or later](LICENSE). [Third-party code and data](THIRD_PARTY_NOTICES.md) retain their own terms. See also [credits for comparison methods](docs/baseline-asset-rights.md).

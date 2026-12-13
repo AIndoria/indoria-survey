@@ -27,7 +27,9 @@ def test_every_identity_is_a_full_hash_and_every_tag_is_research_scoped():
         if isinstance(value, dict):
             for k, v in value.items():
                 yield from walk(v, k)
-        elif isinstance(value, str) and (key.endswith("commit") or key.endswith("_sha256") or key in {"audit_chain_head", "sha256"}):
+        elif isinstance(value, str) and (
+            key.endswith(("commit", "_sha256")) or key in {"audit_chain_head", "sha256"}
+        ):
             yield key, value
     for key, value in walk(RESULTS):
         pattern = HEX40 if key.endswith("commit") else HEX64
@@ -65,8 +67,9 @@ def test_revision_11a_is_a_terminal_pre_pixel_shortfall_and_not_a_result():
     page, readme = (ROOT / "docs/results.md").read_text(), (ROOT / "README.md").read_text()
     for identity in (r["code_commit"], r["plandoc_sha256"], r["freeze_sha256"], r["selection"]["selection_manifest_sha256"], r["selection"]["execution_receipt_sha256"]):
         assert identity in page, identity
-    assert "73,042" in page and "revision 11A" in readme and "headline" not in readme.splitlines()[2].lower()
-    assert "Rev-11A" not in readme.splitlines()[2]
+    assert "73,042" in page and "Rev-11A" in readme
+    lead = readme.split("\n## ", 1)[0]
+    assert not re.search(r"rev(?:ision)?[- ]11a\b", lead, re.IGNORECASE)
 
 
 def test_results_page_states_the_same_headline_numbers():
@@ -77,11 +80,13 @@ def test_results_page_states_the_same_headline_numbers():
 
 def test_readme_leads_with_the_rev10_result_and_never_claims_discovery():
     readme = (ROOT / "README.md").read_text()
-    lines = readme.splitlines()
-    assert lines[0] == "# Indoria Survey"
-    headline = lines[2]
-    assert headline.startswith("**Indoria independently recovered 30 distinct, previously catalogued numbered asteroids")
-    assert "failed its frozen stationary-chain acceptance gate" in headline and "Rev-11" in headline
+    assert readme.startswith("# Indoria Survey\n")
+    lead = readme.split("\n## ", 1)[0].replace("**", "")
+    rev10 = _experiment("phase07-rev10")
+    count = rev10["distinct_numbered_asteroids_recovered"]
+    assert "Rev-10" in lead and f"independently recovered {count} known asteroids" in lead
+    assert "Both search methods failed" in lead and "false tracks" in lead
+    assert re.search(r"\bRev-11\b", readme)
     assert "discovered 30" not in readme.lower()
     assert "docs/results.md" in readme and "THIRD_PARTY_NOTICES.md" in readme
 
@@ -89,7 +94,7 @@ def test_readme_leads_with_the_rev10_result_and_never_claims_discovery():
 def test_citation_metadata_matches_the_package():
     cff = (ROOT / "CITATION.cff").read_text()
     pyproject = (ROOT / "pyproject.toml").read_text()
-    version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+    version = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE).group(1)
     assert 'cff-version: 1.2.0' in cff and f'version: "{version}"' in cff
     assert "license: GPL-3.0-or-later" in cff and 'license = "GPL-3.0-or-later"' in pyproject
     assert "https://github.com/AIndoria/indoria-survey" in cff
