@@ -7,6 +7,9 @@ name = "indoria-survey"
 version = "0.1.0"
 description = "Reproducible search for moving objects in archival ZTF images, with provenance"
 readme = "README.md"
+authors = [
+    { name = "Abhishek Indoria", email = "research@indoria.org" }
+]
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 keywords = ["astronomy", "ZTF", "asteroids", "moving-object-detection", "reproducibility"]

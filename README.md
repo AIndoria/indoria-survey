@@ -58,4 +58,6 @@ If you try another linker on the six images, share the positions you linked and 
 
 NASA/IPAC IRSA serves the ZTF images. We used IMCCE SkyBoT to check tracks against known objects. See [how to cite Indoria Survey](CITATION.cff), [ZTF credits](https://irsa.ipac.caltech.edu/Missions/ztf.html) and [IRSA acknowledgments](https://irsa.ipac.caltech.edu/ack.html).
 
-Indoria Survey's own code is licensed under [GPL version 3 or later](LICENSE). [Third-party code and data](THIRD_PARTY_NOTICES.md) retain their own terms. See also [credits for comparison methods](docs/baseline-asset-rights.md).
+Copyright © 2026 Abhishek “Abe” Indoria.
+
+Indoria-Survey's own code is licensed under the [GNU General Public License v3.0 or later](LICENSE). [Third-party code and data](THIRD_PARTY_NOTICES.md) retain their own terms. See also [credits for comparison methods](docs/baseline-asset-rights.md).

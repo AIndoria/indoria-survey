@@ -7,7 +7,8 @@ abstract: >-
   source detection, linking into tracklets, and comparison with published Solar System ephemerides, with
   recorded provenance for reproducible benchmark runs.
 authors:
-  - name: "Indoria Survey project"
+  - family-names: "Indoria"
+    given-names: "Abhishek"
     email: "research@indoria.org"
 repository-code: "https://github.com/AIndoria/indoria-survey"
 url: "https://github.com/AIndoria/indoria-survey"
